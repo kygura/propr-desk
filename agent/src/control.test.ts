@@ -243,3 +243,15 @@ test("an unwritable journal cannot break the agent", async () => {
   down = true;
   expect(await c.start()).toBe("paused");
 });
+
+test("a desk from before targetLeverage existed still configures the agent (default target)", async () => {
+  const { targetLeverage: _, ...old } = { ...DEFAULT_CONFIG, movePct: 1 };
+  config = old as AgentConfig;
+  const ctl = createControl(desk, false, opts());
+  await ctl.start();
+  expect(ctl.cfg.movePct).toBe(1);
+  expect(ctl.cfg.targetLeverage).toBe(DEFAULT_CONFIG.targetLeverage);
+  config = { ...DEFAULT_CONFIG, targetLeverage: 12 };
+  await ctl.beat({}, true);
+  expect(ctl.cfg.targetLeverage).toBe(12);
+});

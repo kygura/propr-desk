@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ulid } from "../../backend/src/ulid";
 import { AgentTab } from "./Agent";
-import { api, Unauthorized, type MutationResult, type Order, type Position, type State } from "./api";
+import { api, Unauthorized, type LeverageInfo, type MutationResult, type Order, type Position, type State } from "./api";
+import { leverageError, liquidationPrice } from "../../backend/src/limits";
 import { groupOrders, type OrderCard } from "./orders";
 import { closeQty, DECIMALS, stopOnWrongSide } from "./qty";
 import { Badge, Button, DataTable, EasedNumber, EmptyBlock, ErrorBlock, NoteBlock, Panel, Segmented, Stat, type Column } from "./ui/components";
@@ -21,6 +22,7 @@ const level = (s: string | undefined) => (s === undefined ? "-" : Number(s).toLo
 export function App() {
   const [authed, setAuthed] = useState<boolean | null>(null);
   const [state, setState] = useState<State | null>(null);
+  const [levs, setLevs] = useState<LeverageInfo[]>([]);
   const [error, setError] = useState("");
   const [result, setResult] = useState("");
   const [tab, setTab] = useState<"trade" | "agent">("trade");
@@ -28,7 +30,9 @@ export function App() {
 
   const refresh = useCallback(async () => {
     try {
-      setState(await api<State>("/state"));
+      const [s, l] = await Promise.all([api<State>("/state"), api<LeverageInfo[]>("/leverage").catch(() => null)]);
+      setState(s);
+      if (l) setLevs(l);
       setAuthed(true);
       setError("");
     } catch (e) {
@@ -48,13 +52,13 @@ export function App() {
    * The same request (path + body) keeps its clientId until it succeeds, so a retry after a
    * timeout is idempotent upstream; changing any field yields a new id.
    */
-  const run = async (label: string, path: string, body: object): Promise<boolean> => {
+  const run = async (label: string, path: string, body: object, method?: string): Promise<boolean> => {
     setResult("");
     const key = path + JSON.stringify(body);
     const clientId = pendingIds.get(key) ?? ulid();
     pendingIds.set(key, clientId);
     try {
-      const r = await api<MutationResult>(path, { ...body, clientId });
+      const r = await api<MutationResult>(path, { ...body, clientId }, method);
       pendingIds.delete(key);
       const warn = r.warning ?? (r.failed?.length ? `${r.failed.length} cancel(s) failed` : "");
       setResult(`${label}: done${r.cancelled?.length ? `, cancelled ${r.cancelled.length} order(s)` : ""}. Notifications queued.${warn ? ` Warning: ${warn}` : ""}`);
@@ -105,8 +109,14 @@ export function App() {
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
                 <Stat label="Balance">$<EasedNumber value={bal} format={money} /></Stat>
                 <Stat label="Available">$<EasedNumber value={Number(a.availableBalance)} format={money} /></Stat>
-                <Stat label="SP500"><EasedNumber value={state.mids["xyz:SP500"] ?? NaN} format={money} /></Stat>
-                <Stat label="NASDAQ"><EasedNumber value={state.mids["xyz:XYZ100"] ?? NaN} format={money} /></Stat>
+                <Stat label="SP500">
+                  <EasedNumber value={state.mids["xyz:SP500"] ?? NaN} format={money} />
+                  <LeverageControl asset="xyz:SP500" info={levs.find((l) => l.asset === "xyz:SP500")} locked={state.positions.some((p) => p.asset === "xyz:SP500")} run={run} />
+                </Stat>
+                <Stat label="NASDAQ">
+                  <EasedNumber value={state.mids["xyz:XYZ100"] ?? NaN} format={money} />
+                  <LeverageControl asset="xyz:XYZ100" info={levs.find((l) => l.asset === "xyz:XYZ100")} locked={state.positions.some((p) => p.asset === "xyz:XYZ100")} run={run} />
+                </Stat>
               </div>
             </div>
           </Panel>
@@ -115,7 +125,7 @@ export function App() {
           {tab === "agent" ? <AgentTab onUnauthorized={unauthorized} /> : (
             <div className="grid gap-[var(--gutter)] xl:grid-cols-[minmax(0,26rem)_minmax(0,1fr)] items-start">
               <div className="flex flex-col gap-[var(--gutter)]">
-                <Ticket mids={state.mids} run={run} />
+                <Ticket mids={state.mids} levs={levs} run={run} />
                 {result && (result.includes("failed") ? <ErrorBlock message={result} /> : <NoteBlock tone="green" role="status">{result}</NoteBlock>)}
               </div>
               <div className="flex flex-col gap-[var(--gutter)] min-w-0">
@@ -184,9 +194,36 @@ function Login({ onDone }: { onDone: () => void }) {
   );
 }
 
-type Run = (label: string, path: string, body: object) => Promise<boolean>;
+type Run = (label: string, path: string, body: object, method?: string) => Promise<boolean>;
 
-function Ticket({ mids, run }: { mids: Record<string, number>; run: Run }) {
+/** Leverage of one asset with a small edit form; a position that is open locks it (the server refuses the change too). */
+function LeverageControl({ asset, info, locked, run }: { asset: string; info: LeverageInfo | undefined; locked: boolean; run: Run }) {
+  const [v, setV] = useState<string | null>(null);
+  if (!info) return <span className="block text-sm text-text-secondary">lev -</span>;
+  if (v === null) {
+    return (
+      <span className="flex items-center gap-2 text-sm text-text-secondary">
+        {info.leverage}x {info.marginMode}
+        <button type="button" className="underline disabled:no-underline disabled:opacity-50" disabled={locked} title={locked ? "Close the position first" : ""} onClick={() => setV(String(info.leverage))}>Edit</button>
+      </span>
+    );
+  }
+  const n = num(v);
+  const bad = leverageError(n);
+  return (
+    <form className="flex items-center gap-1.5 pt-1" onSubmit={async (e) => {
+      e.preventDefault();
+      if (bad || !confirm(`Set ${labelOf(asset)} leverage to ${n}x isolated?`)) return;
+      if (await run(`Leverage ${labelOf(asset)}`, "/leverage", { asset, leverage: n }, "PUT")) setV(null);
+    }}>
+      <input className="w-14" inputMode="numeric" aria-label={`${labelOf(asset)} leverage`} value={v} onChange={(e) => setV(e.target.value)} autoFocus />
+      <Button tier="ghost" disabled={!!bad} title={bad ?? ""}>Set</Button>
+      <Button tier="ghost" type="button" onClick={() => setV(null)}>Cancel</Button>
+    </form>
+  );
+}
+
+function Ticket({ mids, levs, run }: { mids: Record<string, number>; levs: LeverageInfo[]; run: Run }) {
   const [label, setLabel] = useState<Label>("SP500");
   const [side, setSide] = useState<"long" | "short">("long");
   const [f, setF] = useState({ quantity: "", entry: "", stop: "", tp: "", note: "" });
@@ -201,7 +238,10 @@ function Ticket({ mids, run }: { mids: Record<string, number>; run: Run }) {
   // Mirrors the server-side check; the server stays authoritative.
   const sidesOk = side === "long" ? stop < ref && ref < tp : tp < ref && ref < stop;
   const ready = qty > 0 && ref > 0 && stop > 0 && tp > 0;
-  const warn = ready && !sidesOk ? (side === "long" ? "Long: stop must be below entry, TP above." : "Short: stop must be above entry, TP below.") : "";
+  const lev = levs.find((l) => l.asset === asset)?.leverage;
+  const liq = lev && ref > 0 ? liquidationPrice(side, ref, lev) : NaN;
+  const stopBeyondLiq = ready && sidesOk && Number.isFinite(liq) && (side === "long" ? stop <= liq : stop >= liq);
+  const warn = stopBeyondLiq ? `Stop is beyond the estimated liquidation price ${money(liq)}: the position would liquidate first.` : ready && !sidesOk ? (side === "long" ? "Long: stop must be below entry, TP above." : "Short: stop must be above entry, TP below.") : "";
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -235,6 +275,9 @@ function Ticket({ mids, run }: { mids: Record<string, number>; run: Run }) {
           <Stat label="Risk"><span className="text-red-text">{usd(risk)}</span></Stat>
           <Stat label="Reward"><span className="text-green-text">{usd(reward)}</span></Stat>
           <Stat label="R">{risk > 0 ? (reward / risk).toFixed(2) : "-"}</Stat>
+          <Stat label="Leverage">{lev ? `${lev}x` : "-"}</Stat>
+          <Stat label="Margin">{lev ? usd(qty * ref / lev) : "-"}</Stat>
+          <Stat label="Est. liq">{money(liq)}</Stat>
         </div>
         {warn && <p className="text-sm text-red-text">{warn}</p>}
         <Button tier="neutral" type="submit" className={`w-full h-[var(--control-lg)] ${side === "long" ? "enabled:bg-green enabled:hover:bg-green/85" : "enabled:bg-red enabled:hover:bg-red/85"} enabled:text-body`} disabled={!ready || !sidesOk || busy}>

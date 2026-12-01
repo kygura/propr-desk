@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { CONFIG_BOUNDS, TEXT_MAX } from "./limits.js";
+import { CONFIG_BOUNDS, leverageError, liquidationPrice, MAX_LEVERAGE, TEXT_MAX } from "./limits.js";
 import { DECIMALS } from "./propr.js";
 
 export const asset = z.enum(["xyz:SP500", "xyz:XYZ100"]);
@@ -24,6 +24,15 @@ export const reduceSchema = z
 export const moveStopSchema = z.object({ ...position, triggerPrice: px });
 export const closeSchema = z.object(position);
 export const cancelSchema = z.object({ orderId: id, note });
+export const leverageSchema = z.object({ asset, leverage: z.number().int().min(1).max(MAX_LEVERAGE), note });
+
+/** The stop must trigger before the estimated liquidation price, or the exchange liquidates the position first. */
+export function liquidationStopError(side: "long" | "short", entry: number, stop: number, leverage: number): string | null {
+  const liq = liquidationPrice(side, entry, leverage);
+  return (side === "long" ? stop > liq : stop < liq)
+    ? null
+    : `stop ${stop} is beyond the estimated liquidation price ${liq.toFixed(2)} at ${leverage}x; use a tighter stop or less leverage`;
+}
 
 /** Stop and take-profit must sit on opposite sides of the reference price, the right way round. */
 export function bracketError(s: "long" | "short", ref: number, stop: number, tp: number): string | null {
@@ -49,7 +58,7 @@ export function qtyError(a: z.infer<typeof asset>, qty: number): string | null {
   return Math.abs(qty * d - Math.round(qty * d)) < 1e-6 ? null : `quantity: ${a} allows at most ${DECIMALS[a]} decimals`;
 }
 
-export { CONFIG_BOUNDS, MAX_HEARTBEAT_BYTES, MAX_TICKS, STALE_MS, TEXT_MAX } from "./limits.js";
+export { CONFIG_BOUNDS, leverageError, MAX_HEARTBEAT_BYTES, MAX_TICKS, STALE_MS, TEXT_MAX } from "./limits.js";
 
 // --- Agent control center -------------------------------------------------------------------------------------------
 
@@ -63,6 +72,7 @@ export const configSchema = z.object({
   nearPct: bounded("nearPct"),
   minGapSeconds: bounded("minGapSeconds").int(),
   pollSeconds: bounded("pollSeconds").int(),
+  targetLeverage: bounded("targetLeverage").int(),
 });
 /** PUT body: any subset of the settings. tickNowAt is only set by POST /agent/tick-now. */
 export const configPatchSchema = configSchema.partial().strict().refine((p) => Object.keys(p).length > 0, { message: "no settings given" });

@@ -7,7 +7,21 @@ export const CONFIG_BOUNDS = {
   nearPct: { min: 0.02, max: 2, def: 0.15 },
   minGapSeconds: { min: 60, max: 3600, def: 180 },
   pollSeconds: { min: 10, max: 300, def: 30 },
+  targetLeverage: { min: 1, max: 40, def: 40 }, // the leverage the agent aims for; the competition cap is 40x
 } as const;
+/** Highest leverage the desk accepts for either asset. Propr's public /leverage-limits/effective says 10x but the competition account runs 40x, so this is ours; Propr stays the authority. */
+export const MAX_LEVERAGE = 40;
+/** Isolated margin: the share of the initial-margin distance (entry/leverage) assumed lost to maintenance margin. Conservative for Hyperliquid, whose maintenance margin is 1/(2 x asset max leverage). */
+export const LIQ_BUFFER = 0.5;
+/** Whole numbers from 1 to MAX_LEVERAGE. */
+export function leverageError(leverage: number): string | null {
+  return Number.isInteger(leverage) && leverage >= 1 && leverage <= MAX_LEVERAGE ? null : `leverage must be a whole number from 1 to ${MAX_LEVERAGE}`;
+}
+/** Estimated liquidation price of an isolated position: entry -/+ entry/leverage x (1 - LIQ_BUFFER). */
+export function liquidationPrice(side: "long" | "short", entry: number, leverage: number): number {
+  const d = (entry / leverage) * (1 - LIQ_BUFFER);
+  return side === "long" ? entry - d : entry + d;
+}
 export const MAX_HEARTBEAT_BYTES = 128 * 1024;
 export const MAX_TICKS = 50;
 export const STALE_MS = 5 * 60_000;

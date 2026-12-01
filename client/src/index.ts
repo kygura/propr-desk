@@ -1,9 +1,9 @@
 import type { z } from "zod";
-import type { AgentConfig, AgentView, bracketSchema, cancelSchema, closeSchema, configPatchSchema, Heartbeat, moveStopSchema, reduceSchema } from "../../backend/src/schema.js";
+import type { AgentConfig, AgentView, bracketSchema, cancelSchema, closeSchema, configPatchSchema, Heartbeat, leverageSchema, moveStopSchema, reduceSchema } from "../../backend/src/schema.js";
 import { ulid } from "../../backend/src/ulid.js";
-import type { MutationResult, State } from "../../frontend/src/api.js";
+import type { LeverageInfo, MutationResult, State } from "../../frontend/src/api.js";
 
-export type { MutationResult, Order, Position, State } from "../../frontend/src/api.js";
+export type { LeverageInfo, MutationResult, Order, Position, State } from "../../frontend/src/api.js";
 
 // Request bodies mirror the backend zod schemas; clientId is generated here.
 type Body<T extends z.ZodType> = Omit<z.input<T>, "clientId">;
@@ -12,6 +12,7 @@ export type ReduceArgs = Body<typeof reduceSchema>;
 export type MoveStopArgs = Body<typeof moveStopSchema>;
 export type CloseArgs = Body<typeof closeSchema>;
 export type CancelArgs = z.input<typeof cancelSchema>; // cancel has no clientId: cancelling twice is harmless
+export type LeverageArgs = z.input<typeof leverageSchema>; // PUT is idempotent: no clientId
 export type { AgentConfig, AgentView, Heartbeat };
 export type ConfigPatch = z.input<typeof configPatchSchema>;
 
@@ -100,6 +101,8 @@ export function createClient({ baseUrl, password }: ClientOptions) {
     moveStop: (a: MoveStopArgs) => mutate("/move-stop", a),
     close: (a: CloseArgs) => mutate("/close", a),
     cancel: (a: CancelArgs) => call<MutationResult>("/cancel", a),
+    leverage: () => call<LeverageInfo[]>("/leverage"),
+    setLeverage: (a: LeverageArgs) => call<MutationResult>("/leverage", a, "PUT"),
     agent: () => call<AgentView>("/agent"),
     agentConfig: (patch: ConfigPatch) => call<{ config: AgentConfig }>("/agent/config", patch, "PUT"),
     agentTickNow: () => call<{ config: AgentConfig }>("/agent/tick-now", {}),

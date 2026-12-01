@@ -87,6 +87,12 @@ describe("PUT /api/agent/config", () => {
     }
   });
 
+  test("targetLeverage must be a whole number", async () => {
+    const c = await login();
+    expect((await call("PUT", "/agent/config", c, { targetLeverage: 12.5 })).status).toBe(400);
+    expect((await (await call("PUT", "/agent/config", c, { targetLeverage: 20 })).json()).config.targetLeverage).toBe(20);
+  });
+
   test("partial update merges; unknown keys, wrong types and empty bodies are rejected", async () => {
     const c = await login();
     await call("PUT", "/agent/config", c, { movePct: 1 });

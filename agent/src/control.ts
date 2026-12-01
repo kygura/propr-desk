@@ -1,6 +1,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { z } from "zod";
+import { CONFIG_BOUNDS } from "../../backend/src/limits.js";
 import { agentConfigSchema, DEFAULT_CONFIG } from "../../backend/src/schema.js";
 import type { AgentConfig, DeskClient, Heartbeat } from "../../client/src/index.js";
 import pkg from "../package.json" with { type: "json" };
@@ -20,7 +21,9 @@ export function estimateCost(t: { in: number; out: number; cacheRead: number; ca
   return (t.in * 4 + t.out * 20 + t.cacheRead * 0.2 + (t.cacheWrite ?? 0) * 5) / 1e6 + searches * 0.01;
 }
 
-const replySchema = z.object({ config: agentConfigSchema, conflict: z.boolean().optional() });
+// A desk or a saved config from before targetLeverage existed lacks it: take the default instead of rejecting the whole config.
+const wireConfig = agentConfigSchema.extend({ targetLeverage: agentConfigSchema.shape.targetLeverage.default(CONFIG_BOUNDS.targetLeverage.def) });
+const replySchema = z.object({ config: wireConfig, conflict: z.boolean().optional() });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export interface ControlOptions {
@@ -85,7 +88,7 @@ export function createControl(desk: Pick<DeskClient, "agentHeartbeat">, envDry: 
 
   function loadSaved(): AgentConfig | null {
     try {
-      const parsed = agentConfigSchema.safeParse(JSON.parse(readFileSync(opts.stateFile!, "utf8")));
+      const parsed = wireConfig.safeParse(JSON.parse(readFileSync(opts.stateFile!, "utf8")));
       return parsed.success ? parsed.data : null;
     } catch {
       return null;

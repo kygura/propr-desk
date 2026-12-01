@@ -166,3 +166,14 @@ export function placeReduce(a: {
 export function cancelOrder(orderId: string) {
   return propr("POST", `/accounts/${accountId()}/orders/${orderId}/cancel`, {});
 }
+
+/** Per-asset margin config: Propr keeps leverage and margin mode here; `configId` is what an update needs. */
+export async function getMarginConfig(asset: Asset) {
+  const c = await propr("GET", `/accounts/${accountId()}/margin-config/${asset}`);
+  return { configId: String(c.configId), asset, leverage: Number(c.leverage), marginMode: String(c.marginMode) };
+}
+
+/** Always isolated: a cross position would put the whole account behind one trade. */
+export function setMarginConfig(configId: string, asset: Asset, leverage: number) {
+  return propr("PUT", `/accounts/${accountId()}/margin-config/${configId}`, { exchange: "hyperliquid", asset, marginMode: "isolated", leverage });
+}

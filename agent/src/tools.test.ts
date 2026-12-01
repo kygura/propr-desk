@@ -18,19 +18,24 @@ const state = (over: Partial<State["account"]> = {}): State => ({
   mids: { "xyz:SP500": 7000, "xyz:XYZ100": 27000 },
 });
 
-function fakeClient(s: State = state()): DeskClient {
+const levs = (sp = 40, nq = 25) => [
+  { asset: "xyz:SP500", leverage: sp, max: 40, marginMode: "isolated" },
+  { asset: "xyz:XYZ100", leverage: nq, max: 40, marginMode: "isolated" },
+];
+let levReads: number;
+function fakeClient(s: State = state(), lev = levs()): DeskClient {
   const rec = (tool: string) => async (args: any) => (sent.push({ tool, args }), { ok: true as const, orderIds: ["o1"], notify: "queued" as const });
-  return { state: async () => s, bracket: rec("bracket"), reduce: rec("reduce"), moveStop: rec("moveStop"), close: rec("close"), cancel: rec("cancel") } as DeskClient;
+  return { state: async () => s, leverage: async () => (levReads++, lev), setLeverage: rec("setLeverage"), bracket: rec("bracket"), reduce: rec("reduce"), moveStop: rec("moveStop"), close: rec("close"), cancel: rec("cancel") } as DeskClient;
 }
 
 const tool = (client: DeskClient, dry: boolean, name: string, paused = false) => {
   const t = makeTools({ client, dry: () => dry, paused: () => paused, journal: (l) => journal.push(l), thesisFile }).find((x) => x.name === name)!;
   return (input: object) => t.run(input);
 };
-const bracket = { asset: "xyz:SP500", side: "long", quantity: 1, stop: 6900, take_profit: 7200, reason: "t" };
+const bracket = { asset: "xyz:SP500", side: "long", quantity: 1, stop: 6950, take_profit: 7200, reason: "t" };
 
 beforeEach(() => {
-  fetched = []; journal = []; sent = [];
+  fetched = []; journal = []; sent = []; levReads = 0;
   globalThis.fetch = (async (url: any) => {
     fetched.push(String(url));
     throw new Error("network is off in tests");
@@ -64,7 +69,54 @@ describe("open_bracket guards", () => {
   });
   test("a valid order reaches the client with snake_case mapped and the reason as note", async () => {
     await tool(fakeClient(), false, "open_bracket")({ ...bracket, entry_price: 7010 });
-    expect(sent).toEqual([{ tool: "bracket", args: { asset: "xyz:SP500", side: "long", quantity: 1, stop: 6900, takeProfit: 7200, entryPrice: 7010, note: "t" } }]);
+    expect(sent).toEqual([{ tool: "bracket", args: { asset: "xyz:SP500", side: "long", quantity: 1, stop: 6950, takeProfit: 7200, entryPrice: 7010, note: "t" } }]);
+  });
+});
+
+describe("leverage", () => {
+  const long = { ...bracket, stop: 6950 }; // 0.71% stop distance: inside the liquidation at 40x (1.25%)
+  test("the margin check uses the desk's leverage, not a constant", async () => {
+    // 10k used + 12 * 7000 = 84k notional: 12.1k margin at 40x passes the 40k cap, 52k at 2x does not
+    await expect(tool(fakeClient(state(), levs(2)), false, "open_bracket")({ ...long, quantity: 12 })).rejects.toThrow("at 2x leverage");
+    const ok = await tool(fakeClient(state(), levs(40)), false, "open_bracket")({ ...long, quantity: 12 });
+    expect(JSON.parse(ok).ok).toBe(true);
+  });
+  test("leverage is read once per tool set and refreshed after set_leverage", async () => {
+    const client = fakeClient();
+    const t = makeTools({ client, dry: () => false, paused: () => false, journal: () => {}, thesisFile });
+    const run = (n: string, i: object) => t.find((x) => x.name === n)!.run(i);
+    await run("open_bracket", long);
+    await run("open_bracket", long);
+    expect(levReads).toBe(1);
+    await run("set_leverage", { asset: "xyz:SP500", leverage: 20, reason: "t" });
+    await run("open_bracket", long);
+    expect(levReads).toBe(2);
+  });
+  test("a stop beyond the estimated liquidation is rejected, a closer one passes", async () => {
+    // 40x: liquidation ~0.5/40 = 1.25% from entry, i.e. 6912.5 for a long at 7000
+    await expect(tool(fakeClient(), false, "open_bracket")({ ...long, stop: 6900 })).rejects.toThrow("beyond the estimated liquidation price 6912.50");
+    await tool(fakeClient(), false, "open_bracket")({ ...long, stop: 6920 });
+    await expect(tool(fakeClient(), false, "open_bracket")({ ...long, side: "short", stop: 7100, take_profit: 6800 })).rejects.toThrow("beyond the estimated liquidation price 7087.50");
+    await tool(fakeClient(), false, "open_bracket")({ ...long, side: "short", stop: 7080, take_profit: 6800 });
+    expect(sent).toHaveLength(2);
+  });
+  test("lower leverage widens the room for the stop", async () => {
+    await tool(fakeClient(state(), levs(10)), false, "open_bracket")({ ...long, stop: 6900 });
+    expect(sent).toHaveLength(1);
+  });
+  test("set_leverage sends the whole number to the desk and rejects bad values", async () => {
+    const run = tool(fakeClient(), false, "set_leverage");
+    await expect(run({ asset: "xyz:SP500", leverage: 41, reason: "t" })).rejects.toThrow("whole number from 1 to 40");
+    await expect(run({ asset: "xyz:SP500", leverage: 12.5, reason: "t" })).rejects.toThrow("whole number");
+    await expect(run({ asset: "BTC", leverage: 5, reason: "t" })).rejects.toThrow("asset must be one of");
+    await run({ asset: "xyz:XYZ100", leverage: 30, reason: "t" });
+    expect(sent).toEqual([{ tool: "setLeverage", args: { asset: "xyz:XYZ100", leverage: 30, note: "t" } }]);
+  });
+  test("set_leverage is refused while paused or dry, and nothing is sent", async () => {
+    const a = { asset: "xyz:SP500", leverage: 20, reason: "t" };
+    expect(await tool(fakeClient(), false, "set_leverage", true)(a)).toStartWith("PAUSED");
+    expect(await tool(fakeClient(), true, "set_leverage")(a)).toStartWith("DRY_RUN");
+    expect(sent).toEqual([]);
   });
 });
 
@@ -93,6 +145,7 @@ describe("DRY_RUN", () => {
     ["move_stop", { position_id: "p", asset: "xyz:SP500", position_side: "long", quantity: 1, trigger_price: 6900, reason: "t" }],
     ["close_position", { position_id: "p", asset: "xyz:SP500", position_side: "long", quantity: 1, reason: "t" }],
     ["cancel_order", { order_id: "o1", reason: "t" }],
+    ["set_leverage", { asset: "xyz:SP500", leverage: 20, reason: "t" }],
   ];
   test.each(calls)("%s logs instead of sending", async (name, input) => {
     const out = await tool(fakeClient(), true, name)(input);
@@ -108,11 +161,11 @@ describe("DRY_RUN", () => {
       paths.push(p);
       return p === "/api/login"
         ? new Response("{}", { headers: { "set-cookie": "__Host-session=x; Path=/" } })
-        : Response.json(state());
+        : Response.json(p === "/api/leverage" ? levs() : state());
     }) as unknown as typeof fetch;
     const client = createClient({ baseUrl: "https://desk.test", password: "pw" });
     for (const [name, input] of calls) await tool(client, true, name)(input);
-    expect(paths.filter((p) => p !== "/api/login" && p !== "/api/state")).toEqual([]);
+    expect(paths.filter((p) => p !== "/api/login" && p !== "/api/state" && p !== "/api/leverage")).toEqual([]);
   });
   test("write_journal still writes", async () => {
     expect(await tool(fakeClient(), true, "write_journal")({ note: "hold" })).toBe("ok");
@@ -144,6 +197,7 @@ describe("paused", () => {
       ["move_stop", { position_id: "p1", asset: "xyz:SP500", position_side: "long", quantity: 1, trigger_price: 6900, reason: "t" }],
       ["close_position", { position_id: "p1", asset: "xyz:SP500", position_side: "long", quantity: 1, reason: "t" }],
       ["cancel_order", { order_id: "o1", reason: "t" }],
+      ["set_leverage", { asset: "xyz:SP500", leverage: 20, reason: "t" }],
     ];
     for (const [name, input] of calls) {
       expect(await tool(fakeClient(), false, name, true)(input)).toStartWith("PAUSED");

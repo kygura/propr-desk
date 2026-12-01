@@ -2,7 +2,7 @@ import { waitUntil } from "@vercel/functions";
 import { getAccount, getPositions } from "./propr.js";
 
 export interface OrderEvent {
-  action: "bracket" | "reduce" | "cancel" | "move-stop" | "close";
+  action: "bracket" | "reduce" | "cancel" | "move-stop" | "close" | "leverage";
   summary: string;
   note?: string;
   request: unknown;

@@ -1,13 +1,12 @@
 import { appendFileSync, writeFileSync } from "node:fs";
 import { z } from "zod";
-import { bracketError, qtyError, triggerError } from "../../backend/src/schema.js";
-import type { DeskClient, MutationResult, State } from "../../client/src/index.js";
+import { MAX_LEVERAGE } from "../../backend/src/limits.js";
+import { bracketError, leverageError, liquidationStopError, qtyError, triggerError } from "../../backend/src/schema.js";
+import type { DeskClient, LeverageInfo, MutationResult, State } from "../../client/src/index.js";
 
 export const ASSETS = ["xyz:SP500", "xyz:XYZ100"] as const;
 export const MAX_MARGIN_FRAC = 0.8; // total initial margin incl. the new order must stay under this share of balance
 export const MAX_ENTRY_NOTIONAL = 600_000; // per new entry
-/** The deployed API exposes no margin config; these are the leverages the playbook uses (override with LEVERAGE_SP500 / LEVERAGE_XYZ100). */
-const leverage = (asset: string) => Number(process.env[`LEVERAGE_${asset.split(":")[1]}`]) || (asset === "xyz:SP500" ? 40 : 25);
 
 export interface Ctx {
   client: DeskClient;
@@ -59,6 +58,10 @@ const summary = (r: MutationResult) =>
   JSON.stringify({ ok: r.ok, orderIds: r.orderIds, cancelled: r.cancelled, failed: r.failed, warning: r.warning });
 
 export function makeTools({ client, dry, paused, journal, thesisFile }: Ctx): ToolSpec[] {
+  // The real leverage per asset, read from the desk once per tick (makeTools runs per tick) and again after set_leverage.
+  let levs: Promise<Map<string, LeverageInfo>> | undefined;
+  const leverages = () => (levs ??= client.leverage().then((r) => new Map(r.map((l) => [l.asset, l])), (e) => { levs = undefined; throw e; }));
+
   /** Every mutating tool funnels through here: pause and DRY_RUN log the intent and never touch the API. */
   async function mutate(desc: string, send: () => Promise<MutationResult>): Promise<string> {
     if (paused()) {
@@ -79,7 +82,10 @@ export function makeTools({ client, dry, paused, journal, thesisFile }: Ctx): To
       name: "get_state",
       description: "Account balance, margin, live mid prices, open positions (with positionId) and working orders (with orderId).",
       inputSchema: z.object({}),
-      run: async () => fmt(await client.state()),
+      run: async () => {
+        const levels = await leverages().then((m) => [...m.values()].map((l) => `LEV ${l.asset} ${l.leverage}x ${l.marginMode} max=${l.max}`), () => []);
+        return [fmt(await client.state()), ...levels].join("\n");
+      },
     },
     {
       name: "get_candles",
@@ -124,14 +130,35 @@ export function makeTools({ client, dry, paused, journal, thesisFile }: Ctx): To
         if (err) throw new Error(err);
         const notional = a.quantity * px;
         if (notional > MAX_ENTRY_NOTIONAL) throw new Error(`notional ${Math.round(notional)} exceeds cap ${MAX_ENTRY_NOTIONAL}`);
-        const lev = leverage(a.asset);
+        const lev = (await leverages()).get(a.asset)?.leverage;
+        if (!lev) throw new Error(`no leverage known for ${a.asset}`);
         const margin = Number(s.account.totalInitialMargin) + notional / lev;
         if (margin > MAX_MARGIN_FRAC * Number(s.account.balance)) {
-          throw new Error(`margin would be ${Math.round(margin)}, over ${MAX_MARGIN_FRAC * 100}% of balance (assuming ${lev}x leverage)`);
+          throw new Error(`margin would be ${Math.round(margin)}, over ${MAX_MARGIN_FRAC * 100}% of balance (at ${lev}x leverage)`);
         }
+        const liq = liquidationStopError(a.side, px, a.stop, lev);
+        if (liq) throw new Error(liq);
         return mutate(
           `OPEN ${a.side} ${a.asset} qty=${a.quantity} entry=${a.entry_price ?? "MKT"} SL=${a.stop} TP=${a.take_profit} | ${a.reason}`,
           () => client.bracket({ asset: a.asset as (typeof ASSETS)[number], side: a.side, quantity: a.quantity, stop: a.stop, takeProfit: a.take_profit, entryPrice: a.entry_price, note: a.reason }),
+        );
+      },
+    },
+    {
+      name: "set_leverage",
+      description: `Set the isolated leverage of an asset (1-${MAX_LEVERAGE}, whole numbers). Refused while that asset has an open position. Applies to the next entry.`,
+      inputSchema: z.object({ asset, leverage: z.number().int().min(1).max(MAX_LEVERAGE), reason }),
+      run: async (a: { asset: string; leverage: number; reason: string }) => {
+        guardAsset(a.asset);
+        const bad = leverageError(a.leverage);
+        if (bad) throw new Error(bad);
+        return mutate(
+          `SET LEVERAGE ${a.asset} ${a.leverage}x | ${a.reason}`,
+          async () => {
+            const r = await client.setLeverage({ asset: a.asset as (typeof ASSETS)[number], leverage: a.leverage, note: a.reason });
+            levs = undefined;
+            return r;
+          },
         );
       },
     },

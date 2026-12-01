@@ -8,6 +8,8 @@ process.env.APP_PASSWORD = PASSWORD;
 process.env.SESSION_SECRET = "s".repeat(32);
 
 import { app, bracketError, bracketSchema, qtyError, triggerError } from "../src/app";
+import { MAX_LEVERAGE } from "../src/limits";
+import { leverageError, liquidationStopError } from "../src/schema";
 import { notify, queueNotify } from "../src/notify";
 import { deriveUlid, ulid } from "../src/ulid";
 
@@ -15,6 +17,7 @@ const realFetch = globalThis.fetch;
 type Call = { url: string; method: string; headers: Record<string, string>; body: any };
 let calls: Call[] = [];
 let working: any[] = []; // what Propr "has" as working orders
+let positions: any[] = []; // and as open positions
 let place: (body: any) => Response; // handler for POST /orders
 
 const okPlace = (body: any) => {
@@ -28,6 +31,7 @@ const rejectPlace = (body: any) =>
 beforeEach(() => {
   calls = [];
   working = [];
+  positions = [];
   place = okPlace;
   process.env.APP_PASSWORD = PASSWORD;
   process.env.SESSION_SECRET = "s".repeat(32);
@@ -43,7 +47,12 @@ beforeEach(() => {
       if (call.method === "POST" && u.endsWith("/orders")) return place(call.body);
       if (call.method === "POST" && u.endsWith("/cancel")) return Response.json({}, { status: 201 });
       if (u.includes("/orders?")) return Response.json({ data: working.filter((o) => o.status === new URL(u).searchParams.get("status")) });
-      if (u.endsWith("/positions?status=open")) return Response.json({ data: [] });
+      if (u.includes("/margin-config/")) {
+        if (call.method === "PUT") return Response.json({ configId: u.split("/").pop(), ...call.body, leverage: String(call.body.leverage) });
+        const a = u.split("/margin-config/")[1]!;
+        return Response.json({ configId: `urn:prp-margin-config:${a.split(":")[1]}`, asset: a, marginMode: "isolated", leverage: a === "xyz:SP500" ? "40" : "25" });
+      }
+      if (u.endsWith("/positions?status=open")) return Response.json({ data: positions });
       return Response.json({ balance: "1000", totalUnrealizedPnl: "0", availableBalance: "900", totalInitialMargin: "100" });
     }
     return Response.json({});
@@ -429,4 +438,67 @@ test("foreign Origin on JSON POST is rejected before reaching Propr", async () =
     body: JSON.stringify({ orderId: "urn:prp-order:abc" }),
   });
   expect(res.status).toBe(403);
+});
+
+describe("leverage", () => {
+  const put = (cookie: string, body: unknown) =>
+    app.request("/api/leverage", { method: "PUT", headers: { ...JSON_H, cookie }, body: JSON.stringify(body) });
+  const margin = (m: string) => calls.filter((c) => c.method === m && c.url.includes("/margin-config/"));
+
+  test("validation: whole numbers from 1 to the max", () => {
+    expect(leverageError(1)).toBeNull();
+    expect(leverageError(MAX_LEVERAGE)).toBeNull();
+    for (const bad of [0, -3, 12.5, MAX_LEVERAGE + 1, NaN]) expect(leverageError(bad)).not.toBeNull();
+  });
+
+  test("liquidation guard: long stop must sit above, short stop below, the estimated liquidation", () => {
+    // 40x: liquidation = entry -/+ entry/40 x 0.5 = 1.25%
+    expect(liquidationStopError("long", 7000, 6920, 40)).toBeNull();
+    expect(liquidationStopError("long", 7000, 6912.5, 40)).not.toBeNull(); // exactly on it is too late
+    expect(liquidationStopError("long", 7000, 6900, 40)).toContain("6912.50");
+    expect(liquidationStopError("short", 7000, 7080, 40)).toBeNull();
+    expect(liquidationStopError("short", 7000, 7100, 40)).toContain("7087.50");
+    expect(liquidationStopError("long", 7000, 6700, 10)).toBeNull(); // 5% liquidation room at 10x: 6650
+    expect(liquidationStopError("long", 7000, 6600, 10)).not.toBeNull();
+  });
+
+  test("GET lists leverage, margin mode and max per asset without leaking the configId", async () => {
+    const res = await app.request("/api/leverage", { headers: { cookie: await login() } });
+    expect(await res.json()).toEqual([
+      { asset: "xyz:SP500", leverage: 40, marginMode: "isolated", max: MAX_LEVERAGE },
+      { asset: "xyz:XYZ100", leverage: 25, marginMode: "isolated", max: MAX_LEVERAGE },
+    ]);
+  });
+
+  test("PUT sets isolated leverage through the margin-config id and notifies", async () => {
+    const res = await put(await login(), { asset: "xyz:XYZ100", leverage: 30 });
+    expect(res.status).toBe(200);
+    expect((await res.json() as any).notify).toBe("queued");
+    const [c] = margin("PUT");
+    expect(c!.url).toEndWith("/margin-config/urn:prp-margin-config:XYZ100");
+    expect(c!.body).toEqual({ exchange: "hyperliquid", asset: "xyz:XYZ100", marginMode: "isolated", leverage: 30 });
+  });
+
+  test("PUT rejects bad leverage and unknown assets before touching Propr", async () => {
+    const cookie = await login();
+    for (const body of [{ asset: "xyz:SP500", leverage: 0 }, { asset: "xyz:SP500", leverage: MAX_LEVERAGE + 1 }, { asset: "xyz:SP500", leverage: 12.5 }, { asset: "BTC", leverage: 5 }, { asset: "xyz:SP500" }]) {
+      expect((await put(cookie, body)).status).toBe(400);
+    }
+    expect(proprCalls().length).toBe(0);
+  });
+
+  test("PUT is refused with 409 while the asset has an open position, but not for the other asset", async () => {
+    positions = [{ positionId: "p1", asset: "xyz:SP500", positionSide: "long", quantity: "1" }];
+    const cookie = await login();
+    const res = await put(cookie, { asset: "xyz:SP500", leverage: 20 });
+    expect(res.status).toBe(409);
+    expect((await res.json() as any).error).toContain("open position");
+    expect(margin("PUT")).toEqual([]);
+    expect((await put(cookie, { asset: "xyz:XYZ100", leverage: 20 })).status).toBe(200);
+  });
+
+  test("PUT needs a session", async () => {
+    expect((await put("", { asset: "xyz:SP500", leverage: 20 })).status).toBe(401);
+    expect(calls.length).toBe(0);
+  });
 });

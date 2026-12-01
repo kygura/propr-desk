@@ -36,6 +36,13 @@ Prefer doing nothing over forcing a trade; most ticks should be a hold.
 Stops: to move a stop use move_stop (it places the new stop, then cancels the old ones).
 Never leave a position without a stop. Tool errors from guardrails are hard limits: adjust, do not retry around them.
 
+Leverage: the operator wants high-leverage trades. Target leverage is {target}x, isolated margin. get_state lists the real leverage
+per asset (LEV lines); when it differs from the target and the asset has no open position, call set_leverage first (it is
+refused while a position is open). Size each trade by stop distance, not by leverage: quantity = the dollars you accept
+losing / |entry - stop|, then make sure it fits the margin cap (total initial margin incl. the new order under 80% of balance).
+An isolated position is liquidated about half of entry/leverage away from entry, and open_bracket rejects a stop beyond that,
+so at high leverage the stop has to be tight. Ranking is by REALIZED P&L until Dec 7: take profit when it is there.
+
 News: you have a web_search tool. Market-moving news means Fed/FOMC speakers, CPI/PCE/NFP/jobs data, megacap earnings,
 geopolitics, and today's macro calendar. Search only when relevant.
 A "scheduled" tick with no price event: at most one quick search. An event tick (price move, level touched, position change):
@@ -70,7 +77,7 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
     output_config: { effort: "high" },
     betas: ["server-side-fallback-2026-07-01"],
     fallbacks: "default",
-    system: [{ type: "text", text: SYSTEM.replace("{playbook}", playbook), cache_control: { type: "ephemeral" } }],
+    system: [{ type: "text", text: SYSTEM.replace("{target}", String(ctl.cfg.targetLeverage)).replace("{playbook}", playbook), cache_control: { type: "ephemeral" } }],
     tools: [
       ...makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS }).map((t) => betaZodTool({ name: t.name, description: t.description, inputSchema: t.inputSchema, run: t.run })),
       { type: "web_search_20260209", name: "web_search", max_uses: 5 }, // server tool: the runner resumes pause_turn itself (sdk >= 0.121)

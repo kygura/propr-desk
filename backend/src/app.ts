@@ -5,9 +5,10 @@ import { csrf } from "hono/csrf";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 import { agentRoutes } from "./agent.js";
+import { MAX_LEVERAGE } from "./limits.js";
 import { queueNotify, type OrderEvent } from "./notify.js";
 import * as propr from "./propr.js";
-import { asset, bracketError, bracketSchema, cancelSchema, closeSchema, moveStopSchema, qtyError, reduceSchema, triggerError } from "./schema.js";
+import { asset, bracketError, bracketSchema, cancelSchema, closeSchema, leverageSchema, moveStopSchema, qtyError, reduceSchema, triggerError } from "./schema.js";
 export { bracketError, bracketSchema, cancelSchema, closeSchema, moveStopSchema, qtyError, reduceSchema, triggerError };
 
 const COOKIE = "session"; // sent as __Host-session (Secure, Path=/, no Domain)
@@ -252,5 +253,28 @@ app.post("/cancel", async (c) => {
   return finish(c, {
     action: "cancel", note: a.note, request: a,
     summary: `CANCEL ${a.orderId}${withNote(a)}`,
+  }, response, null);
+});
+
+const ASSETS = asset.options;
+
+app.get("/leverage", async (c) =>
+  c.json(await Promise.all(ASSETS.map(async (a) => {
+    const { configId: _, ...cfg } = await propr.getMarginConfig(a);
+    return { ...cfg, max: MAX_LEVERAGE };
+  }))),
+);
+
+// Propr's docs do not say what a leverage change does to a live position, so one is never touched: reject while the asset has any.
+app.put("/leverage", async (c) => {
+  const a = await parse(leverageSchema, c);
+  if ((await propr.getPositions()).some((p) => p.asset === a.asset)) {
+    return c.json({ error: `${a.asset} has an open position: close it before changing leverage` }, 409);
+  }
+  const before = await propr.getMarginConfig(a.asset);
+  const response = await propr.setMarginConfig(before.configId, a.asset, a.leverage);
+  return finish(c, {
+    action: "leverage", note: a.note, request: a,
+    summary: `LEVERAGE ${a.asset} ${before.leverage}x ${before.marginMode} -> ${a.leverage}x isolated${withNote(a)}`,
   }, response, null);
 });
