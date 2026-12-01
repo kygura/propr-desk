@@ -22,6 +22,7 @@ import { createChaser, createChaseStore, parseBias, type ChaseStore } from "./ch
 import { levelsInReach, thesisLevels } from "./levels.js";
 import { createFlow } from "./flow.js";
 import { applyTune, TUNE_KEYS, TUNES_PER_DAY, type TuneCfg } from "./tune.js";
+import { dedupeStale, wakeBrackets } from "./ladder.js";
 import { createUpkeep, findBrackets } from "./upkeep.js";
 import { notify, positionAlert, setNotifyDry } from "./notify.js";
 import { buildSnapshot, parseScreen, triggers } from "./screen.js";
@@ -187,7 +188,7 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
     journal(skip);
     return { handled: true, beat: { at: new Date().toISOString(), wake, decision: skip, stopReason: null, tokens: { in: 0, out: 0, cacheRead: 0 }, costUsd: 0 } };
   }
-  const stale = staleSetups(state.orders, state.mids, state.positions, nowMs, { ...cfg, tickSeconds: anyActive(reg) ? cfg.activeTickSeconds : cfg.quietTickSeconds }, flaggedStale, quiet).map((s) => ({ orderId: s.orderId, asset: s.asset, text: staleLine(s) }));
+  const stale = dedupeStale(staleSetups(state.orders, state.mids, state.positions, nowMs, { ...cfg, tickSeconds: anyActive(reg) ? cfg.activeTickSeconds : cfg.quietTickSeconds }, flaggedStale, quiet).map((s) => ({ orderId: s.orderId, asset: s.asset, text: staleLine(s) })), state.orders);
   if (mode === "ok") await refreshNews(anthropic, wake, nowMs, pay);
 
   const last = ledger.state.lastEscalationAt;
@@ -324,7 +325,7 @@ async function waitForWake(desk: DeskClient, last: Snap): Promise<Wake> {
       const reg = regimeNow(), atr = await atrs();
       const quiet = quietAssets(reg, [...full, ...orders]);
       const tickSec = anyActive(reg) ? activeTickSeconds : quietTickSeconds; // scheduled backstop: often while a market is active, rarely when all are quiet
-      const reason = wakeReason({ tickSec, movePct, moveAtr, approachAtr, nearPct, minGapSec }, last, { at, mids, positions }, [...levels, ...thesis], { atr, quiet, armed, thesisSeen, sessionOf: (a) => sessionKey(at, a, ledger.state.events), brackets: findBrackets(orders).map((b) => ({ orderId: b.entryId, asset: b.asset, side: b.side, price: b.price })), missed: missedAt, justOpened: justOpened(at, ledger.state.events) });
+      const reason = wakeReason({ tickSec, movePct, moveAtr, approachAtr, nearPct, minGapSec }, last, { at, mids, positions }, [...levels, ...thesis], { atr, quiet, armed, thesisSeen, sessionOf: (a) => sessionKey(at, a, ledger.state.events), brackets: wakeBrackets(findBrackets(orders)), missed: missedAt, justOpened: justOpened(at, ledger.state.events) });
       if (reason) {
         const alert = positionAlert(reason, mids, full, lastPnl); // opened / closed / changed: a phone alert from what this poll already holds
         if (alert) notify(alert);

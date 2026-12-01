@@ -3,7 +3,7 @@ import { noteIssue, writeAtomic } from "./atomic.js";
 import { z } from "zod";
 import { ASSET_IDS, ASSET_LIST, ASSETS, isAsset, labelOf, type AssetId } from "../../backend/src/assets.js";
 import { closedOnly, type Candle } from "../../backend/src/candles.js";
-import { atr, atrStopError, entryGuardError, looserStopError, levelError, limitEntryError, rrError, SWING_BARS, swingLevels, thesisPrices, type LevelSource } from "../../backend/src/guards.js";
+import { atr, atrStopError, entryGuardError, extremeError, looserStopError, levelError, limitEntryError, rrError, SWING_BARS, swingLevels, thesisPrices, type LevelSource } from "../../backend/src/guards.js";
 import { factorsLine, FACTORS, marginQty, scoreEntry, scoreTag, sizeFraction, type Claims, type Confidence } from "./confidence.js";
 import { breakevenError, currentStop, planFromOrder, planFromPosition, type BreakevenStore } from "./breakeven.js";
 import { BLACKOUT_AFTER_MIN, BLACKOUT_BEFORE_MIN, eventForAsset, type EventRec } from "./events.js";
@@ -15,6 +15,7 @@ import { accountEquity } from "../../backend/src/account.js";
 import { accountText } from "./screen.js";
 import { chasePrice, parseBias, type ChaseStore } from "./chase.js";
 import { notify } from "./notify.js";
+import { avgPrice, findLadders, ladderLine, ladderShape, ladderView, splitLadder, withLadderMates, type Distribution } from "./ladder.js";
 import { afterTrouble, bracketsText, cancelQuiet, findBrackets, liqLines, maxLeverage, releverBrackets, releverHandover } from "./upkeep.js";
 import { planTune, tuneSchema, TUNE_KEYS, TUNES_PER_DAY, type TuneCfg } from "./tune.js";
 import { MAX_LEVERAGE } from "../../backend/src/limits.js";
@@ -81,7 +82,7 @@ export function journalTo(file: string, dry: () => boolean) {
 interface Verified { now: number; closed4h: Candle[]; closed1d: Candle[]; thesisText: string }
 
 /** The entry rules that need more than the order itself: the event blackout, the daily and re-entry limits, and (shared with the server) the limit / RR / ATR / extreme guard, then the level anchor. */
-async function checkEntryRules(r: EntryRules, thesisFile: string, a: { asset: string; side: "long" | "short"; stop: number; take_profit: number; entry_price?: number; level?: number; level_source?: LevelSource; mode?: "level" | "chase" }, mid: number): Promise<Verified> {
+async function checkEntryRules(r: EntryRules, thesisFile: string, a: { asset: string; side: "long" | "short"; stop: number; take_profit: number; entry_price?: number; level?: number; level_source?: LevelSource; mode?: "level" | "chase" | "ladder"; /** a ladder: its nearest rung is `entry_price`; the farthest and the size-weighted average are judged too */ ladder?: { far: number; avg: number } }, mid: number): Promise<Verified> {
   const c = r.cfg(), now = r.now?.() ?? Date.now(), id = a.asset as AssetId;
   if (!c.quietEntries && r.regime?.(id) === "quiet") throw new Error(`${ASSETS[id].label} is in a quiet regime (no session window or scheduled event for it from 90 minutes before to its end): new entries are blocked there; manage existing positions, or place the limit at the next session's T-90 plan wake`);
   const ev = r.blackout();
@@ -108,12 +109,17 @@ async function checkEntryRules(r: EntryRules, thesisFile: string, a: { asset: st
     throw new Error(`cannot verify the entry: candles unavailable (${(e as Error).message})`);
   }
   // a chase skips the offset, non-marketable and 60-minute extreme rules, and keeps reward:risk and the ATR stop floor
-  const guard = chase ? (rrError(a.entry_price!, a.stop, a.take_profit, c.minRR) ?? atrStopError(a.entry_price!, a.stop, atr(closedOnly(c4h, "4h", now)), c.minStopAtr)) : entryGuardError({ side: a.side, entry: a.entry_price, mid, stop: a.stop, tp: a.take_profit, cfg: c, now, candles5m: c5, candles4h: c4h });
+  // a ladder: the offset and the anti-chase rule bind its nearest rung, the stop floor its farthest (closest to the stop), reward:risk its size-weighted average
+  const lad = a.ladder;
+  const guard = chase ? (rrError(a.entry_price!, a.stop, a.take_profit, c.minRR) ?? atrStopError(a.entry_price!, a.stop, atr(closedOnly(c4h, "4h", now)), c.minStopAtr))
+    : lad ? (rrError(lad.avg, a.stop, a.take_profit, c.minRR) ?? atrStopError(lad.far, a.stop, atr(closedOnly(c4h, "4h", now)), c.minStopAtr) ?? extremeError(a.side, a.entry_price!, c5.filter((k) => k.t >= now - 3_600_000)))
+    : entryGuardError({ side: a.side, entry: a.entry_price, mid, stop: a.stop, tp: a.take_profit, cfg: c, now, candles5m: c5, candles4h: c4h });
   if (guard) throw new Error(guard);
   let thesisText = "";
   try { thesisText = readFileSync(thesisFile, "utf8"); } catch { /* no thesis file yet */ }
   const lvl = levelError({
-    entry: chase ? a.stop : a.entry_price!, level: a.level, source: a.level_source, tolerancePct: c.levelTolerancePct, thesis: thesisPrices(thesisText),
+    entry: chase ? a.stop : lad ? Math.min(Math.max(a.level, Math.min(a.entry_price!, lad.far)), Math.max(a.entry_price!, lad.far)) : a.entry_price!, // a ladder's level may sit anywhere in its zone
+    level: a.level, source: a.level_source, tolerancePct: c.levelTolerancePct, thesis: thesisPrices(thesisText),
     swings4h: swingLevels(closedOnly(c4h, "4h", now), SWING_BARS["4h"]), swings1d: swingLevels(closedOnly(c1d, "1d", now), SWING_BARS["1d"]),
   });
   if (lvl) throw new Error(lvl);
@@ -130,11 +136,12 @@ const reason = z.string().min(1).max(400).describe("one line explaining why, wri
 const price = (what: string) => z.number().positive().describe(what);
 
 const fmt = (s: State) => {
-  const a = s.account;
+  const a = s.account, { rest, ladders } = ladderView(s.orders); // a ladder's rungs (entries and legs) are one line
   return [
     `${accountText(a)} mids=${JSON.stringify(s.mids)}`,
     ...s.positions.map((p) => `POS ${p.asset} ${p.positionSide} qty=${p.quantity} entry=${p.entryPrice} liq=${p.liquidationPrice ?? "-"} upnl=${p.unrealizedPnl} id=${p.positionId}`),
-    ...s.orders.map((o) => `ORD ${o.asset} ${o.type} ${o.side}/${o.positionSide} ${o.status} qty=${o.quantity} px=${o.price ?? "-"} trig=${o.triggerPrice ?? "-"} id=${o.orderId}`),
+    ...ladders.map((l) => ladderLine(l, s.positions)),
+    ...rest.map((o) => `ORD ${o.asset} ${o.type} ${o.side}/${o.positionSide} ${o.status} qty=${o.quantity} px=${o.price ?? "-"} trig=${o.triggerPrice ?? "-"} id=${o.orderId}`),
   ].join("\n");
 };
 
@@ -237,7 +244,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
     },
     {
       name: "open_bracket",
-      description: `Open a NEW position with attached stop-loss and take-profit (all three orders in one group). Quantity decimals: ${ASSET_LIST.map((a) => `${a.label} ${a.szDecimals}`).join(", ")}.`,
+      description: `Open a NEW position with attached stop-loss and take-profit (all three orders in one group). Quantity decimals: ${ASSET_LIST.map((a) => `${a.label} ${a.szDecimals}`).join(", ")}. mode "ladder" spreads the entry over a zone (zone_from / zone_to / rungs instead of entry_price): each rung is its own resting bracket sharing the one stop and take profit, and quantity is the TOTAL.`,
       inputSchema: z.object({
         asset, side,
         quantity: price("contracts (index units)"),
@@ -254,40 +261,51 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
           rr: z.string().max(200).describe("reward:risk to the take profit; \"\" = not claimed"),
         }).describe("one short piece of evidence per factor; the code scores them (only the narrative depends on your quote)"),
         leverage: z.number().int().min(1).max(MAX_LEVERAGE).describe("REQUIRED: the whole leverage for this trade, 1 to the market's maximum. Choose it deliberately (it is a conviction tool); the stop must stay inside the liquidation buffer at it. Set before the entry fills; fixed once the asset has a position"),
-        mode: z.enum(["level", "chase"]).optional().describe("\"level\" (default): a limit resting at the level. \"chase\": get filled in the direction of the thesis now: only with the journaled BIAS on this side and a catalyst (session or event); level / level_source then anchor the STOP (thesis, 4h or 1d); the code places a limit at the touch and re-prices it every poll until filled or abandoned"),
-        replaces: z.string().optional().describe("optional: cancel your own resting entry on this asset and side first, in the same step (one entry slot): its entry price, or \"all\""),
+        mode: z.enum(["level", "chase", "ladder"]).optional().describe("\"ladder\": rest 2-5 limits across a ZONE (zone_from, zone_to, rungs, distribution) with one shared stop and take profit beyond the far end; the thesis level must lie in the zone, sizing and every guard apply to the whole ladder. \"level\" (default): a limit resting at the level. \"chase\": get filled in the direction of the thesis now: only with the journaled BIAS on this side and a catalyst (session or event); level / level_source then anchor the STOP (thesis, 4h or 1d); the code places a limit at the touch and re-prices it every poll until filled or abandoned"),
+        zone_from: z.number().positive().optional().describe("ladder only: one end of the zone"),
+        zone_to: z.number().positive().optional().describe("ladder only: the other end of the zone"),
+        rungs: z.number().int().min(2).max(5).optional().describe("ladder only: number of limit orders spread evenly over the zone (2 to 5)"),
+        distribution: z.enum(["equal", "deeper"]).optional().describe("ladder only: \"deeper\" (default) puts more size at the better-priced end of the zone (away from the mid), \"equal\" splits it evenly"),
+        replaces: z.string().optional().describe("optional: cancel your own resting entry on this asset and side first, in the same step (one entry slot): its entry price, or \"all\". An entry that is a rung of a ladder cancels the whole ladder's unfilled rungs"),
         breakeven_at: z.number().positive().optional().describe("optional: once the price crosses this (between entry and take profit) the stop is moved to the entry, by code, without waking you"),
         reason,
       }),
-      run: async (a: { asset: string; side: "long" | "short"; quantity: number; stop: number; take_profit: number; entry_price?: number; level?: number; level_source?: LevelSource; confidence?: Claims; leverage?: number; mode?: "level" | "chase"; replaces?: string; breakeven_at?: number; reason: string }) => {
+      run: async (a: { asset: string; side: "long" | "short"; quantity: number; stop: number; take_profit: number; entry_price?: number; level?: number; level_source?: LevelSource; confidence?: Claims; leverage?: number; mode?: "level" | "chase" | "ladder"; zone_from?: number; zone_to?: number; rungs?: number; distribution?: Distribution; replaces?: string; breakeven_at?: number; reason: string }) => {
         guardAsset(a.asset);
         const bad = qtyError(a.asset as AssetId, a.quantity);
         if (bad) throw new Error(bad);
         const s = await client.state();
-        const chase = a.mode === "chase";
+        const chase = a.mode === "chase", ladder = a.mode === "ladder";
+        if (ladder) {
+          if (a.entry_price !== undefined) throw new Error("a ladder takes zone_from / zone_to / rungs, not entry_price");
+          if (a.zone_from === undefined || a.zone_to === undefined || a.rungs === undefined) throw new Error("mode ladder needs zone_from, zone_to and rungs (2 to 5)");
+        } else if (a.zone_from !== undefined || a.zone_to !== undefined || a.rungs !== undefined || a.distribution !== undefined) throw new Error("zone_from / zone_to / rungs / distribution belong to mode ladder only");
+        const shape = ladder ? ladderShape({ asset: a.asset, side: a.side, from: a.zone_from!, to: a.zone_to!, rungs: a.rungs!, distribution: a.distribution ?? "deeper" }) : null;
+        const refs = shape ? shape.px : null; // a ladder's rung prices, nearest the mid first
         if (chase && (!rules || !chases)) throw new Error("mode chase is not available here");
         if (chase && a.breakeven_at !== undefined) throw new Error("breakeven_at is not available in a chase (the entry order is re-priced): arm set_breakeven once it fills");
-        const px = chase ? chasePrice(a.side, mid(s, a.asset), rules!.cfg().chaseMaxSlipPct ?? 0.05, a.asset) : (a.entry_price ?? mid(s, a.asset));
-        const old = a.replaces ? findBrackets(s.orders).filter((b) => b.asset === a.asset && b.side === a.side && (/^all/i.test(a.replaces!) || Math.abs(b.price - Number(a.replaces)) / b.price < 0.001)) : [];
+        const px = shape ? shape.avg : chase ? chasePrice(a.side, mid(s, a.asset), rules!.cfg().chaseMaxSlipPct ?? 0.05, a.asset) : (a.entry_price ?? mid(s, a.asset)); // a ladder is sized and scored at its size-weighted average
+        const resting = findBrackets(s.orders);
+        const old = a.replaces ? withLadderMates(resting, resting.filter((b) => b.asset === a.asset && b.side === a.side && (/^all/i.test(a.replaces!) || Math.abs(b.price - Number(a.replaces)) / b.price < 0.001))) : [];
         if (a.replaces && !old.length) throw new Error(`replaces: no resting ${a.side} entry on ${a.asset} matches "${a.replaces}"`);
-        const err = bracketError(a.side, px, a.stop, a.take_profit);
+        const err = (refs ?? [px]).map((r) => bracketError(a.side, r, a.stop, a.take_profit)).find(Boolean); // every rung must sit between the stop and the take profit
         if (err) throw new Error(err);
         if (a.breakeven_at !== undefined) {
           if (!breakeven) throw new Error("breakeven_at is not available here");
-          const be = breakevenError(a.side, px, a.breakeven_at);
+          const be = breakevenError(a.side, refs?.[0] ?? px, a.breakeven_at); // a ladder's breakeven is judged from its first rung to fill
           if (be) throw new Error(be);
           if (a.side === "long" ? a.breakeven_at >= a.take_profit : a.breakeven_at <= a.take_profit) throw new Error("breakeven_at must be before the take profit");
         }
         const id = a.asset as AssetId;
-        const verified = rules ? await checkEntryRules(rules, thesisFile, { ...a, entry_price: chase ? px : a.entry_price }, mid(s, a.asset)) : null;
+        const verified = rules ? await checkEntryRules(rules, thesisFile, { ...a, entry_price: chase ? px : shape ? shape.px[0] : a.entry_price, ladder: shape ? { far: shape.px.at(-1)!, avg: shape.avg } : undefined }, mid(s, a.asset)) : null;
         const cfg = (await client.leverage()).find((l) => l.asset === a.asset);
         if (!cfg || !leverageOk(cfg)) throw new Error(`no leverage known for ${a.asset}${cfg && !leverageOk(cfg) ? `: ${cfg.error}` : ""}`);
         // The agent chooses the leverage (the schema requires it; a direct caller without one gets the highest at which the stop passes).
         const label = ASSETS[id].label, max = ASSETS[id].maxLeverage;
         if (a.leverage !== undefined) { const bad = leverageError(a.leverage, id); if (bad) throw new Error(bad); }
-        const best = maxLeverage(a.side, px, a.stop, max), held = maxChangeLeverage(a.asset, s.positions, s.orders, max); // the stops already on the asset must hold at the new leverage too
+        const perRung = (refs ?? [px]).map((r) => maxLeverage(a.side, r, a.stop, max)), best = perRung.includes(null) ? null : Math.min(...(perRung as number[])), held = maxChangeLeverage(a.asset, s.positions, s.orders, max); // the stops already on the asset must hold at the new leverage too
         const asked = a.leverage ?? (best === null ? undefined : Math.min(best, held ?? best));
-        if (asked === undefined) throw new Error(`no leverage from 1x to ${max}x puts the stop ${a.stop} inside the liquidation buffer: ${liquidationStopError(a.side, px, a.stop, 1)}`);
+        if (asked === undefined) throw new Error(`no leverage from 1x to ${max}x puts the stop ${a.stop} inside the liquidation buffer: ${liquidationStopError(a.side, refs?.[0] ?? px, a.stop, 1)}`);
         const hasPosition = s.positions.some((p) => p.asset === a.asset);
         const want = hasPosition ? cfg.leverage : asked; // leverage is fixed once a position is open: the current one, if the stop passes it
         const relever = want !== cfg.leverage;
@@ -296,7 +314,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
           if (hold) throw new Error(hold);
         }
         const lev = want;
-        const guard = leverageGuardError({ asset: id, side: a.side, ref: px, stop: a.stop, leverage: lev, marginMode: cfg.marginMode });
+        const guard = (refs ?? [px]).map((r) => leverageGuardError({ asset: id, side: a.side, ref: r, stop: a.stop, leverage: lev, marginMode: cfg.marginMode })).find(Boolean) ?? null; // the buffer is checked at every rung: the worst is the one farthest from the stop
         if (guard) throw new Error(`${guard}${hasPosition && asked !== lev ? ` (${label} has a position, so its leverage stays ${lev}x)` : ""}; ${best === null ? "no leverage fits this stop: move it" : `the highest leverage that passes for this stop is ${best}x`}`);
         // margin: what the resting brackets that get re-placed under the new leverage will need changes with it
         const gone = new Set(old.map((b) => b.entryId)); // the entries being replaced free their margin
@@ -318,7 +336,10 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
           if (allowed < 1 / d) throw new Error(`confidence ${conf.score}/5 allows no size: ${Math.round(sizeFraction(conf.score, c.confidenceSize) * 100)}% of the margin room is under one size tick (${lines})`);
           if (a.quantity > allowed) { qty = allowed; sizeNote = ` size cut from ${a.quantity} to ${allowed} (${Math.round(sizeFraction(conf.score, c.confidenceSize) * 100)}% of the margin-allowed size)`; }
         }
-        const notional = qty * px;
+        // A ladder: the sized total is split over the rungs; one that rounds to zero is dropped, and fewer than two left is no ladder.
+        const split = shape ? splitLadder(shape, qty, ASSETS[id].szDecimals) : null;
+        if (split && split.length < 2) throw new Error(`a total of ${qty} over ${a.rungs} rungs leaves ${split.length} rung of at least one size tick (${1 / 10 ** ASSETS[id].szDecimals}): use fewer rungs or a bigger quantity`);
+        const notional = split ? split.reduce((x, r) => x + r.qty * r.px, 0) : qty * px;
         if (notional > MAX_ENTRY_NOTIONAL) throw new Error(`notional ${Math.round(notional)} exceeds cap ${MAX_ENTRY_NOTIONAL}`);
         const capErr = capError(id, exposureUsd(id, s.positions, s.orders, s.mids), notional); // the market's tournament cap covers everything already there
         if (capErr) throw new Error(capErr);
@@ -329,12 +350,33 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
         if (rules && !rules.reserveEntry()) throw new Error(`no entry slot left today (max ${rules.cfg().maxNewEntriesPerDay} new entries per UTC day)`); // check and take it in one step: two parallel calls cannot both pass
         let placed: MutationResult | undefined;
         let out: string;
+        /** All the rungs, nearest first, or none: a rung that fails to place takes the ones already resting with it (their legs go with each entry), and the book is checked for a fill in between. */
+        async function placeRungs(rungs: { px: number; qty: number }[], note: string): Promise<MutationResult> {
+          const ids: string[] = [];
+          let last: MutationResult | undefined;
+          try {
+            for (const r of rungs) {
+              last = await client.bracket({ asset: a.asset as AssetId, side: a.side, quantity: r.qty, stop: a.stop, takeProfit: a.take_profit, entryPrice: r.px, note });
+              if (!last.orderIds[0]) throw new Error("the desk returned no order id");
+              ids.push(last.orderIds[0]);
+            }
+          } catch (e) {
+            const lost: string[] = [];
+            for (const oid of ids) await cancelQuiet(client, oid, `ladder rolled back: ${a.reason}`.slice(0, 480)).catch((c) => lost.push(`${oid} (${(c as Error).message})`));
+            const t = ids.length ? await afterTrouble({ client, journal, fail: noteIssue }, { asset: a.asset, from: lev, to: lev, brackets: ids.map((entryId, i) => ({ asset: a.asset, side: a.side, qty: rungs[i]!.qty, price: rungs[i]!.px, stop: a.stop, tp: a.take_profit, entryId, legIds: [] })) }, new Set(), "ladder rolled back") : { emergency: [] as string[] };
+            const msg = `ladder rung ${ids.length + 1} of ${rungs.length} at ${rungs[ids.length]!.px} failed: ${(e as Error).message}. ${ids.length ? `${ids.length - lost.length} rung(s) already placed were cancelled${lost.length ? `; STILL RESTING, cancel them: ${lost.join("; ")}` : ""}. ` : ""}${t.emergency.join("; ")} Nothing is left of this ladder${lost.length ? " except the rungs named above" : ""}; check get_state.`;
+            journal(`LADDER FAILED ${a.side} ${a.asset}: ${msg}`);
+            throw new Error(msg);
+          }
+          return { ...last!, orderIds: ids };
+        }
         try {
           let st2 = s;
           if (old.length && !paused() && !dry()) { // replace the stale entry: cancel it first (its legs go with it), and look before going on
             for (const b of old) await cancelQuiet(client, b.entryId, `replaced: ${a.reason}`.slice(0, 480));
             st2 = await client.state();
-            if (st2.positions.some((p) => p.asset === a.asset) || st2.orders.some((o) => o.asset === a.asset && o.status === "partially_filled")) {
+            const grew = st2.positions.some((p) => p.asset === a.asset && !s.positions.some((q) => q.positionId === p.positionId && q.quantity === p.quantity)); // a position that was already there (a ladder part-filled) is not a fill meanwhile
+            if (grew || st2.orders.some((o) => o.asset === a.asset && o.status === "partially_filled")) {
               const t = await afterTrouble({ client, journal, fail: noteIssue }, { asset: a.asset, from: cfg.leverage, to: cfg.leverage, brackets: old }, new Set(), "replaced");
               throw new Error(`the entry being replaced filled meanwhile: nothing new placed. ${t.emergency.join("; ")} Check get_state and the position's stop`);
             }
@@ -350,25 +392,26 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
           }
           const tag = conf ? `[${scoreTag(conf)}] ` : "";
           out = await mutate(
-            `${chase ? "CHASE " : ""}OPEN ${a.side} ${a.asset} qty=${qty} ${lev}x entry=${chase ? px : a.entry_price ?? "MKT"} SL=${a.stop} TP=${a.take_profit}${a.breakeven_at ? ` BE@${a.breakeven_at}` : ""} ${tag}| ${a.reason}`,
-            async () => (placed = await client.bracket({ asset: a.asset as AssetId, side: a.side, quantity: qty, stop: a.stop, takeProfit: a.take_profit, entryPrice: chase ? px : a.entry_price, note: `${tag}${a.reason}`.slice(0, 500), ...(chase && { upkeep: true }) })), // a chase is marketable on purpose: structural guards only
+            `${chase ? "CHASE " : ladder ? "LADDER " : ""}OPEN ${a.side} ${a.asset} qty=${split ? split.reduce((x, r) => x + r.qty, 0) : qty} ${lev}x entry=${split ? `[${split.map((r) => `${r.px}x${r.qty}`).join(" ")}] avg ${+avgPrice(split).toFixed(4)}` : chase ? px : a.entry_price ?? "MKT"} SL=${a.stop} TP=${a.take_profit}${a.breakeven_at ? ` BE@${a.breakeven_at}` : ""} ${tag}| ${a.reason}`,
+            async () => (placed = split ? await placeRungs(split, `${tag}${a.reason}`.slice(0, 500)) : await client.bracket({ asset: a.asset as AssetId, side: a.side, quantity: qty, stop: a.stop, takeProfit: a.take_profit, entryPrice: chase ? px : a.entry_price, note: `${tag}${a.reason}`.slice(0, 500), ...(chase && { upkeep: true }) })), // a chase is marketable on purpose: structural guards only
           );
         } catch (e) {
           rules?.releaseEntry();
           throw e;
         }
         if (!placed) { rules?.releaseEntry(); return out; } // paused or dry: nothing was placed, the slot goes back
-        const entryId = placed.orderIds[0]; // the bracket is entry, stop, take profit, in that order
+        const entryId = placed.orderIds[0]; // the bracket is entry, stop, take profit, in that order; a ladder lists its rung entries, nearest first
         if (chase && entryId) {
           chases!.add({ id: `${a.asset}|${a.side}|${Date.now()}`, asset: a.asset, side: a.side, qty, stop: a.stop, tp: a.take_profit, leverage: lev, firstPx: px, startedAt: rules!.now?.() ?? Date.now(), entryId, px });
           journal(`CHASE started ${a.side} ${a.asset} qty=${qty} limit ${px} SL ${a.stop} TP ${a.take_profit} ${lev}x`);
           notify({ priority: "high", tags: ["runner"], title: `${labelOf(a.asset)} ${a.side} chase started`, body: `qty ${qty} limit ${px}, stop ${a.stop}, TP ${a.take_profit}, ${lev}x` });
         }
-        if (conf && entryId) rules?.logEntry({ orderId: entryId, asset: a.asset, side: a.side, score: conf.score, factors: FACTORS.filter((f) => conf!.factors[f].ok).join(","), qty, leverage: lev, at: new Date().toISOString() });
+        if (conf && entryId) rules?.logEntry({ orderId: entryId, asset: a.asset, side: a.side, score: conf.score, factors: FACTORS.filter((f) => conf!.factors[f].ok).join(","), qty: split ? split.reduce((x, r) => x + r.qty, 0) : qty, leverage: lev, at: new Date().toISOString() });
         if (a.breakeven_at !== undefined) {
           if (entryId) breakeven!.add(planFromOrder({ orderId: entryId, asset: a.asset, side: a.side, at: a.breakeven_at }, s.positions));
           else journal(`BREAKEVEN not armed for ${a.asset}: the order response had no entry order id`);
         }
+        if (split) out += `\nladder: ${split.length} rungs [${split.map((r) => `${r.px} x${r.qty}`).join(", ")}] avg ${+avgPrice(split).toFixed(4)}, one shared SL ${a.stop} TP ${a.take_profit}; cancel_order ladder=true on any rung cancels the unfilled ones`;
         return conf ? `${out}\nleverage ${lev}x${hasPosition && asked !== lev ? ` (fixed while ${label} has a position; ${asked}x was asked)` : ""}; confidence ${conf.score}/5 (${factorsLine(conf)});${sizeNote || ` size ${qty}`}` : out;
       },
     },
@@ -474,14 +517,27 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
     },
     {
       name: "cancel_order",
-      description: "Cancel a working order (e.g. a stale entry). Refused for a stop / take-profit leg while that asset has an open position: use move_stop to replace a stop.",
-      inputSchema: z.object({ order_id: z.string().describe("orderId from get_state"), reason }),
-      run: async (a: { order_id: string; reason: string }) => {
+      description: "Cancel a working order (e.g. a stale entry). Refused for a stop / take-profit leg while that asset has an open position: use move_stop to replace a stop. With ladder=true and the order_id of any rung of a LADDER line, every unfilled rung of that ladder is cancelled (their legs go with them).",
+      inputSchema: z.object({ order_id: z.string().describe("orderId from get_state"), ladder: z.boolean().optional().describe("cancel all the unfilled rungs of the ladder this order is a rung of"), reason }),
+      run: async (a: { order_id: string; ladder?: boolean; reason: string }) => {
         // Cancelling the protection of an open position is a move_stop job: that places the new stop before dropping the old one.
         const s = await client.state();
         const o = s.orders.find((x) => x.orderId === a.order_id);
         if (o && (o.reduceOnly === true || /stop|take_profit/.test(o.type)) && s.positions.some((p) => p.asset === o.asset)) {
           throw new Error(`${o.asset} has an open position: refusing to cancel its ${o.type} leg. Use move_stop to replace a stop, or close_position`);
+        }
+        if (a.ladder) { // the rung entries only: Propr drops each one's stop and take profit with it, and they were never the position's
+          const lad = findLadders(findBrackets(s.orders)).find((l) => l.rungs.some((r) => r.entryId === a.order_id));
+          if (!lad) throw new Error(`${a.order_id} is not an unfilled rung of a ladder (a ladder is 2 or more resting entries of one asset and side with the same stop and take profit): cancel it on its own`);
+          const ids = lad.rungs.map((r) => r.entryId), gone: string[] = [];
+          const out = await mutate(`CANCEL LADDER ${lad.side} ${lad.asset} ${ids.length} rungs [${lad.rungs.map((r) => r.price).join(", ")}] | ${a.reason}`, async () => {
+            for (const id of ids) {
+              try { await cancelQuiet(client, id, a.reason.slice(0, 480)); } catch (e) { throw new Error(`cancelled ${gone.length} of ${ids.length} rungs, then ${id} failed: ${(e as Error).message}`); }
+              gone.push(id); breakeven?.dropOrder(id);
+            }
+            return { ok: true, orderIds: [], notify: "queued", cancelled: ids };
+          });
+          return out;
         }
         const out = await mutate(`CANCEL ${a.order_id} | ${a.reason}`, () => client.cancel({ orderId: a.order_id, note: a.reason }));
         if (!/^(PAUSED|DRY_RUN)/.test(out)) breakeven?.dropOrder(a.order_id); // a cancelled entry takes its breakeven plan with it

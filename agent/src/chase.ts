@@ -24,8 +24,12 @@ export function parseBias(journal: string): "long" | "short" | "flat" | null {
  * `sig` (5) significant figures AND at most 6 - szDecimals decimals.
  */
 export function chasePrice(side: "long" | "short", mid: number, slipPct: number, asset: string, sig = 5): number {
-  const px = Number((mid * (1 + (side === "long" ? 1 : -1) * (slipPct / 100))).toPrecision(sig));
-  return Number(px.toFixed(Math.max(0, 6 - (ASSETS[asset as AssetId]?.szDecimals ?? 3))));
+  return tickPx(mid * (1 + (side === "long" ? 1 : -1) * (slipPct / 100)), asset, sig);
+}
+
+/** A price on the market's tick: at most `sig` significant figures and at most 6 - szDecimals decimals. */
+export function tickPx(px: number, asset: string, sig = 5): number {
+  return Number(Number(px.toPrecision(sig)).toFixed(Math.max(0, 6 - (ASSETS[asset as AssetId]?.szDecimals ?? 3))));
 }
 
 /** An order error that is about the price (tick, precision): the retry rounds one significant figure coarser. */

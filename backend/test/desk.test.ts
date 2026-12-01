@@ -278,6 +278,15 @@ describe("move-stop", () => {
     expect(cancels().map((c) => c.url.split("/").at(-2))).toEqual(["urn:prp-order:OLD"]);
     expect(orderPosts()[0]!.body.orders[0]).toMatchObject({ type: "stop_market", side: "sell", reduceOnly: true, triggerPrice: "6950" });
   });
+  test("leaves the stop leg of an entry that has not filled yet (a resting ladder rung): it protects that entry when it fills", async () => {
+    const rungEntry = { orderId: "urn:prp-order:RUNG", type: "limit", asset: "xyz:SP500", positionSide: "long", status: "open", reduceOnly: false, orderGroupId: "G2" };
+    const rungStop = { ...oldStop, orderId: "urn:prp-order:RUNGSTOP", reduceOnly: true, orderGroupId: "G2" };
+    working = [{ ...oldStop, reduceOnly: true, orderGroupId: "G1" }, rungEntry, rungStop];
+    const cookie = await login();
+    const res = await post("/move-stop", cookie, body);
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as any).cancelled).toEqual(["urn:prp-order:OLD"]);
+  });
   test("does NOT cancel anything when the new stop is rejected", async () => {
     working = [oldStop];
     place = rejectPlace;
@@ -312,6 +321,13 @@ describe("close", () => {
     const res = await post("/close", cookie, body);
     expect(res.status).toBe(200);
     expect(orderPosts()[0]!.body.orders[0]).toMatchObject({ type: "market", side: "sell", reduceOnly: true, positionId: body.positionId });
+    expect(cancels().map((c) => c.url.split("/").at(-2))).toEqual(["urn:prp-order:SL"]);
+  });
+  test("leaves the legs of an entry that has not filled yet (a resting ladder rung)", async () => {
+    const rungEntry = { ...entry, orderGroupId: "G2" }, rungSl = { ...sl, orderId: "urn:prp-order:RUNGSL", orderGroupId: "G2" };
+    working = [{ ...sl, orderGroupId: "G1" }, rungEntry, rungSl];
+    const cookie = await login();
+    expect((await post("/close", cookie, body)).status).toBe(200);
     expect(cancels().map((c) => c.url.split("/").at(-2))).toEqual(["urn:prp-order:SL"]);
   });
   test("keeps protective orders when the close is not confirmed filled", async () => {

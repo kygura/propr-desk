@@ -4,6 +4,7 @@ import { accountEquity, realizedBalance } from "../../backend/src/account.js";
 import { idOf, labelOf as label } from "../../backend/src/assets.js";
 import type { Mode } from "./budget.js";
 import { isBigMove } from "./context.js";
+import { deeperRungs, ladderLine, ladderView } from "./ladder.js";
 import { classifyWake } from "./wake.js";
 
 const HOUR = 3_600_000;
@@ -13,7 +14,8 @@ const pctFrom = (px: number, mid: number) => (Math.abs(px - mid) / mid) * 100;
 
 /** Protective stops within STOP_NEAR_PCT of the price on an asset with an open position. */
 export function stopsNear(s: Book): { orderId: string; asset: string; trigger: number; text: string }[] {
-  return s.orders.flatMap((o) => {
+  const deeper = deeperRungs(s.orders); // a ladder's rungs share one stop: one trigger
+  return s.orders.filter((o) => !deeper.has(o.orderId)).flatMap((o) => {
     const mid = s.mids[o.asset], trigger = Number(o.triggerPrice);
     if (!/stop/.test(o.type) || !(trigger > 0) || !mid || !s.positions.some((p) => p.asset === o.asset)) return [];
     const pct = pctFrom(trigger, mid);
@@ -23,7 +25,8 @@ export function stopsNear(s: Book): { orderId: string; asset: string; trigger: n
 
 /** Working non-stop orders (entries, take-profits) whose level is within `nearPct` of the price: "order level touched". */
 export function levelsNear(s: Book, nearPct: number): { key: string; asset: string; text: string }[] {
-  return s.orders.flatMap((o) => {
+  const deeper = deeperRungs(s.orders); // and one level: its nearest rung
+  return s.orders.filter((o) => !deeper.has(o.orderId)).flatMap((o) => {
     const mid = s.mids[o.asset], px = Number(o.price ?? o.triggerPrice);
     if (/stop/.test(o.type) || !(px > 0) || !mid || pctFrom(px, mid) > nearPct) return [];
     return [{ key: `level:${o.asset}:${px}`, asset: o.asset, text: `${label(o.asset)} price ${mid} is within ${nearPct}% of the ${o.type} level ${px}` }];
@@ -103,12 +106,14 @@ export function buildSnapshot(i: SnapshotIn): string {
   const { state: s } = i;
   const stopOf = (asset: string) => s.orders.find((o) => o.asset === asset && o.reduceOnly === true && /stop/.test(o.type))?.triggerPrice;
   const pos = s.positions.slice(0, 5).map((p) => `POS ${label(p.asset)} ${p.positionSide} ${p.quantity} @${p.entryPrice} uPnL ${p.unrealizedPnl} liq ${p.liquidationPrice ?? "-"} stop ${stopOf(p.asset) ?? "NONE"}`);
-  const ord = s.orders.slice(0, 12).map((o) => `ORD ${label(o.asset)} ${o.type} ${o.side} ${o.price ?? o.triggerPrice ?? "-"} qty ${o.quantity}${o.reduceOnly ? " reduce" : ""} id=${o.orderId.slice(-8)}`);
+  const { rest, ladders } = ladderView(s.orders); // a ladder is one LADDER line, not three orders per rung
+  const lad = ladders.map((l) => ladderLine(l, s.positions, label));
+  const ord = rest.slice(0, 12).map((o) => `ORD ${label(o.asset)} ${o.type} ${o.side} ${o.price ?? o.triggerPrice ?? "-"} qty ${o.quantity}${o.reduceOnly ? " reduce" : ""} id=${o.orderId.slice(-8)}`);
   const a = s.account;
   return cut([
     `${new Date(i.now).toISOString().slice(0, 16).replace("T", " ")}Z wake: ${cut(i.wake, 100)} | aggressiveness ${i.aggressiveness} | last escalation ${i.sinceEscalationMin === null ? "never" : i.sinceEscalationMin + "m ago"}`,
     `${accountText(a)} | mids ${Object.entries(s.mids).map(([k, v]) => `${label(k)} ${v}`).join(" ")}`,
-    ...(pos.length ? pos : ["no positions"]), ...(ord.length ? ord : ["no working orders"]),
+    ...(pos.length ? pos : ["no positions"]), ...(ord.length || lad.length ? [...lad, ...ord] : ["no working orders"]),
     ...i.candles.map((c) => cut(c, 200)), ...i.stale.slice(0, 3).map((x) => cut(x, 200)),
     ...(i.watch ?? []).slice(0, 4).map((x) => cut(`watching: ${x}`, 160)), ...(i.breakevens ?? []).slice(0, 3).map((x) => cut(x, 160)), ...(i.upcoming ?? []).slice(0, 4).map((x) => cut(x, 160)), ...(i.reach ? [cut(i.reach, 700)] : []),
     `thesis: ${cut(i.thesis.replace(/\s+/g, " "), 600)}`,

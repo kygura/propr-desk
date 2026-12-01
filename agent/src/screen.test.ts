@@ -211,3 +211,24 @@ test("marginQty sizes against equity, with no double subtraction of the margin a
   const wallet = marginQty(Number(LIVE.balance), used, 0.8, 40, 7000, 3); // the old input: the wallet already lost the position margin that `used` counts again
   expect(wallet).toBeLessThan(right / 3);
 });
+
+// a three-rung short ladder 7005 / 7030 / 7060 on SP500 (mid 7000), one stop 7100 and take profit 6800, as Propr lists it
+const rungs = () => [1, 2, 3].flatMap((i) => {
+  const g = `g${i}`, legOf = (id: string, type: string, trig: string) => ({ orderId: `${id}${i}`, type, side: "buy", positionSide: "long", status: "open", asset: "xyz:SP500", quantity: String(i), triggerPrice: trig, reduceOnly: true, orderGroupId: g });
+  return [{ orderId: `urn:prp-order:e${i}`, type: "limit", side: "sell", positionSide: "short", status: "open", asset: "xyz:SP500", quantity: String(i), price: String([7005, 7030, 7060][i - 1]), reduceOnly: false, orderGroupId: g }, legOf("s", "stop_market", "7100"), legOf("t", "take_profit_market", "6800")];
+});
+
+test("a ladder is one LADDER line in the snapshot, the lone orders keep theirs, and it never crowds them out of the 12 listed", () => {
+  const lone = { ...stop("6950"), orderId: "urn:prp-order:lone" };
+  const s = buildSnapshot({ now: NOW, wake: "scheduled", state: state({ orders: [...rungs(), lone] }), candles: [], stale: [], thesis: "t", lastDecision: "d", news: null, sinceEscalationMin: 5, aggressiveness: "high" });
+  expect(s).toContain("LADDER SP500 short zone 7005-7060: 3 rungs resting [7005 x1 id=urn:prp-order:e1, 7030 x2 id=urn:prp-order:e2, 7060 x3 id=urn:prp-order:e3] avg 7040.8333 SL 7100 TP 6800; nothing filled yet"); // full ids: cancel_order needs one
+  expect(s.split("\n").filter((l) => l.startsWith("ORD"))).toHaveLength(1);
+});
+
+test("soft triggers: a ladder is one level and one stop, not one per rung", () => {
+  const mid3 = (px: number) => state({ mids: { "xyz:SP500": px, "xyz:XYZ100": 27000 }, orders: rungs() });
+  const t = triggers({ ...base, state: mid3(7006) }).filter((x) => x.kind === "level");
+  expect(t.map((x) => x.key)).toEqual(["level:xyz:SP500:7005"]); // not the deeper rungs' 7030 / 7060, nor three copies of the take profit
+  const held = state({ mids: { "xyz:SP500": 7098, "xyz:XYZ100": 27000 }, positions: [{ ...pos, positionSide: "short" as const }], orders: rungs() });
+  expect(stopsNear(held)).toHaveLength(1);
+});

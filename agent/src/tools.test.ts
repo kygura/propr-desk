@@ -583,6 +583,148 @@ describe("entry rules: limits at levels, with a real stop and a reason", () => {
     });
   });
 
+  describe("mode ladder: spread the entry over a zone", () => {
+    // a short shelf 7400-7440 on SP500 (mid 7000, 30x): rungs 7400 / 7420 / 7440, one stop 7490 and take profit 7200 beyond it; the thesis' 7437 is inside the zone
+    const ladder = { asset: "xyz:SP500", side: "short", quantity: 6, stop: 7490, take_profit: 7200, level: 7437, level_source: "thesis", mode: "ladder", zone_from: 7400, zone_to: 7440, rungs: 3, leverage: 30, confidence: { level: "", catalyst: "", htf: "", narrative: "", rr: "" }, reason: "t" };
+    const rungs = () => sent.filter((x) => x.tool === "bracket").map((x) => [x.args.entryPrice, x.args.quantity]);
+    const xs = (orders: any[]) => orders.map((o) => ({ ...o, orderId: `x${o.orderId}`, orderGroupId: "gx" })); // a lone bracket beside the ladder
+    /** A desk (SP500 at 30x) whose brackets get their own ids, failing on call number `failAt` (0-based) when given. */
+    const desk = (failAt?: number, orders: any[] = []) => {
+      const w = world({ orders });
+      w.lv.find((l) => l.asset === "xyz:SP500")!.leverage = 30;
+      let n = 0;
+      return { ...w, client: { ...w.client, bracket: async (a: any) => { if (n === failAt) throw new Error("rejected: price tick"); n++; sent.push({ tool: "bracket", args: a }); return { ok: true as const, orderIds: [`r${n}`, `rs${n}`, `rt${n}`], notify: "queued" as const }; } } as unknown as DeskClient };
+    };
+
+    test("places one limit bracket per rung, nearest first, deeper rungs bigger, each with the shared stop and take profit; one slot, one record", async () => {
+      const out = await open(series(), desk().client)(ladder);
+      expect(rungs()).toEqual([[7400, 1], [7420, 2], [7440, 3]]);
+      expect(sent.every((x) => x.args.stop === 7490 && x.args.takeProfit === 7200 && x.args.side === "short")).toBe(true);
+      expect(sent.some((x) => x.args.upkeep)).toBe(false); // a fresh entry, not an upkeep re-place
+      expect(entries).toBe(1);
+      expect(logged).toMatchObject([{ orderId: "r1", qty: 6 }]);
+      expect(out).toContain("ladder: 3 rungs [7400 x1, 7420 x2, 7440 x3] avg 7426.6667");
+    });
+    test("equal splits evenly; the total is the quantity, cut like a single entry", async () => {
+      await open(series(), desk().client)({ ...ladder, distribution: "equal" });
+      expect(rungs()).toEqual([[7400, 2], [7420, 2], [7440, 2]]);
+      sent.length = 0;
+      const out = await open(series(), desk().client)({ ...ladder, quantity: 100000 }); // far over the margin room: cut to the confidence share of the margin-allowed size, then split
+      expect(out).toContain("size cut from 100000 to");
+      const total = sent.reduce((a, x) => a + x.args.quantity, 0);
+      expect(total).toBeGreaterThan(6);
+      expect(total * 7426.67 / 30).toBeLessThanOrEqual(0.8 * 50000 - 10000); // the margin the ladder needs fits the room
+    });
+    test("aggregate guards: the margin cap judges the whole ladder (each rung alone fits, the three together do not)", async () => {
+      const noRules = tool(fakeClient(state({ totalInitialMargin: "36000" }), levs(30)), false, "open_bracket"); // room 4000 of the 80% cap; rungs of 5 / 10 / 15 need about 1.2k / 2.5k / 3.7k
+      await expect(noRules({ ...ladder, quantity: 30 })).rejects.toThrow("over 80% of equity");
+      expect(sent).toEqual([]);
+      await noRules({ ...ladder, quantity: 15 }); // 3.7k together
+      expect(sent).toHaveLength(3);
+    });
+    test("aggregate guards: the liquidation buffer binds the worst rung (the one farthest from the stop)", async () => {
+      // stop 7535 at 30x: fine for the far rung 7440 (95 of 99 allowed) but not for the near rung 7400 (135 of 99)
+      await expect(open(series(), desk().client)({ ...ladder, stop: 7535 })).rejects.toThrow("too close to the estimated liquidation price 7523.33");
+      expect(sent).toEqual([]);
+    });
+    test("entry rules: the near rung keeps the minimum offset, the far rung the stop floor, every rung sits below the stop, the level lies in the zone", async () => {
+      const run = (o: object) => open(series(), desk().client)({ ...ladder, ...o });
+      await expect(run({ zone_from: 7003, zone_to: 7440, take_profit: 6900 })).rejects.toThrow("only 0.043% from the mid"); // the nearest rung
+      await expect(run({ stop: 7445 })).rejects.toThrow("below 0.5 x the 4h ATR14"); // the far rung is 5 from the stop
+      await expect(run({ stop: 7430 })).rejects.toThrow("Short needs"); // a rung above the stop
+      await expect(run({ level: 7600 })).rejects.toThrow("not within");
+      await expect(run({ take_profit: 7350 })).rejects.toThrow("reward:risk is 1.21");
+      expect(sent).toEqual([]);
+    });
+    test("reward:risk is judged at the size-weighted average, not at the worst rung", async () => {
+      // near rung 7400: 90 risk, 110 reward = 1.2R; the average 7426.7: 63.3 risk, 136.7 reward = 2.2R
+      await open(series(), desk().client)({ ...ladder, take_profit: 7290 });
+      expect(rungs()).toHaveLength(3);
+    });
+    test("fewer than two rungs left after rounding is refused; field misuse is refused", async () => {
+      const run = tool(fakeClient(state(), levs(30)), false, "open_bracket");
+      await expect(run({ ...ladder, quantity: 0.001, rungs: 5 })).rejects.toThrow("leaves 1 rung");
+      await expect(run({ ...ladder, entry_price: 7400 })).rejects.toThrow("not entry_price");
+      await expect(run({ ...ladder, zone_to: undefined })).rejects.toThrow("needs zone_from, zone_to and rungs");
+      await expect(run({ ...ladder, mode: "level", entry_price: 7400 })).rejects.toThrow("belong to mode ladder only");
+      await expect(run({ ...ladder, zone_from: 7400, zone_to: 7400.1 })).rejects.toThrow("too narrow");
+      expect(sent).toEqual([]);
+    });
+    test("all or nothing: a rung that fails cancels the rungs already placed (they take their legs along), frees the slot, and says so", async () => {
+      await expect(open(series(), desk(2).client)(ladder)).rejects.toThrow("ladder rung 3 of 3 at 7440 failed: rejected: price tick. 2 rung(s) already placed were cancelled"); // the third is rejected
+      expect(sent.filter((x) => x.tool === "cancel").map((x) => x.args.orderId)).toEqual(["r1", "r2"]);
+      expect(rungs()).toHaveLength(2);
+      expect(entries).toBe(0);
+      expect(released).toBe(1);
+      expect(logged).toEqual([]);
+    });
+    test("a rollback that cannot cancel names the rung still resting; a first-rung failure has nothing to undo", async () => {
+      const d = desk(1);
+      d.client.cancel = async () => { throw new Error("HTTP 500 boom"); };
+      await expect(open(series(), d.client)(ladder)).rejects.toThrow("STILL RESTING, cancel them: r1 (HTTP 500 boom)");
+      sent.length = 0;
+      await expect(open(series(), desk(0).client)(ladder)).rejects.toThrow("ladder rung 1 of 3 at 7400 failed");
+      expect(sent).toEqual([]);
+    });
+    test("a fill during the rollback is protected: the position the cancel left without its stop gets one", async () => {
+      const w = desk(1);
+      const client = { ...w.client, cancel: async (a: any) => { sent.push({ tool: "cancel", args: a }); w.st.positions = [{ positionId: "p9", asset: "xyz:SP500", positionSide: "short", quantity: "1", entryPrice: "7400", unrealizedPnl: "0" } as any]; return { ok: true as const, orderIds: [], notify: "queued" as const }; } } as unknown as DeskClient;
+      await expect(open(series(), client)(ladder)).rejects.toThrow("emergency stop 7490 placed for the short position 1");
+      expect(sent.find((x) => x.tool === "reduce")!.args).toMatchObject({ type: "stop_market", triggerPrice: 7490, quantity: 1 });
+    });
+    test("dry run places nothing and gives the slot back", async () => {
+      expect(await open(series(), desk().client, { dry: true })(ladder)).toStartWith("DRY_RUN");
+      expect(sent).toEqual([]);
+      expect(entries).toBe(0);
+    });
+    test("replaces on one rung cancels the whole old ladder (and only it) before the new one goes in", async () => {
+      const old = [1, 2, 3].flatMap((i) => [
+        { orderId: `e${i}`, asset: "xyz:SP500", type: "limit", side: "sell", positionSide: "short", status: "open", quantity: "1", price: String(7400 + i * 5), reduceOnly: false, orderGroupId: `g${i}` },
+        { ...leg(`s${i}`, "stop_market", "7490"), orderGroupId: `g${i}` }, { ...leg(`t${i}`, "take_profit_market", "7000"), orderGroupId: `g${i}` },
+      ]);
+      await open(series(), desk(undefined, [...old, ...xs(shortBracket())]).client)({ ...ladder, replaces: "7410" });
+      expect(sent.filter((x) => x.tool === "cancel").map((x) => x.args.orderId).sort()).toEqual(["e1", "e2", "e3"]);
+      expect(rungs()).toHaveLength(3);
+    });
+    test("breakeven_at arms ONE plan, bound to the nearest rung's entry order", async () => {
+      const store = createBreakevenStore(null);
+      const t = makeTools({ client: desk().client, dry: () => false, paused: () => false, journal: () => {}, thesisFile: thesisPath, breakeven: store,
+        rules: { cfg: () => cfg, candles: series(), now: () => NOW, blackout: () => null, events: () => [], entriesToday: () => 0, reserveEntry: () => true, releaseEntry: () => {}, lastStopoutAt: () => null, digest: () => null, logEntry: () => {} } }).find((x) => x.name === "open_bracket")!;
+      await t.run({ ...ladder, breakeven_at: 7350 });
+      expect(Object.values(store.all())).toMatchObject([{ id: "order:r1", orderId: "r1", side: "short", at: 7350 }]);
+      await expect(t.run({ ...ladder, breakeven_at: 7405 })).rejects.toThrow("below the entry"); // not on the profit side of the first rung to fill
+    });
+
+    describe("in the state and in cancel_order", () => {
+      const rungOrders = () => [1, 2, 3].flatMap((i) => [
+        { orderId: `e${i}`, asset: "xyz:SP500", type: "limit", side: "sell", positionSide: "short", status: "open", quantity: String(i), price: String(7400 + i * 20), reduceOnly: false, orderGroupId: `g${i}` },
+        { ...leg(`s${i}`, "stop_market", "7500"), orderGroupId: `g${i}` }, { ...leg(`t${i}`, "take_profit_market", "7200"), orderGroupId: `g${i}` },
+      ]);
+      test("get_state shows the rungs as one LADDER line (zone, rungs, avg, shared exits, what has filled), not nine orders", async () => {
+        const c = fakeClient({ ...state(), orders: [...rungOrders(), ...xs(shortBracket())] as any });
+        const text = await tool(c, false, "get_state")({});
+        expect(text).toContain("LADDER xyz:SP500 short zone 7420-7460: 3 rungs resting [7420 x1 id=e1, 7440 x2 id=e2, 7460 x3 id=e3] avg 7446.6667 SL 7500 TP 7200; nothing filled yet");
+        expect(text.split("\n").filter((l) => l.startsWith("ORD"))).toHaveLength(3); // only the lone bracket's entry and legs
+        const filled = await tool(fakeClient({ ...state(), orders: rungOrders().slice(3) as any, positions: [{ positionId: "p1", asset: "xyz:SP500", positionSide: "short", quantity: "1", entryPrice: "7420", unrealizedPnl: "0" }] }), false, "get_state")({});
+        expect(filled).toContain("2 rungs resting [7440 x2 id=e2, 7460 x3 id=e3]");
+        expect(filled).toContain("position so far 1 @ 7420");
+      });
+      test("cancel_order ladder=true cancels every unfilled rung entry (not the legs), drops their breakeven plans, and refuses a non-rung or a lone bracket", async () => {
+        const c = fakeClient({ ...state(), orders: [...rungOrders(), ...xs(shortBracket())] as any });
+        const store = createBreakevenStore(null);
+        store.add({ id: "order:e1", asset: "xyz:SP500", side: "short", at: 7300, orderId: "e1", before: [], failures: 0, nextTryAt: 0 });
+        const t = makeTools({ client: c, dry: () => false, paused: () => false, journal: (l) => journal.push(l), thesisFile, breakeven: store }).find((x) => x.name === "cancel_order")!;
+        const out = await t.run({ order_id: "e2", ladder: true, reason: "thesis gone" });
+        expect(sent.map((x) => x.args.orderId)).toEqual(["e1", "e2", "e3"]);
+        expect(JSON.parse(out).cancelled).toEqual(["e1", "e2", "e3"]);
+        expect(store.all()).toEqual({});
+        expect(journal.at(-1)).toContain("CANCEL LADDER short xyz:SP500 3 rungs [7420, 7440, 7460]");
+        await expect(t.run({ order_id: "nope", ladder: true, reason: "t" })).rejects.toThrow("not an unfilled rung of a ladder");
+        await expect(t.run({ order_id: "xe1", ladder: true, reason: "t" })).rejects.toThrow("not an unfilled rung of a ladder");
+      });
+    });
+  });
+
   test("the entry slot goes back if the leverage change that precedes the entry fails", async () => {
     const w = world({ orders: shortBracket(), failSet: true });
     await expect(open(series(), w.client)({ ...long, leverage: 30 })).rejects.toThrow("NOT re-placed");

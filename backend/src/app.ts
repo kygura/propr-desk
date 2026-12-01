@@ -71,6 +71,11 @@ async function cancelAll(orders: any[]) {
 }
 
 const sameLeg = (o: any, a: { asset: string; positionSide: string }) => o.asset === a.asset && o.positionSide === a.positionSide;
+/** The reduce-only legs of an entry that has not filled yet (a resting rung of a ladder, say) belong to that entry, not to the open position: a new stop or a close must leave them, or the entry fills later with no stop. */
+const waitingLegs = (working: any[]) => {
+  const groups = new Set(working.filter((o) => o.reduceOnly !== true && o.type === "limit" && o.status !== "partially_filled" && o.orderGroupId).map((o) => o.orderGroupId));
+  return (o: any) => o.reduceOnly === true && !!o.orderGroupId && groups.has(o.orderGroupId);
+};
 const withNote = (a: { note?: string }) => (a.note ? ` | ${a.note}` : "");
 
 export const app = new Hono().basePath("/api");
@@ -246,7 +251,8 @@ app.post("/move-stop", async (c) => {
     try {
       const working = await propr.getWorkingOrders();
       if (working.some((o) => o.orderId === newId)) {
-        const old = working.filter((o) => o.type === "stop_market" && sameLeg(o, a) && o.orderId !== newId);
+        const waiting = waitingLegs(working);
+        const old = working.filter((o) => o.type === "stop_market" && sameLeg(o, a) && o.orderId !== newId && !waiting(o));
         result = await cancelAll(old);
       } else {
         problem = "New stop is not working; old stops left in place";
@@ -276,7 +282,8 @@ app.post("/close", async (c) => {
       result.warning = "Close not confirmed filled; protective orders left in place";
     } else {
       try {
-        const left = (await propr.getWorkingOrders()).filter((o) => o.reduceOnly === true && sameLeg(o, a));
+        const working = await propr.getWorkingOrders(), waiting = waitingLegs(working);
+        const left = working.filter((o) => o.reduceOnly === true && sameLeg(o, a) && !waiting(o));
         result = { ...result, ...(await cancelAll(left)) };
       } catch {
         result.warning = "Closed, but could not list leftover orders; cancel them manually";

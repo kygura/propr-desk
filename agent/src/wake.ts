@@ -1,5 +1,6 @@
 import { ASSET_IDS, idOf, labelOf } from "../../backend/src/assets.js";
 import type { DeskClient, State } from "../../client/src/index.js";
+import { deeperRungs } from "./ladder.js";
 
 export type Mids = Record<string, number>;
 /** Open quantity per "asset side" key, e.g. "xyz:SP500 short" -> "66.435". */
@@ -154,6 +155,8 @@ export async function fetchDesk(desk: DeskClient): Promise<{ positions: Position
   };
 }
 
-/** The prices of working orders and triggers; stops are marked, so an approach to one is told apart. */
-export const levelsOf = (orders: State["orders"]): Level[] =>
-  orders.flatMap((o) => [o.price, o.triggerPrice].filter(Boolean).map((px) => ({ asset: o.asset, px: Number(px), kind: (/stop/.test(o.type) ? "stop" : "order") as LevelKind })));
+/** The prices of working orders and triggers; stops are marked, so an approach to one is told apart. A ladder's rungs are one level (its nearest), so an approach wakes once. */
+export const levelsOf = (orders: State["orders"]): Level[] => {
+  const deeper = deeperRungs(orders);
+  return orders.filter((o) => !deeper.has(o.orderId)).flatMap((o) => [o.price, o.triggerPrice].filter(Boolean).map((px) => ({ asset: o.asset, px: Number(px), kind: (/stop/.test(o.type) ? "stop" : "order") as LevelKind })));
+};

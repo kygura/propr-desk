@@ -303,6 +303,18 @@ describe("the upkeep pass", () => {
     expect(u.wakes[0]).toContain("short 66.435 @ 7400 SL 7480 TP 6900");
     expect(u.wakes[0]).not.toContain("@ 7424.9");
   });
+  test("a ladder is relevered rung by rung as ordinary brackets: one fix for the asset, every rung re-placed with the same shared stop and take profit, and its breakeven plan follows its rung", async () => {
+    const rung = (id: string, price: string) => spShort().map((o) => ({ ...o, orderId: o.orderId.replace("1", id), orderGroupId: `g${id}`, quantity: "5", ...(o.type === "limit" ? { price } : {}) }));
+    const f = fake({ extra: [...rung("b", "7440"), ...rung("c", "7455")] }), u = mk(f), cached = f.cached();
+    expect(planUpkeep(cached, levs).entries).toMatchObject([{ asset: SP, from: 40, to: 36, brackets: [{ price: 7424.9 }, { price: 7440 }, { price: 7455 }] }]);
+    const store = createBreakevenStore(null);
+    store.add(planFromOrder({ orderId: "e1", asset: SP, side: "short", at: 7300 }, []));
+    const run = createUpkeep({ client: f.client, moveStop: async () => "ok", dry: () => false, paused: () => false, journal: () => {}, fail: () => {}, breakeven: store, now: () => NOW });
+    expect(await run(cached)).toBe(1);
+    expect(f.placed.map((a) => [a.entryPrice, a.stop, a.takeProfit])).toEqual([[7424.9, 7506.5, 6900], [7440, 7506.5, 6900], [7455, 7506.5, 6900]]); // still one ladder to findLadders
+    expect(Object.values(store.all())).toHaveLength(1);
+    expect(u.fails).toEqual([]);
+  });
   test("only Propr's not-found / already-done phrases count as a gone order; 'cannot be cancelled' does not", () => {
     for (const gone of ["order_status_invalid", "13092 order status invalid", "Order not found", "order does not exist", "Order has already been cancelled", "already filled", "HTTP 404"]) expect(GONE.test(gone)).toBe(true);
     for (const real of ["order cannot be cancelled", "cancel failed: cancelled orders cannot be modified upstream is down", "HTTP 500 boom", "could not cancel"]) expect(GONE.test(real)).toBe(false);
