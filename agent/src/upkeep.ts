@@ -5,6 +5,7 @@ import { leverageOk, type DeskClient, type LeverageEntry, type LeverageInfo, typ
 import { currentStop, planFromOrder, type BreakevenStore } from "./breakeven.js";
 import { marginQty } from "./confidence.js";
 import { MAX_ENTRY_NOTIONAL, MAX_MARGIN_FRAC } from "./constants.js";
+import { notify } from "./notify.js";
 
 const MIN = 60_000;
 export const LEV_REFRESH_MS = 10 * MIN;
@@ -197,6 +198,7 @@ export async function releverBrackets(d: ReleverDeps, fix: EntryFix, st: State, 
       const { notPlaced, emergency } = await afterTrouble(d, fix, placed, note);
       d.journal(`${who} ABORTED ${label}: partial fill, leverage unchanged. Cancelled and NOT re-placed: ${notPlaced.length ? bracketsText(notPlaced) : "none (it filled)"}. ${emergency.length ? emergency.join("; ") : "The position still has its stop."}`);
       d.fail(why.slice(0, 100));
+      notify({ priority: "urgent", tags: ["rotating_light"], title: `${who} ABORTED ${label}`, body: `${why}. ${emergency.join("; ")}${emergency.length ? ". " : ""}Not re-placed: ${notPlaced.length ? bracketsText(notPlaced) : "none (it filled)"}` });
       return { status: "aborted", why, notPlaced, emergency };
     }
     // 2. nothing filled: the legs that are still there, then the leverage, read back
@@ -228,6 +230,7 @@ export async function releverBrackets(d: ReleverDeps, fix: EntryFix, st: State, 
     const { notPlaced, emergency } = await afterTrouble(d, fix, placed, note);
     d.journal(`${who} FAILED: ${why}. Cancelled and NOT re-placed: ${bracketsText(notPlaced)}.${emergency.length ? ` ${emergency.join("; ")}.` : ""}`);
     d.fail(why.slice(0, 100));
+    notify({ priority: "urgent", tags: ["rotating_light"], title: `${who} FAILED ${label}`, body: `${why}. ${emergency.join("; ")}${emergency.length ? ". " : ""}Not re-placed: ${notPlaced.length ? bracketsText(notPlaced) : "none"}` });
     return { status: "failed", why, notPlaced, emergency };
   }
 }
@@ -288,6 +291,7 @@ export function createUpkeep(d: UpkeepDeps) {
         escalated.add(p.positionId);
         d.journal(`UPKEEP ${why}: waking the decider`);
         d.fail(why.slice(0, 100));
+        notify({ priority: "urgent", tags: ["rotating_light"], title: `${label} ${p.positionSide} stop outside the liquidation buffer`, body: why });
         d.escalate?.(why);
       }
       until.set(`stop:${p.positionId}`, now() + 60 * MIN); // not retried every 10 minutes
@@ -301,6 +305,7 @@ export function createUpkeep(d: UpkeepDeps) {
       const msg = `upkeep stop on ${label} failed: ${(e as Error).message}`;
       d.journal(`UPKEEP FAILED: ${msg}. The stop is still ${fix.from}, outside the liquidation buffer: act on it.`);
       d.fail(msg.slice(0, 100));
+      notify({ priority: "urgent", tags: ["rotating_light"], title: `UPKEEP FAILED ${label} stop`, body: `${msg}. The stop is still ${fix.from}, outside the liquidation buffer` });
       return false;
     }
   }
@@ -329,6 +334,7 @@ export function createUpkeep(d: UpkeepDeps) {
       const why = `${labelOf(p.asset)} ${p.positionSide} position ${p.quantity} has NO stop order: place one now (move_stop / reduce_position stop_market)`;
       d.journal(`UPKEEP ${why}: waking the decider; the pass itself takes no action${d.paused() ? " (paused)" : d.dry() ? " (dry run)" : ""}`);
       d.fail(why.slice(0, 100));
+      notify({ priority: "urgent", tags: ["rotating_light"], title: `${labelOf(p.asset)} ${p.positionSide} has NO STOP`, body: `${why}. Mid ${fresh.mids[p.asset] ?? "-"}, uPnL ${p.unrealizedPnl}` });
       d.escalate?.(why);
     }
     for (const s of plan.skips) if (due(s.key)) { d.journal(s.text); hold(s.key); }

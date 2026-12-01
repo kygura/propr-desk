@@ -20,6 +20,7 @@ import { anyActive, quietAssets, regimeLine, regimes } from "./regime.js";
 import { levelsInReach, thesisLevels } from "./levels.js";
 import { applyTune, TUNE_KEYS, TUNES_PER_DAY, type TuneCfg } from "./tune.js";
 import { createUpkeep } from "./upkeep.js";
+import { notify, positionAlert, setNotifyDry } from "./notify.js";
 import { buildSnapshot, parseScreen, triggers } from "./screen.js";
 import { capReached, createSoftGate } from "./soft.js";
 import { createBreakevenStore, runBreakevens, type BreakevenStore } from "./breakeven.js";
@@ -124,7 +125,7 @@ const tuneCtx = (desk: DeskClient) => ({
   used: () => ledger.state.tunesToday,
   reserve: () => ledger.reserveTune(TUNES_PER_DAY),
   release: () => ledger.releaseTune(),
-  apply: async (patch: Partial<TuneCfg>) => { await applyTune(desk, patch); await ctl.beat(undefined, true); }, // the heartbeat reply brings the saved config back
+  apply: async (patch: Partial<TuneCfg>) => { await applyTune(desk, patch); notify({ priority: "default", tags: ["gear"], title: "Wake settings tuned", body: Object.entries(patch).map(([k, v]) => `${k}=${v}`).join(", ") }); await ctl.beat(undefined, true); }, // the heartbeat reply brings the saved config back
 });
 
 export interface TickResult {
@@ -143,7 +144,13 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
   const nowMs = Date.now(), cfg = ctl.cfg;
   if (wake === "manual" && ledger.corrupt) { ledger.recover(); journal("spend file was unreadable: the user's tick restarted the budget at $0"); }
   const mode = ledger.mode(cfg.dailyBudgetUsd);
-  if (mode !== lastMode) { lastMode = mode; journal(`BUDGET ${mode}: ${ledger.info(cfg.dailyBudgetUsd).spentUsd} of ${cfg.dailyBudgetUsd} USD spent today (UTC)`); }
+  if (mode !== lastMode) {
+    lastMode = mode;
+    const spentTxt = `${ledger.info(cfg.dailyBudgetUsd).spentUsd} of ${cfg.dailyBudgetUsd} USD spent today (UTC)`;
+    journal(`BUDGET ${mode}: ${spentTxt}`);
+    if (mode === "exhausted") notify({ priority: "urgent", tags: ["moneybag"], title: "Daily LLM budget exhausted", body: `${spentTxt}. No decisions until midnight UTC; exchange-side stops still protect positions` });
+    else if (mode === "restricted") notify({ priority: "default", tags: ["moneybag"], title: "Daily LLM budget restricted", body: `${spentTxt}. Only fills escalate now` });
+  }
   if (mode === "exhausted") { unarm(wake, armed); return { beat: null, handled: false }; } // exchange-side stops protect positions until midnight UTC
 
   let spent = 0;
@@ -243,8 +250,13 @@ async function snapshot(desk: DeskClient): Promise<Snap> {
 
 async function breakevenPass(desk: DeskClient, cached: { positions: Position[]; orders: Order[] }, mids: Record<string, number>) {
   const move = makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS }).find((t) => t.name === "move_stop")!;
+  const say = (line: string) => { // the breakeven pass reports through the journal; a done move is also a phone alert
+    journal(line);
+    const m = line.match(/^BREAKEVEN (\S+) (long|short): price crossed (\S+), stop to entry (\S+)( \(dry run, not sent\))?$/);
+    if (m) notify({ priority: "high", tags: ["shield"], title: `${labelOf(m[1]!)} ${m[2]} breakeven`, body: `price crossed ${m[3]}: stop moved to the entry ${m[4]}` });
+  };
   try {
-    await runBreakevens({ store: breakevens, moveStop: (a) => move.run(a), fresh: async () => { const s = await desk.state(); return { positions: s.positions, orders: s.orders }; }, journal }, cached, mids);
+    await runBreakevens({ store: breakevens, moveStop: (a) => move.run(a), fresh: async () => { const s = await desk.state(); return { positions: s.positions, orders: s.orders }; }, journal: say }, cached, mids);
   } catch (e) {
     console.error("breakeven pass failed:", (e as Error).message);
   }
@@ -255,6 +267,7 @@ async function breakevenPass(desk: DeskClient, cached: { positions: Position[]; 
 interface Wake { wake: string; keys: string[] }
 
 async function waitForWake(desk: DeskClient, last: Snap): Promise<Wake> {
+  const lastPnl: Record<string, number> = {}; // last seen unrealized P&L per "asset side", for a close alert
   let positions = last.positions, levels: Level[] = [], thesis: Level[] = [], stateAt = 0, polledAt = Date.now(), full: Position[] = [], orders: Order[] = [];
   for (;;) {
     await sleep(IDLE_MS);
@@ -271,7 +284,12 @@ async function waitForWake(desk: DeskClient, last: Snap): Promise<Wake> {
         ({ positions, levels, full, orders } = await fetchDesk(desk));
         stateAt = at;
         thesis = thesisLevelsNow(mids);
-        for (const asset of detectStopouts(ledger.state.seen, full, mids)) ledger.recordStopout(asset); // a position that ended at its stop: no quick re-entry
+        for (const [k, p] of Object.entries(Object.fromEntries(full.map((p) => [`${p.asset} ${p.positionSide}`, p])))) lastPnl[k] = Number(p.unrealizedPnl);
+        for (const asset of detectStopouts(ledger.state.seen, full, mids)) { // a position that ended at its stop: no quick re-entry
+          ledger.recordStopout(asset);
+          const was = ledger.state.seen.find((x) => x.asset === asset);
+          notify({ priority: "high", tags: ["octagonal_sign"], title: `${labelOf(asset)} stopped out`, body: `${was?.side ?? ""} position ended at its stop; price ${mids[asset] ?? "-"}, last uPnL ${was?.unrealizedPnl ?? "-"}`.replace(/\s+/g, " ") });
+        }
         ledger.setSeen(snapshotSeen(full, orders, mids));
       }
       await breakevenPass(desk, { positions: full, orders }, mids); // code, not LLM: a crossed breakeven moves the stop to the entry
@@ -281,7 +299,11 @@ async function waitForWake(desk: DeskClient, last: Snap): Promise<Wake> {
       const quiet = quietAssets(reg, [...full, ...orders]);
       const tickSec = anyActive(reg) ? activeTickSeconds : quietTickSeconds; // scheduled backstop: often while a market is active, rarely when all are quiet
       const reason = wakeReason({ tickSec, movePct, moveAtr, approachAtr, nearPct, minGapSec }, last, { at, mids, positions }, [...levels, ...thesis], { atr, quiet, armed });
-      if (reason) return { wake: reason, keys: [] };
+      if (reason) {
+        const alert = positionAlert(reason, mids, full, lastPnl); // opened / closed / changed: a phone alert from what this poll already holds
+        if (alert) notify(alert);
+        return { wake: reason, keys: [] };
+      }
     } catch (e) {
       console.error("poll failed:", (e as Error).message); // transient: keep polling, the scheduled tick still comes
     }
@@ -307,6 +329,7 @@ async function main() {
   ctl = createControl(desk, ENV_DRY, { stateFile: CONFIG_FILE, offline: ONCE, journal, budget: () => ledger.info(ctl.cfg.dailyBudgetUsd), recentEntries: () => ledger.state.entryLog.slice(-5), sessions: () => nextSessions(Date.now(), 4), regime: () => regimeLine(regimeNow()), events: () => ledger.upcoming(5).map((e) => ({ at: new Date(e.t).toISOString().slice(0, 16) + "Z", name: e.name.slice(0, 100), markets: e.markets.slice(0, 100) })) });
   const moveStop = makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS }).find((t) => t.name === "move_stop")!;
   upkeep = createUpkeep({ client: desk, moveStop: (a) => moveStop.run(a), dry: ctl.dry, paused: () => ctl.paused, journal, fail: noteIssue, breakeven: breakevens, escalate: (why) => { upkeepWake ??= `upkeep: ${why}`; } });
+  setNotifyDry(() => ctl.dry());
   console.log(`config source: ${await ctl.start()}`); // desk down: saved config, else paused
   setInterval(() => void ctl.beat(), BEAT_MS / 3).unref(); // throttled to BEAT_MS; keeps the card live through long ticks
   let next: Wake | null = { wake: "startup", keys: [] };

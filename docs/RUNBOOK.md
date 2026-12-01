@@ -20,6 +20,7 @@ The agent itself never gets the Blob token.
 | `DESK_PASSWORD` | yes | same value as the desk's `APP_PASSWORD` |
 | `DESK_URL` | no | defaults to `https://propr-desk-xi.vercel.app`; set it for any other desk |
 | `AGENT_STATE_DIR` | no | where `THESIS.md`, `journal.md` and `agent-config.json` live; defaults to `agent/`. Point it at a persistent volume, or the thesis, journal and saved config reset on every restart |
+| `NTFY_TOPIC` | no | phone alerts through ntfy (`NTFY_URL` overrides `https://ntfy.sh`). Without it the agent reads the trimmed contents of `AGENT_STATE_DIR/ntfy_topic`; with neither, alerts are off. Alerts carry only asset, side, quantity, prices, leverage and P&L (urgent: a position without a stop, emergency stops, failed upkeep, budget exhausted; high: position opened / closed / changed, stop-outs, breakeven moves; default: budget restricted, wake tuning) |
 | `AGENT_HOST` | no | label on the status card; defaults to the hostname |
 | `PORT`, `PUBLIC_URL` | no | health endpoint (answers `{"ok":true}` only) and a self-ping through the public URL for hosts that pause idle servers (Ample). Not needed elsewhere |
 | `DRY_RUN=1` | no | forces dry-run regardless of the desk setting |
