@@ -1,5 +1,3 @@
-export type NotifyStatus = "ok" | "error" | "skipped";
-export interface Notify { routine: NotifyStatus; github: NotifyStatus; notion: NotifyStatus }
 export interface Position { positionId: string; asset: string; positionSide: "long" | "short"; quantity: string; entryPrice: string; liquidationPrice?: string; unrealizedPnl: string }
 export interface Order { orderId: string; type: string; side: string; positionSide: string; status: string; asset: string; quantity: string; price?: string; triggerPrice?: string; reduceOnly?: boolean }
 export interface State {
@@ -8,7 +6,10 @@ export interface State {
   orders: Order[];
   mids: Record<string, number>;
 }
-export interface MutationResult { ok: true; orderIds: string[]; notify: Notify }
+export interface MutationResult {
+  ok: true; orderIds: string[]; notify: "queued";
+  cancelled?: string[]; failed?: { orderId: string; error: string }[]; warning?: string;
+}
 
 export class Unauthorized extends Error {}
 

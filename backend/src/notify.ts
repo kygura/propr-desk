@@ -1,27 +1,34 @@
+import { waitUntil } from "@vercel/functions";
 import { getAccount, getPositions } from "./propr";
 
 export interface OrderEvent {
-  action: "bracket" | "reduce" | "cancel";
+  action: "bracket" | "reduce" | "cancel" | "move-stop" | "close";
   summary: string;
   note?: string;
   request: unknown;
   orderIds: string[];
   response: unknown;
+  details?: unknown;
 }
 export type SinkStatus = "ok" | "error" | "skipped";
-export interface NotifyResult { routine: SinkStatus; github: SinkStatus; notion: SinkStatus }
+export interface NotifyResult { routine: SinkStatus; github: SinkStatus }
 
+const SNAPSHOT_MS = 5_000;
 const ROUTINE_MAX = 65_536;
-const NOTION_TEXT_MAX = 1_900; // Notion caps a rich_text item at 2000 chars
-const NOTION_VERSION = "2022-06-28"; // verified against the owner's integration; newest is 2026-03-11
 const GITHUB_BODY_MAX = 60_000; // GitHub caps a comment at 65536 chars
+
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  let t: ReturnType<typeof setTimeout>;
+  const timeout = new Promise<never>((_, rej) => (t = setTimeout(() => rej(new Error("timed out")), ms)));
+  return Promise.race([p, timeout]).finally(() => clearTimeout(t));
+}
 
 async function fireRoutine(event: OrderEvent, ts: string): Promise<SinkStatus> {
   const { ROUTINE_ID, ROUTINE_TOKEN } = process.env;
   if (!ROUTINE_ID || !ROUTINE_TOKEN) return "skipped";
   let snapshot: unknown;
   try {
-    const [account, positions] = await Promise.all([getAccount(), getPositions()]);
+    const [account, positions] = await withTimeout(Promise.all([getAccount(), getPositions()]), SNAPSHOT_MS);
     snapshot = { account, positions };
   } catch (e) {
     snapshot = { error: `snapshot failed: ${(e as Error).message}` };
@@ -65,29 +72,6 @@ async function commentOnGithub(event: OrderEvent, ts: string): Promise<SinkStatu
   return "ok";
 }
 
-async function appendNotion(event: OrderEvent, ts: string): Promise<SinkStatus> {
-  const { NOTION_TOKEN, NOTION_PAGE_ID } = process.env;
-  if (!NOTION_TOKEN || !NOTION_PAGE_ID) return "skipped";
-  const res = await fetch(`https://api.notion.com/v1/blocks/${encodeURIComponent(NOTION_PAGE_ID)}/children`, {
-    method: "PATCH",
-    headers: {
-      Authorization: `Bearer ${NOTION_TOKEN}`,
-      "Notion-Version": NOTION_VERSION,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      children: [{
-        object: "block",
-        type: "bulleted_list_item",
-        bulleted_list_item: { rich_text: [{ type: "text", text: { content: `${ts} ${event.summary}`.slice(0, NOTION_TEXT_MAX) } }] },
-      }],
-    }),
-    signal: AbortSignal.timeout(10_000),
-  });
-  if (!res.ok) throw new Error(`notion ${res.status}: ${(await res.text()).slice(0, 200)}`);
-  return "ok";
-}
-
 const settle = (name: string, p: Promise<SinkStatus>): Promise<SinkStatus> =>
   p.catch((e) => {
     console.error(`notify ${name} failed:`, (e as Error).message);
@@ -97,10 +81,20 @@ const settle = (name: string, p: Promise<SinkStatus>): Promise<SinkStatus> =>
 /** Best-effort fan-out to both sinks in parallel. Never throws. */
 export async function notify(event: OrderEvent): Promise<NotifyResult> {
   const ts = new Date().toISOString();
-  const [routine, github, notion] = await Promise.all([
+  const [routine, github] = await Promise.all([
     settle("routine", fireRoutine(event, ts)),
     settle("github", commentOnGithub(event, ts)),
-    settle("notion", appendNotion(event, ts)),
   ]);
-  return { routine, github, notion };
+  return { routine, github };
+}
+
+/** Start notifying without delaying the HTTP response. waitUntil keeps the Vercel function alive until it settles. */
+export function queueNotify(event: OrderEvent): "queued" {
+  const p = notify(event).then((r) => console.log("notify", JSON.stringify(r)));
+  try {
+    waitUntil(p);
+  } catch {
+    // Not on Vercel: the un-awaited promise still runs to completion.
+  }
+  return "queued";
 }

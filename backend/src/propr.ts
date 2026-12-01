@@ -1,7 +1,10 @@
-import { ulid } from "./ulid";
+import { deriveUlid, ulid } from "./ulid";
 
 const BASE = "https://api.propr.xyz/v1";
 export type Asset = "xyz:SP500" | "xyz:XYZ100";
+/** Allowed size decimals per asset (Propr playbook). */
+export const DECIMALS: Record<Asset, number> = { "xyz:SP500": 3, "xyz:XYZ100": 4 };
+export const STATE_UNKNOWN = "Order state unknown - check working orders before retrying";
 
 /** Readable upstream failure; `status` is the upstream HTTP status. */
 export class UpstreamError extends Error {
@@ -19,30 +22,38 @@ function accountId(): string {
 async function propr(method: string, path: string, body?: unknown): Promise<any> {
   const key = process.env.PROPR_API_KEY;
   if (!key) throw new Error("PROPR_API_KEY is not set");
-  const res = await fetch(BASE + path, {
-    method,
-    headers: {
-      "X-API-Key": key,
-      "Content-Type": "application/json",
-      // Cloudflare rejects requests without a User-Agent (error 1010).
-      "User-Agent": "propr-desk/1.0",
-    },
-    body: body === undefined ? undefined : JSON.stringify(body),
-    signal: AbortSignal.timeout(20_000),
-  });
-  const text = await res.text();
-  if (!res.ok) throw new UpstreamError(res.status, `Propr ${res.status} ${method} ${path}: ${readable(text)}`);
+  let res: Response, text: string;
+  try {
+    res = await fetch(BASE + path, {
+      method,
+      headers: {
+        "X-API-Key": key,
+        "Content-Type": "application/json",
+        // Cloudflare rejects requests without a User-Agent (error 1010).
+        "User-Agent": "propr-desk/1.0",
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(20_000),
+    });
+    text = await res.text();
+  } catch {
+    // A write that timed out or dropped may still have been accepted upstream.
+    throw new UpstreamError(504, method === "GET" ? "Propr request failed or timed out" : STATE_UNKNOWN);
+  }
+  if (!res.ok) throw new UpstreamError(res.status, `Propr ${res.status}: ${readable(text)}`);
   return text ? JSON.parse(text) : {};
 }
 
-/** Pull a human-readable message out of a Propr error body, else the raw text. */
+/** Short Propr error code/message, truncated; never includes headers. */
 function readable(text: string): string {
+  let msg = text;
   try {
     const j = JSON.parse(text);
-    const m = j.message ?? j.error?.message ?? j.error ?? j.detail;
-    if (m) return typeof m === "string" ? m : JSON.stringify(m);
+    const code = j.code ?? j.error?.code;
+    const m = j.message ?? j.error?.message ?? j.detail ?? (typeof j.error === "string" ? j.error : undefined);
+    msg = [code, m].filter(Boolean).join(" ") || text;
   } catch {}
-  return text.slice(0, 500);
+  return msg.slice(0, 200);
 }
 
 export async function getMids(): Promise<Record<string, number>> {
@@ -72,9 +83,21 @@ export async function getPositions() {
   return (r.data as any[]).filter((p) => p.quantity !== "0");
 }
 
-export async function getWorkingOrders() {
-  const r = await propr("GET", `/accounts/${accountId()}/orders?limit=50`);
-  return (r.data as any[]).filter((o) => ["open", "pending", "partially_filled"].includes(o.status));
+/** Working orders, queried per status (and paged) so a long order history can't hide stops. */
+export async function getWorkingOrders(): Promise<any[]> {
+  const limit = 100;
+  const byStatus = await Promise.all(
+    ["open", "pending", "partially_filled"].map(async (status) => {
+      const rows: any[] = [];
+      for (let offset = 0; offset < 1000; offset += limit) {
+        const r = await propr("GET", `/accounts/${accountId()}/orders?status=${status}&limit=${limit}&offset=${offset}`);
+        rows.push(...r.data);
+        if (r.data.length < limit) break;
+      }
+      return rows;
+    }),
+  );
+  return [...new Map(byStatus.flat().map((o) => [o.orderId, o])).values()];
 }
 
 /** JS numbers to plain decimal strings (String(1e-7) would be "1e-7"). */
@@ -90,12 +113,13 @@ interface OrderSpec {
   triggerPrice?: number;
   reduceOnly?: boolean;
   positionId?: string;
+  intentId?: string;
 }
 
 function order(s: OrderSpec) {
   return {
     accountId: accountId(),
-    intentId: ulid(),
+    intentId: s.intentId ?? ulid(),
     exchange: "hyperliquid",
     productType: "perp",
     timeInForce: "GTC",
@@ -114,25 +138,27 @@ function order(s: OrderSpec) {
   };
 }
 
-export function placeBracket(a: { asset: Asset; side: "long" | "short"; quantity: number; entryPrice?: number; stop: number; takeProfit: number }) {
+export function placeBracket(a: { asset: Asset; side: "long" | "short"; quantity: number; entryPrice?: number; stop: number; takeProfit: number }, clientId?: string) {
   const [open, close] = a.side === "long" ? (["buy", "sell"] as const) : (["sell", "buy"] as const);
   const common = { asset: a.asset, positionSide: a.side, quantity: a.quantity } as const;
+  // With a clientId, every id is derived from it so a retried request is the same request upstream.
+  const id = (i: number) => (clientId ? deriveUlid(clientId, i) : undefined);
   const orders = [
-    order({ ...common, type: a.entryPrice ? "limit" : "market", side: open, price: a.entryPrice }),
-    order({ ...common, type: "stop_market", side: close, triggerPrice: a.stop, reduceOnly: true }),
-    order({ ...common, type: "take_profit_market", side: close, triggerPrice: a.takeProfit, reduceOnly: true }),
+    order({ ...common, type: a.entryPrice ? "limit" : "market", side: open, price: a.entryPrice, intentId: id(0) }),
+    order({ ...common, type: "stop_market", side: close, triggerPrice: a.stop, reduceOnly: true, intentId: id(1) }),
+    order({ ...common, type: "take_profit_market", side: close, triggerPrice: a.takeProfit, reduceOnly: true, intentId: id(2) }),
   ];
-  return propr("POST", `/accounts/${accountId()}/orders`, { orderGroupId: ulid(), orders });
+  return propr("POST", `/accounts/${accountId()}/orders`, { orderGroupId: clientId ?? ulid(), orders });
 }
 
 export function placeReduce(a: {
   positionId: string; asset: Asset; positionSide: "long" | "short"; quantity: number;
   type: "market" | "stop_market" | "take_profit_market"; triggerPrice?: number;
-}) {
+}, clientId?: string) {
   const o = order({
     type: a.type, asset: a.asset, positionSide: a.positionSide, quantity: a.quantity,
     side: a.positionSide === "long" ? "sell" : "buy",
-    triggerPrice: a.triggerPrice, reduceOnly: true, positionId: a.positionId,
+    triggerPrice: a.triggerPrice, reduceOnly: true, positionId: a.positionId, intentId: clientId,
   });
   return propr("POST", `/accounts/${accountId()}/orders`, { orders: [o] });
 }

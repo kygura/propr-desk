@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { ulid } from "../../backend/src/ulid";
 import { api, Unauthorized, type MutationResult, type Order, type Position, type State } from "./api";
+import { closeQty, DECIMALS, stopOnWrongSide } from "./qty";
 
 const ASSETS = { SP500: "xyz:SP500", NASDAQ: "xyz:XYZ100" } as const;
 type Label = keyof typeof ASSETS;
-// Size decimals per asset (from the Propr playbook): SP500 3, XYZ100 4.
-const DECIMALS: Record<string, number> = { "xyz:SP500": 3, "xyz:XYZ100": 4 };
 const labelOf = (asset: string) => (asset === ASSETS.NASDAQ ? "NASDAQ" : "SP500");
 
+const pendingIds = new Map<string, string>();
 const num = (s: string) => (s.trim() === "" ? NaN : Number(s));
 const money = (n: number) => (Number.isFinite(n) ? n.toLocaleString("en-US", { maximumFractionDigits: 2 }) : "-");
 const pnlClass = (s: string) => (Number(s) > 0 ? "pos" : Number(s) < 0 ? "neg" : "");
@@ -34,12 +35,21 @@ export function App() {
     return () => clearInterval(t);
   }, [refresh]);
 
-  /** Run a mutating call, show its outcome, then refresh. Returns true on success. */
-  const run = async (label: string, path: string, body: unknown): Promise<boolean> => {
+  /**
+   * Run a mutating call, show its outcome, then refresh. Returns true on success.
+   * The same request (path + body) keeps its clientId until it succeeds, so a retry after a
+   * timeout is idempotent upstream; changing any field yields a new id.
+   */
+  const run = async (label: string, path: string, body: object): Promise<boolean> => {
     setResult("");
+    const key = path + JSON.stringify(body);
+    const clientId = pendingIds.get(key) ?? ulid();
+    pendingIds.set(key, clientId);
     try {
-      const r = await api<MutationResult>(path, body);
-      setResult(`${label}: done. routine ${r.notify.routine}, github ${r.notify.github}, notion ${r.notify.notion}`);
+      const r = await api<MutationResult>(path, { ...body, clientId });
+      pendingIds.delete(key);
+      const warn = r.warning ?? (r.failed?.length ? `${r.failed.length} cancel(s) failed` : "");
+      setResult(`${label}: done${r.cancelled?.length ? `, cancelled ${r.cancelled.length} order(s)` : ""}. Notifications queued.${warn ? ` Warning: ${warn}` : ""}`);
       refresh();
       return true;
     } catch (e) {
@@ -70,7 +80,7 @@ export function App() {
       {error && <p className="neg">Refresh failed: {error}</p>}
       <Ticket mids={state.mids} run={run} />
       {result && <p className={`result ${result.includes("failed") ? "neg" : "pos"}`} role="status">{result}</p>}
-      <Positions positions={state.positions} orders={state.orders} run={run} />
+      <Positions positions={state.positions} mids={state.mids} run={run} />
       <Orders orders={state.orders} run={run} />
     </main>
   );
@@ -104,7 +114,7 @@ function Login({ onDone }: { onDone: () => void }) {
   );
 }
 
-type Run = (label: string, path: string, body: unknown) => Promise<boolean>;
+type Run = (label: string, path: string, body: object) => Promise<boolean>;
 
 function Ticket({ mids, run }: { mids: Record<string, number>; run: Run }) {
   const [label, setLabel] = useState<Label>("SP500");
@@ -173,7 +183,7 @@ function Ticket({ mids, run }: { mids: Record<string, number>; run: Run }) {
   );
 }
 
-function Positions({ positions, orders, run }: { positions: Position[]; orders: Order[]; run: Run }) {
+function Positions({ positions, mids, run }: { positions: Position[]; mids: Record<string, number>; run: Run }) {
   return (
     <section>
       <h2>Positions</h2>
@@ -181,7 +191,7 @@ function Positions({ positions, orders, run }: { positions: Position[]; orders: 
         <div className="scroll">
           <table>
             <thead><tr><th>Asset</th><th>Side</th><th>Qty</th><th>Entry</th><th>Liq</th><th>uPnL</th><th>Actions</th></tr></thead>
-            <tbody>{positions.map((p) => <PositionRow key={p.positionId} p={p} orders={orders} run={run} />)}</tbody>
+            <tbody>{positions.map((p) => <PositionRow key={p.positionId} p={p} mid={mids[p.asset]} run={run} />)}</tbody>
           </table>
         </div>
       )}
@@ -189,28 +199,15 @@ function Positions({ positions, orders, run }: { positions: Position[]; orders: 
   );
 }
 
-function PositionRow({ p, orders, run }: { p: Position; orders: Order[]; run: Run }) {
+function PositionRow({ p, mid, run }: { p: Position; mid: number | undefined; run: Run }) {
   const [stop, setStop] = useState("");
   const [busy, setBusy] = useState(false);
   const base = { positionId: p.positionId, asset: p.asset, positionSide: p.positionSide };
+  const qty = Number(p.quantity);
+  const half = closeQty(qty, DECIMALS[p.asset]!, 0.5);
+  const trigger = num(stop);
+  const wrongSide = trigger > 0 && stopOnWrongSide(p.positionSide, trigger, mid);
   const wrap = async (fn: () => Promise<unknown>) => { setBusy(true); await fn(); setBusy(false); };
-
-  const close = (fraction: number) => wrap(() => {
-    const d = 10 ** DECIMALS[p.asset]!;
-    const quantity = fraction === 1 ? Number(p.quantity) : Math.floor(Number(p.quantity) * fraction * d) / d;
-    return run(`Close ${fraction * 100}% ${labelOf(p.asset)}`, "/reduce", { ...base, quantity, type: "market" });
-  });
-
-  // Place the new stop first so the position is never unprotected, then cancel the old stop(s).
-  const moveStop = () => wrap(async () => {
-    const trigger = num(stop);
-    if (!(trigger > 0)) return;
-    const old = orders.filter((o) => o.type === "stop_market" && o.asset === p.asset && o.positionSide === p.positionSide);
-    const ok = await run("Move stop", "/reduce", { ...base, quantity: Number(p.quantity), type: "stop_market", triggerPrice: trigger, note: "move stop" });
-    if (!ok) return;
-    setStop("");
-    for (const o of old) await run("Cancel old stop", "/cancel", { orderId: o.orderId, note: "replaced by new stop" });
-  });
 
   return (
     <tr>
@@ -221,11 +218,15 @@ function PositionRow({ p, orders, run }: { p: Position; orders: Order[]; run: Ru
       <td>{p.liquidationPrice ?? "-"}</td>
       <td className={pnlClass(p.unrealizedPnl)}>{money(Number(p.unrealizedPnl))}</td>
       <td className="actions">
-        <button disabled={busy} onClick={() => close(0.5)}>Close 50%</button>
-        <button disabled={busy} onClick={() => close(1)}>Close all</button>
-        <form onSubmit={(e) => { e.preventDefault(); moveStop(); }}>
+        <button disabled={busy || half <= 0} onClick={() => wrap(() => run(`Close 50% ${labelOf(p.asset)}`, "/reduce", { ...base, quantity: half, type: "market" }))}>Close 50%</button>
+        {/* Close all = market reduce, then the server drops this position's leftover reduce-only orders. */}
+        <button disabled={busy} onClick={() => wrap(() => run(`Close ${labelOf(p.asset)}`, "/close", { ...base, quantity: qty }))}>Close all</button>
+        <form onSubmit={(e) => {
+          e.preventDefault();
+          if (trigger > 0 && !wrongSide) wrap(async () => { if (await run("Move stop", "/move-stop", { ...base, quantity: qty, triggerPrice: trigger })) setStop(""); });
+        }}>
           <input inputMode="decimal" placeholder="new stop" value={stop} onChange={(e) => setStop(e.target.value)} aria-label="New stop price" />
-          <button disabled={busy || !(num(stop) > 0)}>Move stop</button>
+          <button disabled={busy || !(trigger > 0) || wrongSide} title={wrongSide ? "Stop is on the wrong side of the mid" : ""}>Move stop</button>
         </form>
       </td>
     </tr>

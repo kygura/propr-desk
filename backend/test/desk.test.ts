@@ -1,38 +1,67 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
 // Fake credentials: tests must never reach the real Propr account.
+const PASSWORD = "pw-for-tests-0123456789abcdef";
 process.env.PROPR_API_KEY = "test-key";
 process.env.PROPR_ACCOUNT_ID = "urn:prp-account:TEST";
-process.env.APP_PASSWORD = "pw-for-tests";
+process.env.APP_PASSWORD = PASSWORD;
 process.env.SESSION_SECRET = "s".repeat(32);
 
-import { app, bracketError, bracketSchema } from "../src/app";
-import { notify } from "../src/notify";
-import { ulid } from "../src/ulid";
+import { app, bracketError, bracketSchema, qtyError, triggerError } from "../src/app";
+import { notify, queueNotify } from "../src/notify";
+import { deriveUlid, ulid } from "../src/ulid";
 
 const realFetch = globalThis.fetch;
-let calls: { url: string; method: string; headers: Record<string, string>; body: any }[] = [];
+type Call = { url: string; method: string; headers: Record<string, string>; body: any };
+let calls: Call[] = [];
+let working: any[] = []; // what Propr "has" as working orders
+let place: (body: any) => Response; // handler for POST /orders
+
+const okPlace = (body: any) => {
+  const created = body.orders.map((o: any) => ({ orderId: `urn:prp-order:${o.intentId}`, type: o.type, asset: o.asset, positionSide: o.positionSide, reduceOnly: o.reduceOnly, status: o.type === "market" ? "filled" : "open" }));
+  working.push(...created.filter((o: any) => o.status === "open"));
+  return Response.json({ data: created });
+};
+const rejectPlace = (body: any) =>
+  Response.json({ data: body.orders.map((o: any) => ({ orderId: `urn:prp-order:${o.intentId}`, type: o.type, status: "rejected", reason: "bad price" })) });
 
 beforeEach(() => {
   calls = [];
-  for (const k of ["ROUTINE_ID", "ROUTINE_TOKEN", "GITHUB_TOKEN", "GITHUB_REPO", "GITHUB_ISSUE_NUMBER", "NOTION_TOKEN", "NOTION_PAGE_ID"]) delete process.env[k];
-  // Any outbound call is recorded and answered with a canned response; nothing hits the network.
+  working = [];
+  place = okPlace;
+  process.env.APP_PASSWORD = PASSWORD;
+  process.env.SESSION_SECRET = "s".repeat(32);
+  process.env.PROPR_API_KEY = "test-key";
+  for (const k of ["ROUTINE_ID", "ROUTINE_TOKEN", "GITHUB_TOKEN", "GITHUB_REPO", "GITHUB_ISSUE_NUMBER", "MAX_NOTIONAL"]) delete process.env[k];
+  // Every outbound call is recorded and answered here; nothing reaches the network.
   globalThis.fetch = (async (url: any, init: any = {}) => {
     const u = String(url);
-    calls.push({ url: u, method: init.method ?? "GET", headers: init.headers ?? {}, body: init.body ? JSON.parse(init.body) : undefined });
+    const call = { url: u, method: init.method ?? "GET", headers: init.headers ?? {}, body: init.body ? JSON.parse(init.body) : undefined };
+    calls.push(call);
     if (u.includes("hyperliquid")) return Response.json({ "xyz:SP500": "7000", "xyz:XYZ100": "27000" });
-    return Response.json({ data: [{ orderId: "urn:prp-order:FAKE" }] });
+    if (u.includes("api.propr.xyz")) {
+      if (call.method === "POST" && u.endsWith("/orders")) return place(call.body);
+      if (call.method === "POST" && u.endsWith("/cancel")) return Response.json({}, { status: 201 });
+      if (u.includes("/orders?")) return Response.json({ data: working.filter((o) => o.status === new URL(u).searchParams.get("status")) });
+      if (u.endsWith("/positions?status=open")) return Response.json({ data: [] });
+      return Response.json({ balance: "1000", totalUnrealizedPnl: "0", availableBalance: "900", totalInitialMargin: "100" });
+    }
+    return Response.json({});
   }) as unknown as typeof fetch;
 });
 afterEach(() => { globalThis.fetch = realFetch; });
 
+const JSON_H = { "content-type": "application/json" };
 async function login(): Promise<string> {
-  const res = await app.request("/api/login", { method: "POST", body: JSON.stringify({ password: "pw-for-tests" }) });
+  const res = await app.request("/api/login", { method: "POST", headers: JSON_H, body: JSON.stringify({ password: PASSWORD }) });
   expect(res.status).toBe(200);
   return res.headers.get("set-cookie")!.split(";")[0]!;
 }
 const post = (path: string, cookie: string, body: unknown) =>
-  app.request(`/api${path}`, { method: "POST", headers: { cookie }, body: JSON.stringify(body) });
+  app.request(`/api${path}`, { method: "POST", headers: { ...JSON_H, cookie }, body: JSON.stringify(body) });
+const orderPosts = () => calls.filter((c) => c.method === "POST" && c.url.endsWith("/orders"));
+const cancels = () => calls.filter((c) => c.url.endsWith("/cancel"));
+const proprCalls = () => calls.filter((c) => c.url.includes("api.propr.xyz"));
 
 describe("ulid", () => {
   test("26 Crockford chars, sortable by time", () => {
@@ -42,9 +71,17 @@ describe("ulid", () => {
     expect(a.slice(0, 10) < b.slice(0, 10)).toBe(true);
     expect(ulid()).not.toBe(ulid());
   });
+  test("derived ids are valid, distinct and stable", () => {
+    const base = ulid();
+    expect(deriveUlid(base, 0)).toBe(base);
+    const ids = [0, 1, 2].map((i) => deriveUlid(base, i));
+    expect(new Set(ids).size).toBe(3);
+    for (const x of ids) expect(x).toMatch(/^[0-9A-HJKMNP-TV-Z]{26}$/);
+    expect(deriveUlid(base, 1)).toBe(ids[1]!);
+  });
 });
 
-describe("bracket validation", () => {
+describe("bracket", () => {
   test("pure side checks", () => {
     expect(bracketError("long", 100, 95, 110)).toBeNull();
     expect(bracketError("long", 100, 105, 110)).not.toBeNull();
@@ -62,86 +99,324 @@ describe("bracket validation", () => {
     const cookie = await login();
     const res = await post("/bracket", cookie, { asset: "xyz:SP500", side: "short", quantity: 1, stop: 6900, takeProfit: 6800 });
     expect(res.status).toBe(400); // mid is 7000, short stop must be above it
-    expect(calls.filter((c) => c.url.includes("propr.xyz")).length).toBe(0);
+    expect(proprCalls().length).toBe(0);
   });
-  test("valid bracket posts one group of 3 orders with User-Agent", async () => {
+  test("short market bracket payload", async () => {
     const cookie = await login();
-    const res = await post("/bracket", cookie, { asset: "xyz:SP500", side: "long", quantity: 2, entryPrice: 7000, stop: 6950, takeProfit: 7100 });
+    const res = await post("/bracket", cookie, { asset: "xyz:XYZ100", side: "short", quantity: 2, stop: 27500, takeProfit: 26000 });
     expect(res.status).toBe(200);
-    const j: any = await res.json();
-    expect(j.notify).toEqual({ routine: "skipped", github: "skipped", notion: "skipped" });
-    const c = calls.find((x) => x.url.endsWith("/orders"))!;
-    expect(c.headers["User-Agent"]).toBe("propr-desk/1.0");
-    expect(c.body.orders.length).toBe(3);
-    expect(c.body.orderGroupId).toMatch(/^[0-9A-Z]{26}$/);
-    expect(c.body.orders.map((o: any) => [o.type, o.side, o.reduceOnly])).toEqual([
-      ["limit", "buy", false], ["stop_market", "sell", true], ["take_profit_market", "sell", true],
+    expect((await res.json() as any).notify).toBe("queued");
+    const [c] = orderPosts();
+    expect(c!.headers["User-Agent"]).toBe("propr-desk/1.0");
+    expect(c!.body.orderGroupId).toMatch(/^[0-9A-Z]{26}$/);
+    const o = c!.body.orders;
+    expect(o.map((x: any) => [x.type, x.side, x.positionSide, x.reduceOnly, x.closePosition])).toEqual([
+      ["market", "sell", "short", false, false],
+      ["stop_market", "buy", "short", true, false],
+      ["take_profit_market", "buy", "short", true, false],
     ]);
+    expect(o[0].price).toBeUndefined();
+    expect(o[0].quantity).toBe("2");
+    expect(o[1].triggerPrice).toBe("27500");
+    expect(o[2].triggerPrice).toBe("26000");
+    for (const x of o) {
+      expect(x).toMatchObject({ accountId: "urn:prp-account:TEST", exchange: "hyperliquid", productType: "perp", timeInForce: "GTC", asset: "xyz:XYZ100", base: "XYZ100", quote: "USDC" });
+      expect(typeof x.quantity).toBe("string");
+    }
+    expect(new Set(o.map((x: any) => x.intentId)).size).toBe(3);
+  });
+  test("long limit bracket payload; clientId makes every id deterministic", async () => {
+    const cookie = await login();
+    const clientId = ulid();
+    const body = { asset: "xyz:SP500", side: "long", quantity: 2.5, entryPrice: 7000, stop: 6950, takeProfit: 7100, clientId };
+    expect((await post("/bracket", cookie, body)).status).toBe(200);
+    expect((await post("/bracket", cookie, body)).status).toBe(200); // a retry
+    const [a, b] = orderPosts();
+    expect(a!.body.orderGroupId).toBe(clientId);
+    expect(a!.body.orders.map((x: any) => x.intentId)).toEqual([0, 1, 2].map((i) => deriveUlid(clientId, i)));
+    expect(b!.body).toEqual(a!.body);
+    expect(a!.body.orders.map((x: any) => [x.type, x.side, x.positionSide, x.reduceOnly, x.price, x.triggerPrice])).toEqual([
+      ["limit", "buy", "long", false, "7000", undefined],
+      ["stop_market", "sell", "long", true, undefined, "6950"],
+      ["take_profit_market", "sell", "long", true, undefined, "7100"],
+    ]);
+  });
+  test("a rejected leg is a 502, not a success", async () => {
+    place = rejectPlace;
+    const cookie = await login();
+    const res = await post("/bracket", cookie, { asset: "xyz:SP500", side: "long", quantity: 1, entryPrice: 7000, stop: 6950, takeProfit: 7100 });
+    expect(res.status).toBe(502);
+    expect(((await res.json()) as any).error).toContain("Rejected");
+  });
+  test("wrong order count from Propr is a 502", async () => {
+    place = () => Response.json({ data: [] });
+    const cookie = await login();
+    const res = await post("/bracket", cookie, { asset: "xyz:SP500", side: "long", quantity: 1, entryPrice: 7000, stop: 6950, takeProfit: 7100 });
+    expect(res.status).toBe(502);
+  });
+  test("notional above MAX_NOTIONAL is rejected", async () => {
+    const cookie = await login();
+    const big = { asset: "xyz:SP500", side: "long", quantity: 400, entryPrice: 7000, stop: 6950, takeProfit: 7100 }; // 2.8M
+    expect((await post("/bracket", cookie, big)).status).toBe(400);
+    expect(proprCalls().length).toBe(0);
+    process.env.MAX_NOTIONAL = "100000";
+    expect((await post("/bracket", cookie, { ...big, quantity: 15 })).status).toBe(400); // 105k
+    expect((await post("/bracket", cookie, { ...big, quantity: 14 })).status).toBe(200); // 98k
   });
 });
 
-describe("zod", () => {
+describe("quantity decimals and zod", () => {
+  test("decimals are enforced, not rounded", async () => {
+    expect(qtyError("xyz:SP500", 1.001)).toBeNull();
+    expect(qtyError("xyz:SP500", 2.002)).toBeNull();
+    expect(qtyError("xyz:SP500", 1.0005)).not.toBeNull();
+    expect(qtyError("xyz:XYZ100", 1.0001)).toBeNull();
+    expect(qtyError("xyz:XYZ100", 1.00005)).not.toBeNull();
+    const cookie = await login();
+    const res = await post("/bracket", cookie, { asset: "xyz:SP500", side: "long", quantity: 1.0005, entryPrice: 7000, stop: 6950, takeProfit: 7100 });
+    expect(res.status).toBe(400);
+    expect(calls.length).toBe(0);
+  });
   test("rejects unknown assets and non-positive sizes", () => {
     const ok = { asset: "xyz:SP500", side: "long", quantity: 1, stop: 1, takeProfit: 3 };
     expect(bracketSchema.safeParse(ok).success).toBe(true);
     expect(bracketSchema.safeParse({ ...ok, asset: "BTC" }).success).toBe(false);
     expect(bracketSchema.safeParse({ ...ok, quantity: 0 }).success).toBe(false);
+    expect(bracketSchema.safeParse({ ...ok, clientId: "not-a-ulid" }).success).toBe(false);
   });
-  test("reduce stop needs a trigger price (400 over HTTP)", async () => {
+});
+
+describe("reduce", () => {
+  const base = { positionId: "urn:prp-position:P1", asset: "xyz:SP500", quantity: 1.5 };
+  test("long stop payload", async () => {
     const cookie = await login();
-    const res = await post("/reduce", cookie, { positionId: "p1", asset: "xyz:SP500", positionSide: "long", quantity: 1, type: "stop_market" });
-    expect(res.status).toBe(400);
+    expect((await post("/reduce", cookie, { ...base, positionSide: "long", type: "stop_market", triggerPrice: 6900 })).status).toBe(200);
+    const o = orderPosts()[0]!.body.orders;
+    expect(o.length).toBe(1);
+    expect(o[0]).toMatchObject({ type: "stop_market", side: "sell", positionSide: "long", reduceOnly: true, closePosition: false, quantity: "1.5", triggerPrice: "6900", positionId: base.positionId });
+    expect(orderPosts()[0]!.body.orderGroupId).toBeUndefined();
+  });
+  test("short market payload", async () => {
+    const cookie = await login();
+    expect((await post("/reduce", cookie, { ...base, positionSide: "short", type: "market" })).status).toBe(200);
+    expect(orderPosts()[0]!.body.orders[0]).toMatchObject({ type: "market", side: "buy", positionSide: "short", reduceOnly: true, quantity: "1.5", positionId: base.positionId });
+    expect(calls.some((c) => c.url.includes("hyperliquid"))).toBe(false); // closing never depends on the mid
+  });
+  test("wrong-side trigger is rejected before any order is sent", async () => {
+    expect(triggerError("long", "stop_market", 6900, 7000)).toBeNull();
+    expect(triggerError("long", "take_profit_market", 7100, 7000)).toBeNull();
+    expect(triggerError("short", "stop_market", 7100, 7000)).toBeNull();
+    expect(triggerError("short", "take_profit_market", 6900, 7000)).toBeNull();
+    const cookie = await login();
+    for (const [positionSide, type, triggerPrice] of [["long", "stop_market", 7100], ["long", "take_profit_market", 6900], ["short", "stop_market", 6900], ["short", "take_profit_market", 7100]] as const) {
+      expect((await post("/reduce", cookie, { ...base, positionSide, type, triggerPrice })).status).toBe(400);
+    }
+    expect(orderPosts().length).toBe(0);
+  });
+  test("stop needs a trigger price", async () => {
+    const cookie = await login();
+    expect((await post("/reduce", cookie, { ...base, positionSide: "long", type: "stop_market" })).status).toBe(400);
+  });
+  test("a write that times out maps to 504 'state unknown'", async () => {
+    globalThis.fetch = (async () => { throw new DOMException("timed out", "TimeoutError"); }) as unknown as typeof fetch;
+    const cookie = await login();
+    const res = await post("/reduce", cookie, { ...base, positionSide: "long", type: "market" });
+    expect(res.status).toBe(504);
+    expect(((await res.json()) as any).error).toContain("state unknown");
+  });
+});
+
+describe("move-stop", () => {
+  const body = { positionId: "urn:prp-position:P1", asset: "xyz:SP500", positionSide: "long", quantity: 1.5, triggerPrice: 6950 };
+  const oldStop = { orderId: "urn:prp-order:OLD", type: "stop_market", asset: "xyz:SP500", positionSide: "long", status: "open" };
+  const tp = { orderId: "urn:prp-order:TP", type: "take_profit_market", asset: "xyz:SP500", positionSide: "long", status: "open" };
+  const otherAsset = { orderId: "urn:prp-order:OTHER", type: "stop_market", asset: "xyz:XYZ100", positionSide: "long", status: "open" };
+
+  test("places the new stop, then cancels only the other stops for that asset+side", async () => {
+    working = [oldStop, tp, otherAsset];
+    const cookie = await login();
+    const res = await post("/move-stop", cookie, body);
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as any).cancelled).toEqual(["urn:prp-order:OLD"]);
+    expect(cancels().map((c) => c.url.split("/").at(-2))).toEqual(["urn:prp-order:OLD"]);
+    expect(orderPosts()[0]!.body.orders[0]).toMatchObject({ type: "stop_market", side: "sell", reduceOnly: true, triggerPrice: "6950" });
+  });
+  test("does NOT cancel anything when the new stop is rejected", async () => {
+    working = [oldStop];
+    place = rejectPlace;
+    const cookie = await login();
+    expect((await post("/move-stop", cookie, body)).status).toBe(502);
+    expect(cancels().length).toBe(0);
+  });
+  test("does NOT cancel when the new stop is not actually working", async () => {
+    working = [oldStop];
+    place = () => Response.json({ data: [{ orderId: "urn:prp-order:GHOST", status: "open" }] }); // never shows up in the order list
+    const cookie = await login();
+    const res = await post("/move-stop", cookie, body);
+    expect(res.status).toBe(502);
+    expect(cancels().length).toBe(0);
+  });
+  test("rejects a stop on the wrong side of the mid", async () => {
+    const cookie = await login();
+    expect((await post("/move-stop", cookie, { ...body, triggerPrice: 7100 })).status).toBe(400);
+    expect(orderPosts().length).toBe(0);
+  });
+});
+
+describe("close", () => {
+  const body = { positionId: "urn:prp-position:P1", asset: "xyz:SP500", positionSide: "long", quantity: 1.5 };
+  const sl = { orderId: "urn:prp-order:SL", type: "stop_market", asset: "xyz:SP500", positionSide: "long", reduceOnly: true, status: "open" };
+  const entry = { orderId: "urn:prp-order:ENTRY", type: "limit", asset: "xyz:SP500", positionSide: "long", reduceOnly: false, status: "open" };
+  const shortSl = { ...sl, orderId: "urn:prp-order:SSL", positionSide: "short" };
+
+  test("market-closes, then cancels leftover reduce-only orders for that leg only", async () => {
+    working = [sl, entry, shortSl];
+    const cookie = await login();
+    const res = await post("/close", cookie, body);
+    expect(res.status).toBe(200);
+    expect(orderPosts()[0]!.body.orders[0]).toMatchObject({ type: "market", side: "sell", reduceOnly: true, positionId: body.positionId });
+    expect(cancels().map((c) => c.url.split("/").at(-2))).toEqual(["urn:prp-order:SL"]);
+  });
+  test("keeps protective orders when the close is not confirmed filled", async () => {
+    working = [sl];
+    place = () => Response.json({ data: [{ orderId: "urn:prp-order:C", status: "open" }] });
+    const cookie = await login();
+    const res: any = await (await post("/close", cookie, body)).json();
+    expect(res.warning).toContain("not confirmed");
+    expect(cancels().length).toBe(0);
+  });
+  test("a rejected close cancels nothing", async () => {
+    working = [sl];
+    place = rejectPlace;
+    const cookie = await login();
+    expect((await post("/close", cookie, body)).status).toBe(502);
+    expect(cancels().length).toBe(0);
+  });
+});
+
+describe("working orders", () => {
+  test("queried per status so a long history cannot hide stops", async () => {
+    const cookie = await login();
+    expect((await app.request("/api/state", { headers: { cookie } })).status).toBe(200);
+    const statuses = calls.filter((c) => c.url.includes("/orders?")).map((c) => new URL(c.url).searchParams.get("status")).sort();
+    expect(statuses).toEqual(["open", "partially_filled", "pending"]);
+    expect(calls.some((c) => c.url.includes("limit=50"))).toBe(false);
   });
 });
 
 describe("auth", () => {
   test("protected routes return 401 without a cookie", async () => {
-    for (const [m, p] of [["GET", "/api/state"], ["POST", "/api/bracket"], ["POST", "/api/reduce"], ["POST", "/api/cancel"]] as const) {
-      expect((await app.request(p, { method: m })).status).toBe(401);
+    for (const [m, p] of [["GET", "/api/state"], ["POST", "/api/bracket"], ["POST", "/api/reduce"], ["POST", "/api/cancel"], ["POST", "/api/move-stop"], ["POST", "/api/close"]] as const) {
+      expect((await app.request(p, { method: m, headers: JSON_H })).status).toBe(401);
     }
     expect(calls.length).toBe(0);
   });
-  test("forged cookie is rejected, wrong password is 401", async () => {
-    expect((await app.request("/api/state", { headers: { cookie: "session=9999999999999.forged" } })).status).toBe(401);
-    expect((await app.request("/api/login", { method: "POST", body: JSON.stringify({ password: "nope" }) })).status).toBe(401);
+  test("forged cookie is rejected", async () => {
+    expect((await app.request("/api/state", { headers: { cookie: "__Host-session=9999999999999.forged" } })).status).toBe(401);
   });
-  test("login sets an HttpOnly Secure SameSite=Strict cookie that unlocks /state", async () => {
-    const res = await app.request("/api/login", { method: "POST", body: JSON.stringify({ password: "pw-for-tests" }) });
+  test("wrong password is 401 and delayed ~1s", async () => {
+    const t = Date.now();
+    const res = await app.request("/api/login", { method: "POST", headers: JSON_H, body: JSON.stringify({ password: "nope" }) });
+    expect(res.status).toBe(401);
+    expect(Date.now() - t).toBeGreaterThanOrEqual(900);
+  });
+  test("cookie is __Host-session, HttpOnly Secure Strict, Path=/, 24h, no Domain", async () => {
+    const res = await app.request("/api/login", { method: "POST", headers: JSON_H, body: JSON.stringify({ password: PASSWORD }) });
     const sc = res.headers.get("set-cookie")!;
+    expect(sc).toMatch(/^__Host-session=/);
     expect(sc).toMatch(/HttpOnly/i);
     expect(sc).toMatch(/Secure/i);
     expect(sc).toMatch(/SameSite=Strict/i);
-    const state = await app.request("/api/state", { headers: { cookie: sc.split(";")[0]! } });
-    expect(state.status).toBe(200);
+    expect(sc).toMatch(/Path=\//);
+    expect(sc).toMatch(/Max-Age=86400/);
+    expect(sc).not.toMatch(/Domain/i);
+    expect((await app.request("/api/state", { headers: { cookie: sc.split(";")[0]! } })).status).toBe(200);
+  });
+  test("rotating APP_PASSWORD revokes existing sessions", async () => {
+    const cookie = await login();
+    process.env.APP_PASSWORD = "a-different-password-0123456789";
+    expect((await app.request("/api/state", { headers: { cookie } })).status).toBe(401);
+  });
+  test("weak or missing secrets answer 500 misconfigured", async () => {
+    process.env.APP_PASSWORD = "too-short";
+    let res = await app.request("/api/login", { method: "POST", headers: JSON_H, body: JSON.stringify({ password: "too-short" }) });
+    expect(res.status).toBe(500);
+    expect(((await res.json()) as any).error).toBe("misconfigured");
+    process.env.APP_PASSWORD = PASSWORD;
+    process.env.SESSION_SECRET = "short";
+    res = await app.request("/api/state");
+    expect(res.status).toBe(500);
+  });
+});
+
+describe("request hardening", () => {
+  test("cross-origin form-type posts are blocked by CSRF", async () => {
+    const res = await app.request("http://desk.example/api/login", {
+      method: "POST", headers: { "content-type": "text/plain", origin: "https://evil.example" }, body: "{}",
+    });
+    expect(res.status).toBe(403);
+  });
+  test("non-JSON content types are refused with 415", async () => {
+    const res = await app.request("/api/login", { method: "POST", headers: { "content-type": "application/xml" }, body: "<a/>" });
+    expect(res.status).toBe(415);
+    const cookie = await login();
+    const r2 = await app.request("/api/cancel", { method: "POST", headers: { cookie, "content-type": "application/xml" }, body: "{}" });
+    expect(r2.status).toBe(415);
+    expect(proprCalls().length).toBe(0);
+  });
+  test("unexpected errors return a generic 500 without detail", async () => {
+    const cookie = await login();
+    delete process.env.PROPR_API_KEY;
+    const res = await app.request("/api/state", { headers: { cookie } });
+    expect(res.status).toBe(500);
+    expect(await res.json()).toEqual({ error: "Internal error" });
+  });
+  test("Propr errors surface as short readable messages", async () => {
+    globalThis.fetch = (async () => Response.json({ code: 13059, message: "x".repeat(500) }, { status: 400, headers: { "set-cookie": "secret=1" } })) as unknown as typeof fetch;
+    const cookie = await login();
+    const res = await app.request("/api/state", { headers: { cookie } });
+    expect(res.status).toBe(400);
+    const { error } = (await res.json()) as any;
+    expect(error).toStartWith("Propr 400: 13059");
+    expect(error.length).toBeLessThanOrEqual(220);
+    expect(error).not.toContain("secret");
   });
 });
 
 describe("notify", () => {
   const event = { action: "cancel" as const, summary: "CANCEL x", request: {}, orderIds: [], response: {} };
-  test("skips both sinks when env is unset", async () => {
-    expect(await notify(event)).toEqual({ routine: "skipped", github: "skipped", notion: "skipped" });
+  test("skips all sinks when env is unset", async () => {
+    expect(await notify(event)).toEqual({ routine: "skipped", github: "skipped" });
     expect(calls.length).toBe(0);
+    expect(queueNotify(event)).toBe("queued");
   });
   test("failures are reported, never thrown", async () => {
     process.env.ROUTINE_ID = "r"; process.env.ROUTINE_TOKEN = "t";
     process.env.GITHUB_TOKEN = "g"; process.env.GITHUB_REPO = "o/r"; process.env.GITHUB_ISSUE_NUMBER = "1";
-    process.env.NOTION_TOKEN = "n"; process.env.NOTION_PAGE_ID = "page-id";
     globalThis.fetch = (async () => new Response("boom", { status: 500 })) as unknown as typeof fetch;
-    expect(await notify(event)).toEqual({ routine: "error", github: "error", notion: "error" });
+    expect(await notify(event)).toEqual({ routine: "error", github: "error" });
   });
   test("both sinks fire with the right shape", async () => {
     process.env.ROUTINE_ID = "r"; process.env.ROUTINE_TOKEN = "t";
     process.env.GITHUB_TOKEN = "g"; process.env.GITHUB_REPO = "o/r"; process.env.GITHUB_ISSUE_NUMBER = "7";
-    process.env.NOTION_TOKEN = "n"; process.env.NOTION_PAGE_ID = "page-id";
-    expect(await notify(event)).toEqual({ routine: "ok", github: "ok", notion: "ok" });
+    expect(await notify(event)).toEqual({ routine: "ok", github: "ok" });
     const r = calls.find((c) => c.url.includes("routines"))!;
     expect(r.headers["anthropic-beta"]).toBe("experimental-cc-routine-2026-04-01");
     expect(r.body.text).toContain("CANCEL x");
     const g = calls.find((c) => c.url === "https://api.github.com/repos/o/r/issues/7/comments")!;
     expect(g.body.body).toContain("```json");
-    const n = calls.find((c) => c.url === "https://api.notion.com/v1/blocks/page-id/children")!;
-    expect(n.method).toBe("PATCH");
-    expect(n.headers["Notion-Version"]).toBe("2022-06-28");
-    expect(n.body.children[0].type).toBe("bulleted_list_item");
+  });
+  test("the HTTP response does not wait for the sinks", async () => {
+    process.env.GITHUB_TOKEN = "g"; process.env.GITHUB_REPO = "o/r"; process.env.GITHUB_ISSUE_NUMBER = "7";
+    const inner = globalThis.fetch;
+    globalThis.fetch = (async (u: any, i: any) => {
+      if (String(u).includes("api.github.com")) await new Promise((r) => setTimeout(r, 400));
+      return inner(u, i);
+    }) as unknown as typeof fetch;
+    const cookie = await login();
+    const t = Date.now();
+    const res = await post("/cancel", cookie, { orderId: "urn:prp-order:X" });
+    expect(Date.now() - t).toBeLessThan(300);
+    expect(((await res.json()) as any).notify).toBe("queued");
   });
 });
