@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, existsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createClient, type DeskClient, type State } from "../../client/src/index";
+import { ApiError, createClient, type DeskClient, type State } from "../../client/src/index";
 import type { Candle } from "../../backend/src/candles";
 import type { EventRec } from "./events";
 import type { EntryRecord } from "../../backend/src/schema";
@@ -624,7 +624,7 @@ describe("entry rules: limits at levels, with a real stop and a reason", () => {
     });
     test("aggregate guards: the liquidation buffer binds the worst rung (the one farthest from the stop)", async () => {
       // stop 7535 at 30x: fine for the far rung 7440 (95 of 99 allowed) but not for the near rung 7400 (135 of 99)
-      await expect(open(series(), desk().client)({ ...ladder, stop: 7535 })).rejects.toThrow("too close to the estimated liquidation price 7523.33");
+      await expect(open(series(), desk().client)({ ...ladder, stop: 7535, take_profit: 7000 })).rejects.toThrow("too close to the estimated liquidation price 7523.33"); // (a take profit far enough that the near rung's reward:risk is not what refuses it first)
       expect(sent).toEqual([]);
     });
     test("entry rules: the near rung keeps the minimum offset, the far rung the stop floor, every rung sits below the stop, the level lies in the zone", async () => {
@@ -633,13 +633,18 @@ describe("entry rules: limits at levels, with a real stop and a reason", () => {
       await expect(run({ stop: 7445 })).rejects.toThrow("below 0.5 x the 4h ATR14"); // the far rung is 5 from the stop
       await expect(run({ stop: 7430 })).rejects.toThrow("Short needs"); // a rung above the stop
       await expect(run({ level: 7600 })).rejects.toThrow("not within");
-      await expect(run({ take_profit: 7350 })).rejects.toThrow("reward:risk is 1.21");
+      await expect(run({ take_profit: 7350 })).rejects.toThrow("reward:risk is 0.56"); // judged at the near rung
       expect(sent).toEqual([]);
     });
-    test("reward:risk is judged at the size-weighted average, not at the worst rung", async () => {
-      // near rung 7400: 90 risk, 110 reward = 1.2R; the average 7426.7: 63.3 risk, 136.7 reward = 2.2R
-      await open(series(), desk().client)({ ...ladder, take_profit: 7290 });
+    test("every rung must work on its own: reward:risk binds the NEAR rung even when the average passes, and the zone may not be wider than 1.5 x the 4h ATR", async () => {
+      // near rung 7400: 90 risk, 110 reward = 1.2R; the average 7426.7 would be 2.2R
+      await expect(open(series(), desk().client)({ ...ladder, take_profit: 7290 })).rejects.toThrow("reward:risk is 1.22");
+      await open(series(), desk().client)({ ...ladder, take_profit: 7200 }); // 2.2R at the near rung
       expect(rungs()).toHaveLength(3);
+      sent.length = 0;
+      // the 4h bars are 1% tall, ATR 70: 1.5 x = 105 wide at most; 7400-7510 is 110 (stop above it)
+      await expect(open(series(), desk().client)({ ...ladder, zone_to: 7510, stop: 7580, take_profit: 7000 })).rejects.toThrow("is 110.00 wide, over 1.5 x the 4h ATR14");
+      expect(sent).toEqual([]);
     });
     test("fewer than two rungs left after rounding is refused; field misuse is refused", async () => {
       const run = tool(fakeClient(state(), levs(30)), false, "open_bracket");
@@ -651,12 +656,54 @@ describe("entry rules: limits at levels, with a real stop and a reason", () => {
       expect(sent).toEqual([]);
     });
     test("all or nothing: a rung that fails cancels the rungs already placed (they take their legs along), frees the slot, and says so", async () => {
-      await expect(open(series(), desk(2).client)(ladder)).rejects.toThrow("ladder rung 3 of 3 at 7440 failed: rejected: price tick. 2 rung(s) already placed were cancelled"); // the third is rejected
+      await expect(open(series(), desk(2).client)(ladder)).rejects.toThrow("ladder rung 3 of 3 at 7440 failed: rejected: price tick. Rolled back 2 of 2 order(s) this call placed (2 rung(s)). Nothing of this ladder is left resting."); // the third is rejected
       expect(sent.filter((x) => x.tool === "cancel").map((x) => x.args.orderId)).toEqual(["r1", "r2"]);
       expect(rungs()).toHaveLength(2);
       expect(entries).toBe(0);
       expect(released).toBe(1);
       expect(logged).toEqual([]);
+    });
+    describe("the failed rung's own orders are rolled back too", () => {
+      /** A desk where the third rung's /bracket fails the way Propr's can: `fail(w)` runs at that call (it may leave orders on the book) and throws. */
+      const failing = (fail: (w: ReturnType<typeof desk>) => Promise<unknown> | void) => {
+        const w = desk();
+        const ok = w.client.bracket;
+        let n = 0;
+        w.client.bracket = (async (a: any) => { if (n++ === 2) { sent.push({ tool: "bracket", args: a }); return fail(w); } return ok(a); }) as any;
+        return w;
+      };
+      const restOrder = (id: string, group: string) => [
+        { orderId: id, asset: "xyz:SP500", type: "limit", side: "sell", positionSide: "short", status: "open", quantity: "3", price: "7440", reduceOnly: false, orderGroupId: group },
+        { ...leg(`${id}t`, "take_profit_market", "7200"), quantity: "3", orderGroupId: group },
+      ];
+      test("a rejected leg: the 502 body lists the orders that WERE accepted (entry, take profit); they are cancelled with rungs 1 and 2, and the message says what was rolled back", async () => {
+        const w = failing(async (d) => { d.st.orders.push(...restOrder("f1", "gf")); throw new ApiError("Rejected by Propr: stop_market", 502, { ok: false, orderIds: ["f1", "f1t"] }); });
+        await expect(open(series(), w.client)(ladder)).rejects.toThrow("ladder rung 3 of 3 at 7440 failed: Rejected by Propr: stop_market. Rolled back 4 of 4 order(s) this call placed (2 rung(s) and 2 order(s) of the failed rung). Nothing of this ladder is left resting.");
+        expect(sent.filter((x) => x.tool === "cancel").map((x) => x.args.orderId)).toEqual(["r1", "r2", "f1", "f1t"]);
+        expect(w.st.orders).toEqual([]); // nothing rests
+        expect(entries).toBe(0);
+      });
+      test("a timeout after the desk accepted the rung: no ids come back, so the book is read and the new matching entry (and its legs) is cancelled", async () => {
+        const w = failing(async (d) => { d.st.orders.push(...restOrder("f2", "gf2")); throw new Error("timed out: state unknown"); });
+        await expect(open(series(), w.client)(ladder)).rejects.toThrow("Rolled back 4 of 4 order(s) this call placed (2 rung(s) and 2 order(s) of the failed rung). Nothing of this ladder is left resting.");
+        expect(sent.filter((x) => x.tool === "cancel").map((x) => x.args.orderId)).toEqual(["r1", "r2", "f2", "f2t"]);
+        expect(w.st.orders).toEqual([]);
+      });
+      test("a reply without an order id is the same case; an order that was there before the call is never touched", async () => {
+        const w = failing(async (d) => { d.st.orders.push(...restOrder("f3", "gf3")); return { ok: true as const, orderIds: [], notify: "queued" as const }; });
+        w.st.orders.push(...restOrder("old", "gold")); // an earlier entry at the same price and size, not from this call
+        await expect(open(series(), w.client)(ladder)).rejects.toThrow("the desk returned no order id. Rolled back 4 of 4");
+        expect(sent.filter((x) => x.tool === "cancel").map((x) => x.args.orderId)).toEqual(["r1", "r2", "f3", "f3t"]);
+        expect(w.st.orders.map((o) => o.orderId)).toEqual(["old", "oldt"]);
+      });
+      test("when the book cannot be read the message says so instead of claiming nothing is left", async () => {
+        const w = failing(async () => { throw new Error("timed out"); });
+        const state = w.client.state;
+        w.client.state = (async () => { if (sent.filter((x) => x.tool === "bracket").length >= 3) throw new Error("desk down"); return state(); }) as any;
+        const e = await open(series(), w.client)(ladder).catch((x: Error) => x);
+        expect((e as Error).message).toContain("Could not read the book to look for the failed rung's orders (desk down): check get_state for any order at 7440");
+        expect((e as Error).message).not.toContain("Nothing of this ladder is left resting");
+      });
     });
     test("a rollback that cannot cancel names the rung still resting; a first-rung failure has nothing to undo", async () => {
       const d = desk(1);
@@ -721,6 +768,27 @@ describe("entry rules: limits at levels, with a real stop and a reason", () => {
         expect(journal.at(-1)).toContain("CANCEL LADDER short xyz:SP500 3 rungs [7420, 7440, 7460]");
         await expect(t.run({ order_id: "nope", ladder: true, reason: "t" })).rejects.toThrow("not an unfilled rung of a ladder");
         await expect(t.run({ order_id: "xe1", ladder: true, reason: "t" })).rejects.toThrow("not an unfilled rung of a ladder");
+      });
+      test("cancelling a ladder takes a part-filled rung's remainder too, and then checks the book: the position it leaves without a stop gets one", async () => {
+        const orders = rungOrders().map((o) => (o.orderId === "e1" ? { ...o, status: "partially_filled" } : o)); // rung 1 part-filled: findBrackets leaves it out
+        const w = world({ orders: orders as any, positions: [{ positionId: "p1", asset: "xyz:SP500", positionSide: "short", quantity: "1", entryPrice: "7420", unrealizedPnl: "0" }] });
+        const t = makeTools({ client: w.client, dry: () => false, paused: () => false, journal: (l) => journal.push(l), thesisFile }).find((x) => x.name === "cancel_order")!;
+        const out = await t.run({ order_id: "e2", ladder: true, reason: "thesis gone" });
+        expect(sent.filter((x) => x.tool === "cancel").map((x) => x.args.orderId)).toEqual(["e2", "e3", "e1"]);
+        expect(w.st.orders).toEqual([]); // the legs went with their entries ...
+        expect(out).toContain("emergency stop 7500 placed for the short position 1"); // ... so the position got its own
+        expect(sent.find((x) => x.tool === "reduce")!.args).toMatchObject({ type: "stop_market", triggerPrice: 7500, quantity: 1 });
+      });
+      test("cancelling a ladder in dry run or paused sends nothing and checks nothing", async () => {
+        const w = world({ orders: rungOrders() as any });
+        const t = makeTools({ client: w.client, dry: () => true, paused: () => false, journal: (l) => journal.push(l), thesisFile }).find((x) => x.name === "cancel_order")!;
+        expect(await t.run({ order_id: "e1", ladder: true, reason: "t" })).toStartWith("DRY_RUN");
+        expect(sent).toEqual([]);
+      });
+      test("close_position says what it leaves: entries that have not filled, ladder rungs included", () => {
+        const t = makeTools({ client: fakeClient(), dry: () => false, paused: () => false, journal: () => {}, thesisFile }).find((x) => x.name === "close_position")!;
+        expect(t.description).toContain("NOT touched");
+        expect(t.description).toContain("ladder=true");
       });
     });
   });

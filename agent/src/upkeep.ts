@@ -16,7 +16,7 @@ type Side = "long" | "short";
 type Book = Pick<State, "positions" | "orders">;
 
 /** A resting limit entry with its stop and take-profit legs (the bracket group). */
-export interface Bracket { asset: string; side: Side; qty: number; price: number; stop: number; tp: number; entryId: string; legIds: string[] }
+export interface Bracket { asset: string; side: Side; qty: number; price: number; stop: number; tp: number; entryId: string; legIds: string[]; /** when the entry was created (ms), if the desk says */ at?: number }
 
 /** The resting entry brackets: a limit entry, not reduce-only, with a stop leg and a take-profit leg of the same order group (same asset and side when the desk gives no group). Others are not ours to re-place. */
 export function findBrackets(orders: Order[]): Bracket[] {
@@ -27,7 +27,8 @@ export function findBrackets(orders: Order[]): Bracket[] {
     const legs = orders.filter((x) => x.reduceOnly === true && x.asset === o.asset && (o.orderGroupId ? x.orderGroupId === o.orderGroupId : lonely && !x.orderGroupId && x.side !== o.side));
     const stop = legs.find((x) => /stop/.test(x.type)), tp = legs.find((x) => /take_profit/.test(x.type));
     const [price, sl, tpPx, qty] = [Number(o.price), Number(stop?.triggerPrice), Number(tp?.triggerPrice), Number(o.quantity)];
-    return stop && tp && price > 0 && sl > 0 && tpPx > 0 && qty > 0 ? [{ asset: o.asset, side: o.positionSide as Side, qty, price, stop: sl, tp: tpPx, entryId: o.orderId, legIds: [stop.orderId, tp.orderId] }] : [];
+    const at = Date.parse(o.createdAt ?? "");
+    return stop && tp && price > 0 && sl > 0 && tpPx > 0 && qty > 0 ? [{ asset: o.asset, side: o.positionSide as Side, qty, price, stop: sl, tp: tpPx, entryId: o.orderId, legIds: [stop.orderId, tp.orderId], ...(Number.isFinite(at) && { at }) }] : [];
   });
 }
 
@@ -139,7 +140,7 @@ export async function afterTrouble(d: ReleverDeps, fix: EntryFix, placed: Set<st
     const cur = await d.client.state(), emergency: string[] = [];
     const resting = new Set(cur.orders.map((o) => o.orderId)), mine = cur.positions.filter((x) => x.asset === fix.asset);
     for (const p of mine) {
-      if (cur.orders.some((o) => o.asset === fix.asset && o.reduceOnly === true && /stop/.test(o.type) && o.side === (p.positionSide === "long" ? "sell" : "buy"))) continue;
+      if (currentStop(p, cur.orders) !== null) continue; // the position's own stop (a resting entry's leg is not one)
       const b = pickBracket(fix.brackets, p.positionSide, Number(p.entryPrice)), qty = Number(p.quantity), mid = cur.mids[fix.asset];
       if (!b) { emergency.push(`the ${p.positionSide} position ${p.quantity} has NO stop and no bracket stop to copy`); continue; }
       try {

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { positionAlert } from "./notify";
 import { approaching, missedFills, unarm, classifyWake, fetchDesk, fetchMids, wakeReason, type Snap, type WakeCfg, type WakeCtx } from "./wake";
 
 const cfg: WakeCfg = { movePct: 0.35, nearPct: 0.15, minGapSec: 180, tickSec: 1800 };
@@ -217,5 +218,20 @@ describe("thesis-level approaches are quieter", () => {
     expect(wake).toContain("thesis level 7060");
     unarm(wake, c.armed, c.thesisSeen);
     expect(toward(c, lv, 7050, 7056)).toHaveLength(1);
+  });
+});
+
+describe("a position that closes while entries of its side still rest", () => {
+  const ctx = (brackets: WakeCtx["brackets"]): WakeCtx => ({ atr: {}, quiet: new Set(), armed: new Set(), brackets });
+  const key = { "xyz:SP500 short": "1" };
+  test("the wake says so (a ladder's other rungs keep resting and could re-enter), and still classifies and alerts as a close", () => {
+    const w = wakeReason(cfg, snap(T0, 7000, 27000, key), snap(T0 + min(10), 7000, 27000, {}), [], ctx([{ orderId: "L", asset: "xyz:SP500", side: "short", price: 7100 }]))!;
+    expect(w).toBe("position closed: xyz:SP500 short 1 -> - (entries of that side still REST, maybe a ladder's other rungs: cancel_order ladder=true, or keep them if the thesis stands)");
+    expect(classifyWake(w)[0]!.kind).toBe("position-open-close");
+    expect(positionAlert(w, {}, [], {})?.title).toBe("SP500 short closed");
+  });
+  test("nothing resting, another side or another asset: the plain wake", () => {
+    for (const b of [[], [{ orderId: "L", asset: "xyz:SP500", side: "long" as const, price: 6900 }], [{ orderId: "L", asset: "xyz:XYZ100", side: "short" as const, price: 27500 }]])
+      expect(wakeReason(cfg, snap(T0, 7000, 27000, key), snap(T0 + min(10), 7000, 27000, {}), [], ctx(b))).toBe("position closed: xyz:SP500 short 1 -> -");
   });
 });

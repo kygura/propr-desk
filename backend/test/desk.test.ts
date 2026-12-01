@@ -279,13 +279,32 @@ describe("move-stop", () => {
     expect(orderPosts()[0]!.body.orders[0]).toMatchObject({ type: "stop_market", side: "sell", reduceOnly: true, triggerPrice: "6950" });
   });
   test("leaves the stop leg of an entry that has not filled yet (a resting ladder rung): it protects that entry when it fills", async () => {
-    const rungEntry = { orderId: "urn:prp-order:RUNG", type: "limit", asset: "xyz:SP500", positionSide: "long", status: "open", reduceOnly: false, orderGroupId: "G2" };
+    const rungEntry = { orderId: "urn:prp-order:RUNG", type: "limit", asset: "xyz:SP500", positionSide: "long", status: "open", reduceOnly: false, price: "6900", orderGroupId: "G2" };
     const rungStop = { ...oldStop, orderId: "urn:prp-order:RUNGSTOP", reduceOnly: true, orderGroupId: "G2" };
     working = [{ ...oldStop, reduceOnly: true, orderGroupId: "G1" }, rungEntry, rungStop];
     const cookie = await login();
     const res = await post("/move-stop", cookie, body);
     expect(res.status).toBe(200);
     expect(((await res.json()) as any).cancelled).toEqual(["urn:prp-order:OLD"]);
+  });
+  test("a part-filled entry still rests: its legs (sized for the whole entry) are left alone, and the answer says so", async () => {
+    const partial = { orderId: "urn:prp-order:PART", type: "limit", asset: "xyz:SP500", positionSide: "long", status: "partially_filled", reduceOnly: false, price: "6900", orderGroupId: "G2" };
+    working = [{ ...oldStop, reduceOnly: true, orderGroupId: "G1" }, partial, { ...oldStop, orderId: "urn:prp-order:PARTSTOP", reduceOnly: true, orderGroupId: "G2" }];
+    const cookie = await login();
+    const res: any = await (await post("/move-stop", cookie, body)).json();
+    expect(res.cancelled).toEqual(["urn:prp-order:OLD"]);
+    expect(res.warning).toContain("1 stop leg(s) of entries still resting were left");
+  });
+  test("tightens against the POSITION's own stop: a resting rung's stop leg, tighter, is not the bar", async () => {
+    // a long at 7000 with its own stop 6900; a waiting rung's stop leg sits at 6990 (tighter): moving the position's stop to 6950 is a tightening
+    const ownStop = { ...oldStop, orderId: "urn:prp-order:OWN", reduceOnly: true, side: "sell", triggerPrice: "6900" };
+    const rungEntry = { orderId: "urn:prp-order:RUNG", type: "limit", asset: "xyz:SP500", positionSide: "long", side: "buy", status: "open", reduceOnly: false, price: "6900", orderGroupId: "G2" };
+    const rungStop = { ...oldStop, orderId: "urn:prp-order:RUNGSTOP", reduceOnly: true, side: "sell", triggerPrice: "6990", orderGroupId: "G2" };
+    working = [ownStop, rungEntry, rungStop];
+    const cookie = await login();
+    const res = await post("/move-stop", cookie, body); // body.triggerPrice 6950
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as any).cancelled).toEqual(["urn:prp-order:OWN"]);
   });
   test("does NOT cancel anything when the new stop is rejected", async () => {
     working = [oldStop];
@@ -324,11 +343,19 @@ describe("close", () => {
     expect(cancels().map((c) => c.url.split("/").at(-2))).toEqual(["urn:prp-order:SL"]);
   });
   test("leaves the legs of an entry that has not filled yet (a resting ladder rung)", async () => {
-    const rungEntry = { ...entry, orderGroupId: "G2" }, rungSl = { ...sl, orderId: "urn:prp-order:RUNGSL", orderGroupId: "G2" };
+    const rungEntry = { ...entry, price: "6900", orderGroupId: "G2" }, rungSl = { ...sl, orderId: "urn:prp-order:RUNGSL", orderGroupId: "G2" };
     working = [{ ...sl, orderGroupId: "G1" }, rungEntry, rungSl];
     const cookie = await login();
     expect((await post("/close", cookie, body)).status).toBe(200);
     expect(cancels().map((c) => c.url.split("/").at(-2))).toEqual(["urn:prp-order:SL"]);
+  });
+  test("the remainder of a part-filled entry on that side is cancelled with the close (it would refill what was closed); its legs go with it, and a rung that has not filled is left", async () => {
+    const partial = { ...entry, orderId: "urn:prp-order:PART", status: "partially_filled", price: "6900", orderGroupId: "G2" }, partSl = { ...sl, orderId: "urn:prp-order:PARTSL", orderGroupId: "G2" };
+    const rung = { ...entry, orderId: "urn:prp-order:RUNG", price: "6800", orderGroupId: "G3" }, rungSl = { ...sl, orderId: "urn:prp-order:RUNGSL", orderGroupId: "G3" };
+    working = [{ ...sl, orderGroupId: "G1" }, partial, partSl, rung, rungSl];
+    const cookie = await login();
+    expect((await post("/close", cookie, body)).status).toBe(200);
+    expect(cancels().map((c) => c.url.split("/").at(-2)).sort()).toEqual(["urn:prp-order:PART", "urn:prp-order:SL"]);
   });
   test("keeps protective orders when the close is not confirmed filled", async () => {
     working = [sl];

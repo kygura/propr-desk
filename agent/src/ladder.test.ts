@@ -126,3 +126,18 @@ describe("a ladder wakes once, not once per rung", () => {
     expect(out[1]!.text).toBe("STALE ENTRY e9");
   });
 });
+
+describe("only entries placed together are one ladder", () => {
+  const at = (orders: Order[], t: number) => orders.map((o) => ({ ...o, createdAt: new Date(t).toISOString() }));
+  const T = Date.UTC(2026, 11, 3, 12);
+  test("same stop and take profit but created minutes apart are separate trades; seconds apart (one call, or a relever) are a ladder", () => {
+    const apart = [...at(rung(1, 27350, 1), T), ...at(rung(2, 27440, 1), T + 20 * 60_000)];
+    expect(findLadders(findBrackets(apart))).toEqual([]);
+    expect(deeperRungs(apart).size).toBe(0); // nothing is hidden from the wakes
+    expect(withLadderMates(findBrackets(apart), findBrackets(apart).slice(0, 1))).toHaveLength(1);
+    const together = [...at(rung(1, 27350, 1), T), ...at(rung(2, 27440, 1), T + 4_000), ...at(rung(3, 27530, 1), T + 9_000)];
+    expect(findLadders(findBrackets(together))[0]!.rungs).toHaveLength(3);
+    const two = [...together, ...at(rung(5, 27400, 1), T + 3 * 3_600_000)]; // a later entry with the same signature is not one of them
+    expect(findLadders(findBrackets(two))[0]!.rungs.map((r) => r.entryId)).toEqual(["e1", "e2", "e3"]);
+  });
+});

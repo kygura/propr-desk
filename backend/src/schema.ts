@@ -45,16 +45,27 @@ type OrderLike = { orderId: string; asset: string; type: string; side: string; p
 type PositionLike = { asset: string; positionSide: "long" | "short"; entryPrice: string };
 export interface CoveredStop { what: string; side: "long" | "short"; entry: number; stop: number }
 
+const isEntry = (o: OrderLike) => o.reduceOnly !== true && o.type === "limit" && Number(o.price) > 0 && (o.positionSide === "long" || o.positionSide === "short");
+
+/**
+ * The ids of the reduce-only legs that belong to a resting limit entry (a partly filled one included: its legs are sized for the whole entry and still cover its remainder), not to
+ * an open position. ONE definition of "not the position's stop": the position's stop, the no-stop check, breakeven, move-stop and close all leave these out.
+ */
+export function waitingLegIds(orders: OrderLike[]): Set<string> {
+  const legs = new Set<string>();
+  for (const e of orders.filter(isEntry)) for (const x of orders) if (x.asset === e.asset && x.reduceOnly === true && (e.orderGroupId ? x.orderGroupId === e.orderGroupId : !x.orderGroupId && x.side !== e.side)) legs.add(x.orderId);
+  return legs;
+}
+
 /**
  * The stops the liquidation buffer must hold on an asset: each open position (against its entry price, with its tightest working reduce-only stop) and each resting
  * limit entry (against its limit price, with the stop leg of its order group). Positions and entries without a stop have nothing to check.
  */
 export function coveredStops(asset: string, positions: PositionLike[], orders: OrderLike[]): CoveredStop[] {
-  const mine = orders.filter((o) => o.asset === asset), out: CoveredStop[] = [], legs = new Set<string>();
+  const mine = orders.filter((o) => o.asset === asset), out: CoveredStop[] = [], legs = waitingLegIds(mine);
   const isStop = (o: OrderLike) => o.reduceOnly === true && /stop/.test(o.type) && Number(o.triggerPrice) > 0;
-  for (const e of mine.filter((o) => o.reduceOnly !== true && o.type === "limit" && Number(o.price) > 0 && (o.positionSide === "long" || o.positionSide === "short"))) {
+  for (const e of mine.filter(isEntry)) {
     const group = mine.filter((x) => x.reduceOnly === true && (e.orderGroupId ? x.orderGroupId === e.orderGroupId : !x.orderGroupId && x.side !== e.side));
-    for (const g of group) legs.add(g.orderId);
     const stop = group.find(isStop);
     if (stop) out.push({ what: `the resting ${e.positionSide} entry at ${e.price}`, side: e.positionSide as "long" | "short", entry: Number(e.price), stop: Number(stop.triggerPrice) });
   }

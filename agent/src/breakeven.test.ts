@@ -188,3 +188,41 @@ test("if the fresh fetch itself fails the plan stays and the failure is journale
   expect(t.lines[0]).toContain("could not refresh positions: desk down");
   expect(Object.keys(t.store.all())).toHaveLength(1);
 });
+
+// ---- a ladder: stops and breakeven count only the position's own stop legs, and a rung that fills later is covered too
+const rest = (id: string, group: string, asset = "xyz:SP500"): Order[] => [
+  { orderId: id, asset, type: "limit", side: "buy", positionSide: "long", status: "open", quantity: "1", price: "6900", reduceOnly: false, orderGroupId: group },
+  { orderId: `${id}-s`, asset, type: "stop_market", side: "sell", positionSide: "long", status: "open", quantity: "1", triggerPrice: "6990", reduceOnly: true, orderGroupId: group },
+];
+test("currentStop is the position's own stop: the stop leg of a resting entry (an unfilled rung, or a part-filled one's remainder) is not it", () => {
+  const p = pos("long", "7000");
+  expect(currentStop(p, [stop("long", "6950"), ...rest("r1", "g2")])).toBe(6950); // not the tighter 6990 of the waiting rung
+  expect(currentStop(p, rest("r1", "g2"))).toBeNull(); // only a rung's leg: the position has NO stop
+  expect(currentStop(p, [...rest("r1", "g2").map((o) => ({ ...o, status: "partially_filled" })), stop("long", "6950")])).toBe(6950);
+});
+
+test("a breakeven that fired while a rung still rests keeps watching; when the position grows the stop is extended to the WHOLE position (never looser)", async () => {
+  const resting = rest("r2", "g2");
+  const t = deps(createBreakevenStore(null), "ok", { positions: [pos("long", "7000")], orders: [stop("long", "6950"), ...resting] });
+  t.store.add(posPlan("long", 7050));
+  expect(await runBreakevens(t.d, { positions: [pos("long", "7000")], orders: [stop("long", "6950"), ...resting] }, mids(7051))).toBe(1);
+  expect(Object.values(t.store.all())).toMatchObject([{ firedQty: 2 }]); // kept, as an entry of that side still rests
+  expect(t.moves).toHaveLength(1);
+  // nothing changes: no second move
+  expect(await runBreakevens(t.d, { positions: [pos("long", "7000")], orders: [stop("long", "7000"), ...resting] }, mids(7060))).toBe(0);
+  // the rung fills: the position is 3 now; its stop is the breakeven 7000 (the rung's own leg, 6990, became the position's, but 7000 is the tightest)
+  const grown = { positions: [{ ...pos("long", "6990"), quantity: "3" }], orders: [stop("long", "7000"), { ...stop("long", "6990", "xyz:SP500", "s2"), quantity: "1" }] };
+  const g = deps(t.store, "ok", grown);
+  expect(await runBreakevens(g.d, grown, mids(7060))).toBe(1);
+  expect(g.moves).toEqual([expect.objectContaining({ quantity: 3, trigger_price: 7000, reason: expect.stringContaining("position grew from 2 to 3") })]);
+  expect(g.lines[0]).toContain("stop 7000 now covers all of it");
+  // the position is gone: the plan is dropped, loudly
+  await runBreakevens(g.d, { positions: [], orders: [] }, mids(7060));
+  expect(t.store.all()).toEqual({});
+});
+test("a breakeven with no entry resting is cleared after firing, as before", async () => {
+  const t = deps();
+  t.store.add(posPlan("long", 7050));
+  await runBreakevens(t.d, { positions: [pos("long", "7000")], orders: [stop("long", "6950")] }, mids(7051));
+  expect(t.store.all()).toEqual({});
+});

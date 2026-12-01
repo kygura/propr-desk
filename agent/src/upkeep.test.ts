@@ -328,3 +328,16 @@ describe("the upkeep pass", () => {
     expect(Object.values(store.all()).map((p) => [p.orderId, p.at])).toEqual([["new-e", 7300]]);
   });
 });
+
+describe("a resting ladder rung's stop is not the position's stop", () => {
+  const rungLegs = () => spShort().map((o) => ({ ...o, orderId: o.orderId + "z", orderGroupId: "gz" })); // a resting SP500 short entry with its legs
+  const pos = { positionId: "p", asset: SP, positionSide: "short", quantity: "1", entryPrice: "7400", unrealizedPnl: "0" } as Position;
+  test("NO STOP still fires for a position whose only stop is a waiting rung's leg", () => {
+    expect(planUpkeep({ positions: [pos], orders: rungLegs() }, levs).unprotected.map((p) => p.positionId)).toEqual(["p"]);
+    const own = ord({ orderId: "own", type: "stop_market", side: "buy", positionSide: "long", triggerPrice: "7480", reduceOnly: true, orderGroupId: undefined });
+    expect(planUpkeep({ positions: [pos], orders: [...rungLegs(), own] }, levs).unprotected).toEqual([]);
+  });
+  test("the LIQ line of the position reads its own stop (NONE here), not the rung's", () => {
+    expect(liqLines({ positions: [pos], orders: rungLegs() }, levs).find((l) => l.startsWith("LIQ POS"))).toContain("stop=NONE");
+  });
+});

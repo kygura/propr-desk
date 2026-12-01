@@ -15,7 +15,7 @@ import { accountEquity } from "../../backend/src/account.js";
 import { accountText } from "./screen.js";
 import { chasePrice, parseBias, type ChaseStore } from "./chase.js";
 import { notify } from "./notify.js";
-import { avgPrice, findLadders, ladderLine, ladderShape, ladderView, splitLadder, withLadderMates, type Distribution } from "./ladder.js";
+import { avgPrice, findLadders, ladderLine, partialRungs, zoneError, ladderShape, ladderView, splitLadder, withLadderMates, type Distribution } from "./ladder.js";
 import { afterTrouble, bracketsText, cancelQuiet, findBrackets, liqLines, maxLeverage, releverBrackets, releverHandover } from "./upkeep.js";
 import { planTune, tuneSchema, TUNE_KEYS, TUNES_PER_DAY, type TuneCfg } from "./tune.js";
 import { MAX_LEVERAGE } from "../../backend/src/limits.js";
@@ -109,10 +109,10 @@ async function checkEntryRules(r: EntryRules, thesisFile: string, a: { asset: st
     throw new Error(`cannot verify the entry: candles unavailable (${(e as Error).message})`);
   }
   // a chase skips the offset, non-marketable and 60-minute extreme rules, and keeps reward:risk and the ATR stop floor
-  // a ladder: the offset and the anti-chase rule bind its nearest rung, the stop floor its farthest (closest to the stop), reward:risk its size-weighted average
+  // a ladder: the offset, the anti-chase rule and reward:risk bind its nearest rung (the worst for reward:risk, as the desk's strict rules judge each rung), the stop floor its farthest (closest to the stop), and the zone may not be wider than MAX_ZONE_ATR 4h ATRs
   const lad = a.ladder;
   const guard = chase ? (rrError(a.entry_price!, a.stop, a.take_profit, c.minRR) ?? atrStopError(a.entry_price!, a.stop, atr(closedOnly(c4h, "4h", now)), c.minStopAtr))
-    : lad ? (rrError(lad.avg, a.stop, a.take_profit, c.minRR) ?? atrStopError(lad.far, a.stop, atr(closedOnly(c4h, "4h", now)), c.minStopAtr) ?? extremeError(a.side, a.entry_price!, c5.filter((k) => k.t >= now - 3_600_000)))
+    : lad ? (rrError(a.entry_price!, a.stop, a.take_profit, c.minRR) ?? atrStopError(lad.far, a.stop, atr(closedOnly(c4h, "4h", now)), c.minStopAtr) ?? zoneError(a.entry_price!, lad.far, atr(closedOnly(c4h, "4h", now))) ?? extremeError(a.side, a.entry_price!, c5.filter((k) => k.t >= now - 3_600_000)))
     : entryGuardError({ side: a.side, entry: a.entry_price, mid, stop: a.stop, tp: a.take_profit, cfg: c, now, candles5m: c5, candles4h: c4h });
   if (guard) throw new Error(guard);
   let thesisText = "";
@@ -350,21 +350,38 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
         if (rules && !rules.reserveEntry()) throw new Error(`no entry slot left today (max ${rules.cfg().maxNewEntriesPerDay} new entries per UTC day)`); // check and take it in one step: two parallel calls cannot both pass
         let placed: MutationResult | undefined;
         let out: string;
-        /** All the rungs, nearest first, or none: a rung that fails to place takes the ones already resting with it (their legs go with each entry), and the book is checked for a fill in between. */
+        /**
+         * All the rungs, nearest first, or none. A rung that fails may still have left orders on the desk: a rejected leg comes back as an error whose body lists the orders that were
+         * accepted (entry, take profit ...), and a timeout or a reply without ids says nothing, so then the book is read and any new order that matches the rung is taken too. Everything
+         * from this call is cancelled (an entry takes its legs along), then the book is checked for a position left without a stop. The error says exactly what is left.
+         */
         async function placeRungs(rungs: { px: number; qty: number }[], note: string): Promise<MutationResult> {
           const ids: string[] = [];
-          let last: MutationResult | undefined;
+          let last: MutationResult | undefined, at = 0;
           try {
-            for (const r of rungs) {
+            for (; at < rungs.length; at++) {
+              const r = rungs[at]!;
               last = await client.bracket({ asset: a.asset as AssetId, side: a.side, quantity: r.qty, stop: a.stop, takeProfit: a.take_profit, entryPrice: r.px, note });
               if (!last.orderIds[0]) throw new Error("the desk returned no order id");
               ids.push(last.orderIds[0]);
             }
           } catch (e) {
-            const lost: string[] = [];
-            for (const oid of ids) await cancelQuiet(client, oid, `ladder rolled back: ${a.reason}`.slice(0, 480)).catch((c) => lost.push(`${oid} (${(c as Error).message})`));
-            const t = ids.length ? await afterTrouble({ client, journal, fail: noteIssue }, { asset: a.asset, from: lev, to: lev, brackets: ids.map((entryId, i) => ({ asset: a.asset, side: a.side, qty: rungs[i]!.qty, price: rungs[i]!.px, stop: a.stop, tp: a.take_profit, entryId, legIds: [] })) }, new Set(), "ladder rolled back") : { emergency: [] as string[] };
-            const msg = `ladder rung ${ids.length + 1} of ${rungs.length} at ${rungs[ids.length]!.px} failed: ${(e as Error).message}. ${ids.length ? `${ids.length - lost.length} rung(s) already placed were cancelled${lost.length ? `; STILL RESTING, cancel them: ${lost.join("; ")}` : ""}. ` : ""}${t.emergency.join("; ")} Nothing is left of this ladder${lost.length ? " except the rungs named above" : ""}; check get_state.`;
+            const bad = rungs[at]!, body = (e as { body?: { orderIds?: unknown } }).body?.orderIds;
+            const known = Array.isArray(body) ? body.filter((x): x is string => typeof x === "string") : [];
+            const stray = new Set<string>(known); // the failed rung's own orders
+            let unverified = "";
+            if (!known.length) { // nothing said which orders it left: look for them on the book
+              try {
+                const book = (await client.state()).orders, before = new Set(s.orders.map((o) => o.orderId)), open = a.side === "long" ? "buy" : "sell";
+                const entries = book.filter((o) => !before.has(o.orderId) && !ids.includes(o.orderId) && o.asset === a.asset && o.reduceOnly !== true && o.type === "limit" && o.side === open && Math.abs(Number(o.price) - bad.px) < 1e-9 && Math.abs(Number(o.quantity) - bad.qty) < 1e-9);
+                for (const o of entries) { stray.add(o.orderId); for (const l of book) if (l.orderGroupId && l.orderGroupId === o.orderGroupId && l.reduceOnly === true) stray.add(l.orderId); }
+              } catch (c) { unverified = ` Could not read the book to look for the failed rung's orders (${(c as Error).message}): check get_state for any order at ${bad.px}.`; }
+            }
+            const lost: string[] = [], all = [...ids, ...stray];
+            for (const oid of all) await cancelQuiet(client, oid, `ladder rolled back: ${a.reason}`.slice(0, 480)).catch((c) => lost.push(`${oid} (${(c as Error).message})`));
+            const t = all.length ? await afterTrouble({ client, journal, fail: noteIssue }, { asset: a.asset, from: lev, to: lev, brackets: rungs.slice(0, at + 1).map((r, i) => ({ asset: a.asset, side: a.side, qty: r.qty, price: r.px, stop: a.stop, tp: a.take_profit, entryId: ids[i] ?? "", legIds: [] })) }, new Set(), "ladder rolled back") : { emergency: [] as string[] };
+            const left = lost.length ? ` STILL RESTING, cancel them: ${lost.join("; ")}.` : unverified ? "" : " Nothing of this ladder is left resting.";
+            const msg = `ladder rung ${at + 1} of ${rungs.length} at ${bad.px} failed: ${(e as Error).message}.${all.length ? ` Rolled back ${all.length - lost.length} of ${all.length} order(s) this call placed (${ids.length} rung(s)${stray.size ? ` and ${stray.size} order(s) of the failed rung` : ""}).` : ""}${left}${unverified}${t.emergency.length ? ` ${t.emergency.join("; ")}.` : ""} Check get_state.`;
             journal(`LADDER FAILED ${a.side} ${a.asset}: ${msg}`);
             throw new Error(msg);
           }
@@ -503,7 +520,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
     },
     {
       name: "close_position",
-      description: "Market-close a whole position; once filled, its leftover stop / take-profit orders are cancelled.",
+      description: "Market-close a whole position; once filled, ITS leftover stop / take-profit orders are cancelled, and so is the remainder of a part-filled entry on that side. Entries that have not filled yet (a ladder's other rungs, a resting limit), with their legs, are NOT touched and can re-enter: cancel them with cancel_order (ladder=true for a ladder) if the thesis is spent.",
       inputSchema: z.object({ position_id: z.string(), asset, position_side: side, quantity: price("the full position size"), reason }),
       run: async (a: { position_id: string; asset: string; position_side: "long" | "short"; quantity: number; reason: string }) => {
         guardAsset(a.asset);
@@ -529,15 +546,20 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
         if (a.ladder) { // the rung entries only: Propr drops each one's stop and take profit with it, and they were never the position's
           const lad = findLadders(findBrackets(s.orders)).find((l) => l.rungs.some((r) => r.entryId === a.order_id));
           if (!lad) throw new Error(`${a.order_id} is not an unfilled rung of a ladder (a ladder is 2 or more resting entries of one asset and side with the same stop and take profit): cancel it on its own`);
-          const ids = lad.rungs.map((r) => r.entryId), gone: string[] = [];
-          const out = await mutate(`CANCEL LADDER ${lad.side} ${lad.asset} ${ids.length} rungs [${lad.rungs.map((r) => r.price).join(", ")}] | ${a.reason}`, async () => {
+          const part = partialRungs(s.orders, lad); // a part-filled rung still rests with its remainder: it goes too (findBrackets leaves it out)
+          const ids = [...lad.rungs.map((r) => r.entryId), ...part.map((o) => o.orderId)], gone: string[] = [];
+          const out = await mutate(`CANCEL LADDER ${lad.side} ${lad.asset} ${lad.rungs.length} rungs [${lad.rungs.map((r) => r.price).join(", ")}]${part.length ? ` + ${part.length} part-filled` : ""} | ${a.reason}`, async () => {
             for (const id of ids) {
               try { await cancelQuiet(client, id, a.reason.slice(0, 480)); } catch (e) { throw new Error(`cancelled ${gone.length} of ${ids.length} rungs, then ${id} failed: ${(e as Error).message}`); }
               gone.push(id); breakeven?.dropOrder(id);
             }
             return { ok: true, orderIds: [], notify: "queued", cancelled: ids };
           });
-          return out;
+          if (/^(PAUSED|DRY_RUN)/.test(out)) return out;
+          // cancelling an entry takes its legs: a rung that had part-filled (or filled just now) leaves a position that may have no stop, so look, as the replace path does
+          const brackets = [...lad.rungs, ...part.map((o) => ({ asset: o.asset, side: lad.side, qty: Number(o.quantity), price: Number(o.price), stop: lad.stop, tp: lad.tp, entryId: o.orderId, legIds: [] as string[] }))];
+          const t = await afterTrouble({ client, journal, fail: noteIssue }, { asset: lad.asset, from: 0, to: 0, brackets }, new Set(), "ladder cancelled");
+          return t.emergency.length ? `${out}\n${t.emergency.join("; ")}. Check get_state and the position's stop` : out;
         }
         const out = await mutate(`CANCEL ${a.order_id} | ${a.reason}`, () => client.cancel({ orderId: a.order_id, note: a.reason }));
         if (!/^(PAUSED|DRY_RUN)/.test(out)) breakeven?.dropOrder(a.order_id); // a cancelled entry takes its breakeven plan with it

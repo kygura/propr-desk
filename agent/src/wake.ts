@@ -80,7 +80,10 @@ export function wakeReason(cfg: WakeCfg, last: Snap, cur: Snap, levels: Level[],
   if (cur.at - last.at < cfg.minGapSec * 1000) return null;
   for (const k of new Set([...Object.keys(last.positions), ...Object.keys(cur.positions)])) {
     const was = last.positions[k], now = cur.positions[k];
-    if (was !== now) return `position ${!was ? "opened" : !now ? "closed" : "changed"}: ${k} ${was ?? "-"} -> ${now ?? "-"}`;
+    if (was !== now) {
+      const rest = !now && ctx?.brackets?.some((b) => `${b.asset} ${b.side}` === k); // a ladder's other rungs (or any entry) of that side keep resting after the exit and could re-enter a spent thesis
+      return `position ${!was ? "opened" : !now ? "closed" : "changed"}: ${k} ${was ?? "-"} -> ${now ?? "-"}${rest ? " (entries of that side still REST, maybe a ladder's other rungs: cancel_order ladder=true, or keep them if the thesis stands)" : ""}`;
+    }
   }
   for (const a of MOVERS) {
     const [from, to] = [last.mids[a], cur.mids[a]];

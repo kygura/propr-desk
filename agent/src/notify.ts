@@ -68,7 +68,7 @@ const fmt = (n: number | string | undefined | null, d = 2) => (n === undefined |
 
 /** The HIGH alert for a position diff wake ("position opened: xyz:SP500 short - -> 66.435"), from what the poll already holds: current price, entry and P&L. Null for any other wake. */
 export function positionAlert(reason: string, mids: Record<string, number | undefined>, positions: { asset: string; positionSide: string; entryPrice: string; unrealizedPnl: string }[], lastPnl: Record<string, number>): Alert | null {
-  const m = reason.match(/^position (opened|closed|changed): (\S+) (long|short) (\S+) -> (\S+)$/);
+  const m = reason.match(/^position (opened|closed|changed): (\S+) (long|short) (\S+) -> (\S+)(?: \(.*\))?$/);
   if (!m) return null;
   const [, what, asset, side, was, now] = m as unknown as [string, "opened" | "closed" | "changed", string, string, string, string];
   const label = labelOf(asset), mid = mids[asset], p = positions.find((x) => x.asset === asset && x.positionSide === side);

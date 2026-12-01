@@ -4,6 +4,7 @@ import { accountEquity, realizedBalance } from "../../backend/src/account.js";
 import { idOf, labelOf as label } from "../../backend/src/assets.js";
 import type { Mode } from "./budget.js";
 import { isBigMove } from "./context.js";
+import { currentStop } from "./breakeven.js";
 import { deeperRungs, ladderLine, ladderView } from "./ladder.js";
 import { classifyWake } from "./wake.js";
 
@@ -104,8 +105,7 @@ export const estTokens = (s: string) => Math.ceil(s.length / 3);
 /** The compact picture of the desk the screener reads (and the decider starts from): well under 2k tokens. */
 export function buildSnapshot(i: SnapshotIn): string {
   const { state: s } = i;
-  const stopOf = (asset: string) => s.orders.find((o) => o.asset === asset && o.reduceOnly === true && /stop/.test(o.type))?.triggerPrice;
-  const pos = s.positions.slice(0, 5).map((p) => `POS ${label(p.asset)} ${p.positionSide} ${p.quantity} @${p.entryPrice} uPnL ${p.unrealizedPnl} liq ${p.liquidationPrice ?? "-"} stop ${stopOf(p.asset) ?? "NONE"}`);
+  const pos = s.positions.slice(0, 5).map((p) => `POS ${label(p.asset)} ${p.positionSide} ${p.quantity} @${p.entryPrice} uPnL ${p.unrealizedPnl} liq ${p.liquidationPrice ?? "-"} stop ${currentStop(p, s.orders) ?? "NONE"}`);
   const { rest, ladders } = ladderView(s.orders); // a ladder is one LADDER line, not three orders per rung
   const lad = ladders.map((l) => ladderLine(l, s.positions, label));
   const ord = rest.slice(0, 12).map((o) => `ORD ${label(o.asset)} ${o.type} ${o.side} ${o.price ?? o.triggerPrice ?? "-"} qty ${o.quantity}${o.reduceOnly ? " reduce" : ""} id=${o.orderId.slice(-8)}`);

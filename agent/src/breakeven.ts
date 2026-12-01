@@ -1,4 +1,5 @@
 import type { Order, Position } from "../../client/src/index.js";
+import { waitingLegIds } from "../../backend/src/schema.js";
 import { readState, writeAtomic } from "./atomic.js";
 
 const MIN = 60_000;
@@ -13,6 +14,8 @@ export interface Plan {
   id: string; asset: string; side: "long" | "short"; at: number;
   orderId?: string; before: string[]; positionId?: string;
   failures: number; nextTryAt: number;
+  /** Set once the breakeven has fired while an entry of that asset and side still rests (a ladder's later rungs): the position size the stop was moved for. If the position grows, the stop is extended to the whole of it. */
+  firedQty?: number;
 }
 export type BreakevenMap = Record<string, Plan>;
 
@@ -49,13 +52,14 @@ export const planFromPosition = (p: Pick<Position, "positionId" | "asset" | "pos
   id: `position:${p.positionId}`, asset: p.asset, side: p.positionSide, at, before: [], positionId: p.positionId, failures: 0, nextTryAt: 0,
 });
 
-/** The protective stop of a position: the tightest working reduce-only stop on its asset that closes it (highest for a long, lowest for a short). */
-export function currentStop(p: Pick<Position, "asset" | "positionSide">, orders: Pick<Order, "asset" | "type" | "side" | "triggerPrice" | "reduceOnly">[]): number | null {
-  const stops = orders.filter((o) => o.reduceOnly === true && /stop/.test(o.type) && o.asset === p.asset && o.side === (p.positionSide === "long" ? "sell" : "buy")).map((o) => Number(o.triggerPrice)).filter((n) => n > 0);
+/** The protective stop of a position: the tightest working reduce-only stop on its asset that closes it (highest for a long, lowest for a short). The stop legs of entries that still rest are theirs, not the position's. */
+export function currentStop(p: Pick<Position, "asset" | "positionSide">, orders: Order[]): number | null {
+  const waiting = waitingLegIds(orders);
+  const stops = orders.filter((o) => o.reduceOnly === true && /stop/.test(o.type) && o.asset === p.asset && o.side === (p.positionSide === "long" ? "sell" : "buy") && !waiting.has(o.orderId)).map((o) => Number(o.triggerPrice)).filter((n) => n > 0);
   return stops.length ? (p.positionSide === "long" ? Math.max(...stops) : Math.min(...stops)) : null;
 }
 
-export interface DueBreakeven { plan: Plan; position: Position }
+export interface DueBreakeven { plan: Plan; position: Position; /** the stop to extend to the whole position (a fired plan whose position grew), instead of the entry */ extend?: number }
 export interface BreakevenEval { due: DueBreakeven[]; next: BreakevenMap; dropped: { plan: Plan; why: string }[] }
 
 /**
@@ -76,6 +80,11 @@ export function evalBreakevens(map: BreakevenMap, positions: Position[], orders:
     const pos = positions.find((x) => x.positionId === plan.positionId && Number(x.quantity) > 0);
     if (!pos) { dropped.push({ plan, why: "its position is gone" }); continue; }
     const stop = currentStop(pos, orders), entry = Number(pos.entryPrice);
+    if (plan.firedQty !== undefined) { // fired already: only watching for the position to grow (a later rung filled), then the stop it got covers the whole of it
+      if (Number(pos.quantity) > plan.firedQty + 1e-9 && stop !== null && now >= plan.nextTryAt) due.push({ plan, position: pos, extend: stop });
+      else next[plan.id] = plan;
+      continue;
+    }
     if (stop !== null && (pos.positionSide === "long" ? stop >= entry : stop <= entry)) { dropped.push({ plan, why: `the stop ${stop} is already at or past the entry ${entry}` }); continue; }
     const mid = mids[pos.asset];
     const crossed = mid !== undefined && Number.isFinite(mid) && (pos.positionSide === "long" ? mid >= plan.at : mid <= plan.at);
@@ -119,12 +128,15 @@ export async function runBreakevens(d: BreakevenDeps, cached: { positions: Posit
   const { due, next, dropped } = evalBreakevens(map, state.positions, state.orders, mids, now);
   for (const x of dropped) d.journal(`BREAKEVEN plan dropped (${x.plan.asset} ${x.plan.side} at ${x.plan.at}): ${x.why}`);
   let moved = 0;
-  for (const { plan, position: p } of due) {
+  for (const { plan, position: p, extend } of due) {
     try {
-      const out = await d.moveStop({ position_id: p.positionId, asset: p.asset, position_side: p.positionSide, quantity: Number(p.quantity), trigger_price: Number(p.entryPrice), reason: `breakeven: price crossed ${plan.at}` });
+      const to = extend ?? Number(p.entryPrice);
+      const out = await d.moveStop({ position_id: p.positionId, asset: p.asset, position_side: p.positionSide, quantity: Number(p.quantity), trigger_price: to, reason: extend === undefined ? `breakeven: price crossed ${plan.at}` : `breakeven: position grew from ${plan.firedQty} to ${p.quantity}, stop ${to} extended to all of it` });
       if (/^PAUSED/.test(out)) { next[plan.id] = plan; continue; }
-      d.journal(`BREAKEVEN ${p.asset} ${p.positionSide}: price crossed ${plan.at}, stop to entry ${p.entryPrice}${out.startsWith("DRY_RUN") ? " (dry run, not sent)" : ""}`);
+      d.journal(extend === undefined ? `BREAKEVEN ${p.asset} ${p.positionSide}: price crossed ${plan.at}, stop to entry ${p.entryPrice}${out.startsWith("DRY_RUN") ? " (dry run, not sent)" : ""}` : `BREAKEVEN ${p.asset} ${p.positionSide}: position grew to ${p.quantity}, stop ${to} now covers all of it${out.startsWith("DRY_RUN") ? " (dry run, not sent)" : ""}`);
       moved++;
+      // an entry of that side still rests (a ladder's later rung): keep watching, so a rung that fills later gets the breakeven stop too
+      if (state.orders.some((o) => o.asset === p.asset && o.reduceOnly !== true && o.type === "limit" && o.positionSide === p.positionSide)) next[plan.id] = { ...plan, positionId: p.positionId, firedQty: Number(p.quantity), failures: 0, nextTryAt: 0 };
     } catch (e) {
       const failures = plan.failures + 1, wait = BACKOFF_MIN[Math.min(failures, BACKOFF_MIN.length) - 1]!;
       next[plan.id] = { ...plan, failures, nextTryAt: now + wait * MIN };

@@ -43,13 +43,38 @@ export const avgPrice = (rungs: { px: number; qty: number }[]) => average(rungs.
  */
 export interface Ladder { key: string; asset: string; side: Side; stop: number; tp: number; rungs: Bracket[] }
 
+/** Rungs are placed one after the other in one call (and a relever re-places them the same way): entries of one signature created further apart than this are separate trades, not one ladder. */
+export const LADDER_WINDOW_MS = 5 * 60_000;
+
 export function findLadders(brackets: Bracket[]): Ladder[] {
   const by = new Map<string, Bracket[]>();
   for (const b of brackets) { const k = `${b.asset}|${b.side}|${b.stop}|${b.tp}`; by.set(k, [...(by.get(k) ?? []), b]); }
-  return [...by].filter(([, r]) => r.length >= 2).map(([key, r]) => {
-    const rungs = r.sort((a, b) => (a.side === "short" ? a.price - b.price : b.price - a.price));
-    return { key, asset: rungs[0]!.asset, side: rungs[0]!.side, stop: rungs[0]!.stop, tp: rungs[0]!.tp, rungs };
+  return [...by].flatMap(([sig, all]) => {
+    const runs: Bracket[][] = []; // split by creation time (an entry the desk gives no time for joins the run before it)
+    for (const b of [...all].sort((a, c) => (a.at ?? 0) - (c.at ?? 0))) {
+      const run = runs.at(-1), prev = run?.at(-1);
+      if (run && (b.at === undefined || prev!.at === undefined || b.at - prev!.at <= LADDER_WINDOW_MS)) run.push(b); else runs.push([b]);
+    }
+    return runs.flatMap((r, i) => {
+      if (r.length < 2) return [];
+      const rungs = [...r].sort((a, b) => (a.side === "short" ? a.price - b.price : b.price - a.price));
+      return [{ key: runs.length > 1 ? `${sig}#${i}` : sig, asset: rungs[0]!.asset, side: rungs[0]!.side, stop: rungs[0]!.stop, tp: rungs[0]!.tp, rungs }];
+    });
   });
+}
+
+/** A ladder's rung that has part-filled: findBrackets leaves it out, but its remainder still rests (with legs sized for the whole rung), so cancelling the ladder must take it too. */
+export function partialRungs(orders: Order[], l: Ladder): Order[] {
+  return orders.filter((o) => o.status === "partially_filled" && o.reduceOnly !== true && o.type === "limit" && o.asset === l.asset && o.positionSide === l.side && !!o.orderGroupId
+    && orders.some((x) => x.reduceOnly === true && x.orderGroupId === o.orderGroupId && /stop/.test(x.type) && Number(x.triggerPrice) === l.stop));
+}
+
+/** The widest zone a ladder may span, in 4h ATRs (the ATR the stop floor already uses): a wider one is a range, not a level. */
+export const MAX_ZONE_ATR = 1.5;
+export function zoneError(near: number, far: number, atr4h: number | null): string | null {
+  if (atr4h === null) return "not enough 4h candles to judge the zone";
+  const w = Math.abs(far - near);
+  return w <= MAX_ZONE_ATR * atr4h + 1e-9 ? null : `the zone ${near}-${far} is ${w.toFixed(2)} wide, over ${MAX_ZONE_ATR} x the 4h ATR14 ${atr4h.toFixed(2)} = ${(MAX_ZONE_ATR * atr4h).toFixed(2)}: a ladder needs a zone, not a range; narrow it or use a single level`;
 }
 
 /** `hit` and every other rung of its ladders (a bracket in no ladder stands for itself). */

@@ -232,3 +232,11 @@ test("soft triggers: a ladder is one level and one stop, not one per rung", () =
   const held = state({ mids: { "xyz:SP500": 7098, "xyz:XYZ100": 27000 }, positions: [{ ...pos, positionSide: "short" as const }], orders: rungs() });
   expect(stopsNear(held)).toHaveLength(1);
 });
+
+test("the snapshot's POS stop is the position's own: a waiting ladder rung's stop leg is not shown as its stop", () => {
+  const short = { ...pos, positionSide: "short" as const };
+  const s = buildSnapshot({ now: NOW, wake: "scheduled", state: state({ positions: [short], orders: rungs() }), candles: [], stale: [], thesis: "t", lastDecision: "d", news: null, sinceEscalationMin: 5, aggressiveness: "high" });
+  expect(s).toContain("stop NONE");
+  const own = { ...stop("7110"), side: "buy", positionSide: "short" };
+  expect(buildSnapshot({ now: NOW, wake: "scheduled", state: state({ positions: [short], orders: [...rungs(), own] }), candles: [], stale: [], thesis: "t", lastDecision: "d", news: null, sinceEscalationMin: 5, aggressiveness: "high" })).toContain("stop 7110");
+});

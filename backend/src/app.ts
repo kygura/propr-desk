@@ -10,7 +10,7 @@ import { entryGuardError, looserStopError, tightestStop } from "./guards.js";
 import { ASSETS } from "./assets.js";
 import { queueNotify, type OrderEvent } from "./notify.js";
 import * as propr from "./propr.js";
-import { asset, bracketError, bracketSchema, cancelSchema, capError, closeSchema, exposureUsd, leverageChangeError, leverageGuardError, leverageSchema, moveStopSchema, qtyError, reduceSchema, triggerError } from "./schema.js";
+import { asset, bracketError, waitingLegIds, bracketSchema, cancelSchema, capError, closeSchema, exposureUsd, leverageChangeError, leverageGuardError, leverageSchema, moveStopSchema, qtyError, reduceSchema, triggerError } from "./schema.js";
 export { bracketError, bracketSchema, cancelSchema, closeSchema, moveStopSchema, qtyError, reduceSchema, triggerError };
 
 const COOKIE = "session"; // sent as __Host-session (Secure, Path=/, no Domain)
@@ -71,11 +71,8 @@ async function cancelAll(orders: any[]) {
 }
 
 const sameLeg = (o: any, a: { asset: string; positionSide: string }) => o.asset === a.asset && o.positionSide === a.positionSide;
-/** The reduce-only legs of an entry that has not filled yet (a resting rung of a ladder, say) belong to that entry, not to the open position: a new stop or a close must leave them, or the entry fills later with no stop. */
-const waitingLegs = (working: any[]) => {
-  const groups = new Set(working.filter((o) => o.reduceOnly !== true && o.type === "limit" && o.status !== "partially_filled" && o.orderGroupId).map((o) => o.orderGroupId));
-  return (o: any) => o.reduceOnly === true && !!o.orderGroupId && groups.has(o.orderGroupId);
-};
+/** The legs of a resting entry (an unfilled ladder rung, or the remainder of a part-filled one) are not the position's stop: a new stop or a close leaves them, or the entry fills later with no stop. */
+const waitingLegs = (working: any[]) => { const ids = waitingLegIds(working); return (o: any) => ids.has(o.orderId); };
 const withNote = (a: { note?: string }) => (a.note ? ` | ${a.note}` : "");
 
 export const app = new Hono().basePath("/api");
@@ -239,7 +236,8 @@ app.post("/move-stop", async (c) => {
 
   // Stops only tighten: a new stop looser than the one protecting the position is refused before anything is placed.
   const closing = a.positionSide === "long" ? "sell" : "buy"; // the order side that closes this position (the reported positionSide of a reduce-only leg is not reliable)
-  const before = (await propr.getWorkingOrders()).filter((o) => /stop/.test(o.type) && o.reduceOnly === true && o.asset === a.asset && o.side === closing);
+  const book = await propr.getWorkingOrders(), waiting0 = waitingLegs(book);
+  const before = book.filter((o) => /stop/.test(o.type) && o.reduceOnly === true && o.asset === a.asset && o.side === closing && !waiting0(o)); // the position's own stops: an unfilled rung's leg is not the bar to tighten against
   const loose = looserStopError(a.positionSide, a.triggerPrice, tightestStop(a.positionSide, before.map((o) => Number(o.triggerPrice))));
   if (loose) return c.json({ error: loose }, 400);
 
@@ -262,10 +260,11 @@ app.post("/move-stop", async (c) => {
     }
   }
   const warn = result.failed.length ? `; ${result.failed.length} old stop(s) not cancelled` : "";
+  const kept = book.filter((o) => /stop/.test(o.type) && o.reduceOnly === true && sameLeg(o, a) && waiting0(o)).length;
   return finish(c, {
     action: "move-stop", note: a.note, request: a, details: result,
     summary: `MOVE STOP ${a.positionSide.toUpperCase()} ${a.asset} to ${a.triggerPrice}, cancelled ${result.cancelled.length} old${warn}${withNote(a)}`,
-  }, response, problem, result);
+  }, response, problem, { ...result, ...(kept && !problem ? { warning: `${kept} stop leg(s) of entries still resting were left at their own trigger: they protect those entries when they fill` } : {}) });
 });
 
 // Market-close the whole position, then (only once it is filled) drop its leftover reduce-only orders.
@@ -283,7 +282,8 @@ app.post("/close", async (c) => {
     } else {
       try {
         const working = await propr.getWorkingOrders(), waiting = waitingLegs(working);
-        const left = working.filter((o) => o.reduceOnly === true && sameLeg(o, a) && !waiting(o));
+        // the legs of the position, and the remainder of a part-filled entry on this side (it would refill what was just closed; its legs go with it)
+        const left = working.filter((o) => sameLeg(o, a) && ((o.reduceOnly === true && !waiting(o)) || (o.reduceOnly !== true && o.type === "limit" && o.status === "partially_filled")));
         result = { ...result, ...(await cancelAll(left)) };
       } catch {
         result.warning = "Closed, but could not list leftover orders; cancel them manually";
