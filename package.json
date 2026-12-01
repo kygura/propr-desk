@@ -2,12 +2,13 @@
   "name": "propr-desk",
   "private": true,
   "type": "module",
-  "workspaces": ["backend", "frontend"],
+  "workspaces": ["backend", "frontend", "client", "tui"],
   "scripts": {
     "dev": "bun --filter '*' dev",
+    "tui": "bun run tui/src/main.tsx",
     "build": "bun run --cwd frontend build",
     "test": "bun test",
-    "typecheck": "tsc --noEmit -p . && tsc --noEmit -p frontend"
+    "typecheck": "tsc --noEmit -p . && tsc --noEmit -p frontend && tsc --noEmit -p tui"
   },
   "dependencies": {
     "@vercel/functions": "^3.12.0",
