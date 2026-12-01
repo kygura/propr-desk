@@ -136,6 +136,15 @@ app.use("*", async (c, next) => {
   await next();
 });
 app.use("*", csrf()); // rejects cross-origin form-type posts
+// csrf() ignores JSON bodies; browsers always send Origin on cross-origin POST, so a foreign Origin is rejected.
+// No Origin = non-browser client (TUI/curl), which still needs the session cookie.
+app.use("*", async (c, next) => {
+  const origin = c.req.header("origin");
+  if (c.req.method === "POST" && origin && new URL(origin).host !== new URL(c.req.url).host) {
+    return c.json({ error: "Forbidden origin" }, 403);
+  }
+  await next();
+});
 app.use("*", async (c, next) => {
   if (c.req.method === "POST" && !c.req.header("content-type")?.toLowerCase().startsWith("application/json")) {
     return c.json({ error: "Content-Type must be application/json" }, 415);

@@ -420,3 +420,13 @@ describe("notify", () => {
     expect(((await res.json()) as any).notify).toBe("queued");
   });
 });
+
+test("foreign Origin on JSON POST is rejected before reaching Propr", async () => {
+  const { app } = await import("../src/app.js");
+  const res = await app.request("http://desk.test/api/cancel", {
+    method: "POST",
+    headers: { "content-type": "application/json", origin: "https://evil.example" },
+    body: JSON.stringify({ orderId: "urn:prp-order:abc" }),
+  });
+  expect(res.status).toBe(403);
+});
