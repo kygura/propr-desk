@@ -1,4 +1,4 @@
-import { ASSET_LIST, targetFor } from "../../backend/src/assets.js";
+import { ASSET_LIST } from "../../backend/src/assets.js";
 import { EXTREME_PCT, SWING_BARS } from "../../backend/src/guards.js";
 import { STOP_LIQ_SHARE, type AGGRESSIVENESS } from "../../backend/src/limits.js";
 import { MIN_QUOTE_CHARS, RR_FACTOR } from "./confidence.js";
@@ -15,7 +15,6 @@ export const BAR: Record<(typeof AGGRESSIVENESS)[number], string> = {
 
 const money = (n: number) => `$${n.toLocaleString("en-US")}`;
 export const marketsText = () => ASSET_LIST.map((a) => `${a.label} (${a.id}, max ${a.maxLeverage}x, cap ${money(a.capNotional)}, ${a.szDecimals} size decimals)`).join("; ") + ".";
-export const targetsText = (target: number) => ASSET_LIST.map((a) => `${a.label} ${targetFor(a.id, target)}x`).join(", ");
 
 /**
  * The decider's system prompt. It holds nothing that changes with the settings or the clock, so it stays one cache entry: the settings (bar, thresholds, targets)
@@ -62,8 +61,8 @@ is refused if the asset has an open position, then leave it) and re-place at the
 
 News: you have web_search only when a big price move woke you: then search what caused the move before acting.
 
-Leverage: get_state lists the real leverage per asset (LEV lines); before a bracket on an asset whose leverage is below that asset's target (see Settings), call set_leverage first (refused while the asset has a position
-or working orders, then size for the leverage it has). Size each trade by stop distance, not by leverage: quantity = the dollars you accept losing / |entry - stop|, then make sure it fits the margin cap (total initial margin
+Leverage: choose it per trade with open_bracket's leverage (default: the highest whose stop passes the liquidation buffer); lower it when you want more room between stop and liquidation; size by stop distance either way.
+It changes only while the asset has no position or working orders (get_state lists the real leverage per asset in LEV lines). Size each trade by stop distance, not by leverage: quantity = the dollars you accept losing / |entry - stop|, then make sure it fits the margin cap (total initial margin
 incl. the new order under ${MAX_MARGIN_FRAC * 100}% of balance). An isolated position is liquidated about half of entry/leverage away from entry, and open_bracket rejects a stop farther than ${STOP_LIQ_SHARE * 100}% of that distance.
 
 <playbook>
@@ -74,7 +73,7 @@ incl. the new order under ${MAX_MARGIN_FRAC * 100}% of balance). An isolated pos
 export const systemPrompt = (playbook: string) => SYSTEM.replace("{playbook}", () => playbook);
 
 export interface SettingsCfg {
-  aggressiveness: keyof typeof BAR; staleSetupHours: number; maxEntryDistancePct: number; targetLeverage: number;
+  aggressiveness: keyof typeof BAR; staleSetupHours: number; maxEntryDistancePct: number;
   minEntryOffsetPct: number; levelTolerancePct: number; minStopAtr: number; minRR: number; maxNewEntriesPerDay: number; reentryCooldownMin: number;
   minConfidence: number; catalystHorizonH: number; confidenceSize: { 3: number; 4: number; 5: number };
 }
@@ -84,7 +83,7 @@ export const settingsText = (c: SettingsCfg) =>
   `Entry limits rest at least ${c.minEntryOffsetPct}% from the mid, within ${c.levelTolerancePct}% of their level; stop at least ${c.minStopAtr} x the 4h ATR from the entry; reward:risk at least ${c.minRR}; ` +
   `at most ${c.maxNewEntriesPerDay} new entries per UTC day; ${c.reentryCooldownMin} min without a re-entry after a stop-out on that asset.\n` +
   `Confidence: at least ${c.minConfidence}/5 to enter; size at 3/4/5 = ${c.confidenceSize[3]}% / ${c.confidenceSize[4]}% / ${c.confidenceSize[5]}% of the margin-allowed size; the catalyst point needs an event or session window within ${c.catalystHorizonH}h.\n` +
-  `Stale entry: older than ${c.staleSetupHours}h or farther than ${c.maxEntryDistancePct}% from price. Target leverage ${c.targetLeverage}x, capped per market: ${targetsText(c.targetLeverage)}.`;
+  `Stale entry: older than ${c.staleSetupHours}h or farther than ${c.maxEntryDistancePct}% from price.`;
 
 export const SCREENER_SYSTEM = `You triage wake-ups for an autonomous index trader. Reply with ONLY a JSON object {"escalate": boolean, "reason": "<=120 chars"}.
 Escalate when the snapshot shows something the strategist should decide on: the picture changed versus the thesis or last decision, price at or through a key

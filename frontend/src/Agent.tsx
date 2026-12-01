@@ -10,7 +10,7 @@ import { Badge, Button, DataTable, EmptyBlock, ErrorBlock, NoteBlock, Panel, Sta
 const KEYS = Object.keys(CONFIG_BOUNDS) as (keyof typeof CONFIG_BOUNDS)[];
 const LABELS: Record<(typeof KEYS)[number], string> = {
   tickSeconds: "Tick every (s, fallback)", movePct: "Wake on move (%, no-ATR fallback)", nearPct: "Wake near level (%)",
-  moveAtr: "Wake on move (x 1h ATR)", approachAtr: "Wake on level approach (x 1h ATR)", activeTickSeconds: "Tick every, active regime (s)", quietTickSeconds: "Tick every, quiet regime (s)", minGapSeconds: "Min gap (s)", pollSeconds: "Poll every (s)", targetLeverage: "Target leverage (x)",
+  moveAtr: "Wake on move (x 1h ATR)", approachAtr: "Wake on level approach (x 1h ATR)", activeTickSeconds: "Tick every, active regime (s)", quietTickSeconds: "Tick every, quiet regime (s)", minGapSeconds: "Min gap (s)", pollSeconds: "Poll every (s)", targetLeverage: "Target leverage (x, unused: the agent picks per trade)",
   newsEveryMinutes: "News search every (min)", staleSetupHours: "Stale entry after (h)", maxEntryDistancePct: "Max entry distance (%)",
   dailyBudgetUsd: "Daily LLM budget ($)", maxQuietHours: "Max quiet hours",
   minEntryOffsetPct: "Min entry offset from mid (%)", levelTolerancePct: "Level tolerance (%)", minStopAtr: "Min stop (x 4h ATR)", minRR: "Min reward:risk",
@@ -121,7 +121,7 @@ export function AgentTab({ onUnauthorized, levs, orders }: { onUnauthorized: () 
           <div className="p-[var(--panel-pad)] flex flex-col gap-1">
             {[...status.recentEntries].reverse().map((e) => (
               <span key={e.orderId} className="text-sm tabular">
-                {when(e.at)} <b className="font-medium">{labelOf(e.asset)} {e.side}</b> <Badge tone={e.score >= 5 ? "green" : e.score >= 4 ? "green" : e.score >= 3 ? "amber" : "red"}>{e.score}/5</Badge> qty {e.qty}{" "}
+                {when(e.at)} <b className="font-medium">{labelOf(e.asset)} {e.side}</b> <Badge tone={e.score >= 5 ? "green" : e.score >= 4 ? "green" : e.score >= 3 ? "amber" : "red"}>{e.score}/5</Badge> qty {e.qty}{e.leverage ? ` @${e.leverage}x` : ""}{" "}
                 <span className="text-text-secondary">{e.factors || "no factor"} · {orders.some((o) => o.orderId === e.orderId) ? "working" : "filled, cancelled or closed"}</span>
               </span>
             ))}

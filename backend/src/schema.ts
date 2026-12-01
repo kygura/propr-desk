@@ -168,7 +168,7 @@ export type BudgetInfo = z.infer<typeof budgetSchema>;
 /** Scheduled catalysts the agent knows about (next few), for display. */
 export const eventsSchema = z.array(z.object({ at: z.string().max(30), name: z.string().max(100), markets: z.string().max(100) })).max(8);
 /** An entry the agent placed, with its confidence score and which factors earned a point. */
-export const entrySchema = z.object({ orderId: z.string().max(100), asset: z.string().max(30), side: z.enum(["long", "short"]), score: z.number().int().min(0).max(5), factors: z.string().max(200), qty: z.number(), at: z.string().max(30) });
+export const entrySchema = z.object({ orderId: z.string().max(100), asset: z.string().max(30), side: z.enum(["long", "short"]), score: z.number().int().min(0).max(5), factors: z.string().max(200), qty: z.number(), leverage: z.number().int().optional(), at: z.string().max(30) });
 export type EntryRecord = z.infer<typeof entrySchema>;
 export const heartbeatSchema = z.object({
   entries: z.array(entrySchema).max(8).optional(), // placed during this tick (kept in the tick)

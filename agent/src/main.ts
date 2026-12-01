@@ -196,7 +196,7 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
   const left = END.getTime() - nowMs;
   const header = `Competition ends in ${Math.floor(left / 86_400_000)}d ${Math.floor((left % 86_400_000) / 3_600_000)}h. Escalated because: ${why}\n\n${settingsText(cfg)}\n\n${snapshotText}\n\n` +
     `Full thesis (THESIS.md, may be stale):\n${loadThesis(playbook)}\n\nRecent journal:\n${tail(15)}\n`;
-  const baseTools = (seed?: typeof state) => makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS, seed, target: () => ctl.cfg.targetLeverage, breakeven: breakevens, rules: entryRules(), tune: ONCE ? undefined : tuneCtx(desk) })
+  const baseTools = (seed?: typeof state) => makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS, seed, breakeven: breakevens, rules: entryRules(), tune: ONCE ? undefined : tuneCtx(desk) })
     .map((t) => betaZodTool({ name: t.name, description: t.description, inputSchema: t.inputSchema, run: t.run }));
   const run = await runTier(anthropic, {
     tier, cfg, system: systemPrompt(playbook), header, pay, journal, state,

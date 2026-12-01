@@ -8,7 +8,7 @@ import { DECIDER_MAX_TURNS } from "./constants";
 import { BLACKOUT_AFTER_MIN, BLACKOUT_BEFORE_MIN, PRE_MIN } from "./events";
 import type { DeskClient } from "../../client/src/index";
 import { callCost } from "./budget";
-import { marketsText, settingsText, systemPrompt, SYSTEM, targetsText, NEWS_SYSTEM } from "./prompt";
+import { marketsText, settingsText, systemPrompt, SYSTEM, NEWS_SYSTEM } from "./prompt";
 import { deciderParams, newsParams, screenerParams } from "./requests";
 import { estTokens } from "./screen";
 import { makeTools } from "./tools";
@@ -67,8 +67,8 @@ test("a settings change does NOT touch the cached prefix (settings live in the u
   const api = fakeApi();
   api(params());
   const header = (c: object) => settingsText({ ...DEFAULT_CONFIG, ...c });
-  expect(header({ targetLeverage: 20 })).not.toBe(header({}));
-  expect(api(params({ user: header({ targetLeverage: 20 }) })).cache_read_input_tokens).toBeGreaterThan(0); // same system, same tools: still a hit
+  expect(header({ minRR: 3 })).not.toBe(header({}));
+  expect(api(params({ user: header({ minRR: 3 }) })).cache_read_input_tokens).toBeGreaterThan(0); // same system, same tools: still a hit
   expect(api(params({ model: "claude-sonnet-5-5" })).cache_read_input_tokens).toBe(0);
   expect(api(params({ tools: tools().slice(1) })).cache_read_input_tokens).toBe(0);
   expect(api(params()).cache_read_input_tokens).toBeGreaterThan(0); // the original is still cached
@@ -96,13 +96,12 @@ test("the news digest uses Haiku with the web search version it supports and at 
   expect(p.system).toContain("AT MOST 8");
 });
 
-test("the prompt names all five markets with their caps, and the per-market leverage targets", () => {
+test("the prompt names all five markets with their caps; leverage is the agent's choice, not a target", () => {
   const p = systemPrompt(playbook);
   for (const m of ["SP500", "NASDAQ", "GOLD", "WTI", "BRENT", "xyz:BRENTOIL", "$770,000", "$680,000"]) expect(p).toContain(m);
-  expect(p).not.toContain(targetsText(DEFAULT_CONFIG.targetLeverage)); // the per-market targets are in the header, not the cached prefix
-  expect(settingsText(DEFAULT_CONFIG)).toContain(targetsText(DEFAULT_CONFIG.targetLeverage));
-  expect(targetsText(40)).toBe("SP500 40x, NASDAQ 40x, GOLD 20x, WTI 10x, BRENT 10x");
-  expect(targetsText(15)).toBe("SP500 15x, NASDAQ 15x, GOLD 15x, WTI 10x, BRENT 10x");
+  expect(p).toContain("choose it per trade with open_bracket's leverage");
+  expect(p).not.toContain("below that asset's target");
+  expect(settingsText(DEFAULT_CONFIG)).not.toContain("Target leverage");
   expect(marketsText()).toContain("BRENT (xyz:BRENTOIL, max 10x");
 });
 

@@ -1,7 +1,7 @@
 import { appendFileSync, readFileSync } from "node:fs";
 import { writeAtomic } from "./atomic.js";
 import { z } from "zod";
-import { ASSET_IDS, ASSET_LIST, ASSETS, isAsset, targetFor, type AssetId } from "../../backend/src/assets.js";
+import { ASSET_IDS, ASSET_LIST, ASSETS, isAsset, type AssetId } from "../../backend/src/assets.js";
 import { closedOnly, type Candle } from "../../backend/src/candles.js";
 import { entryGuardError, looserStopError, levelError, limitEntryError, SWING_BARS, swingLevels, thesisPrices, type LevelSource } from "../../backend/src/guards.js";
 import { factorsLine, FACTORS, marginQty, scoreEntry, scoreTag, sizeFraction, type Claims, type Confidence } from "./confidence.js";
@@ -11,10 +11,10 @@ import { candleLines, fetchCandles } from "./context.js";
 import { MAX_ENTRY_NOTIONAL, MAX_MARGIN_FRAC } from "./constants.js";
 import type { Regime } from "./regime.js";
 export { MAX_ENTRY_NOTIONAL, MAX_MARGIN_FRAC };
-import { liqLines } from "./upkeep.js";
+import { liqLines, maxLeverage } from "./upkeep.js";
 import { planTune, tuneSchema, TUNE_KEYS, TUNES_PER_DAY, type TuneCfg } from "./tune.js";
 import { MAX_LEVERAGE } from "../../backend/src/limits.js";
-import { bracketError, capError, exposureUsd, leverageError, leverageGuardError, qtyError, triggerError, type EntryRecord } from "../../backend/src/schema.js";
+import { bracketError, capError, exposureUsd, leverageError, leverageGuardError, liquidationStopError, qtyError, triggerError, type EntryRecord } from "../../backend/src/schema.js";
 import { leverageOk, type DeskClient, type LeverageEntry, type MutationResult, type State } from "../../client/src/index.js";
 
 const SEED_MS = 30_000;
@@ -46,8 +46,6 @@ export interface Ctx {
   paused: () => boolean; // same, and a paused agent never sends an order
   journal: (line: string) => void;
   thesisFile: string;
-  /** The operator's target leverage: a bracket is refused while an asset sits below min(target, its max). Unset = no such check. */
-  target?: () => number;
   /** Where breakeven plans live (the wake loop acts on them). Unset = the breakeven options are refused. */
   breakeven?: BreakevenStore;
   rules?: EntryRules;
@@ -133,7 +131,7 @@ const mid = (s: State, a: string): number => {
 const summary = (r: MutationResult) =>
   JSON.stringify({ ok: r.ok, orderIds: r.orderIds, cancelled: r.cancelled, failed: r.failed, warning: r.warning });
 
-export function makeTools({ client, dry, paused, journal, thesisFile, seed, target, breakeven, rules, tune }: Ctx): ToolSpec[] {
+export function makeTools({ client, dry, paused, journal, thesisFile, seed, breakeven, rules, tune }: Ctx): ToolSpec[] {
   const seededAt = Date.now();
   const takeSeed = () => { const s = seed && Date.now() - seededAt < SEED_MS ? seed : undefined; seed = undefined; return s; };
   // get_state shows leverage from a per-tick cache (makeTools runs per tick); open_bracket never trusts it and re-reads right before its guard.
@@ -203,10 +201,11 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, targ
           narrative: z.string().max(300).describe("a current NARRATIVE line of the digest, QUOTED VERBATIM, that supports the trade; \"\" = none"),
           rr: z.string().max(200).describe("reward:risk to the take profit; \"\" = not claimed"),
         }).describe("one short piece of evidence per factor; the code scores them (only the narrative depends on your quote)"),
+        leverage: z.number().int().min(1).max(MAX_LEVERAGE).optional().describe("optional whole leverage for this trade, 1 to the market's maximum; default: the highest at which the stop is inside the liquidation buffer. Changed only while the asset has no position or working orders"),
         breakeven_at: z.number().positive().optional().describe("optional: once the price crosses this (between entry and take profit) the stop is moved to the entry, by code, without waking you"),
         reason,
       }),
-      run: async (a: { asset: string; side: "long" | "short"; quantity: number; stop: number; take_profit: number; entry_price?: number; level?: number; level_source?: LevelSource; confidence?: Claims; breakeven_at?: number; reason: string }) => {
+      run: async (a: { asset: string; side: "long" | "short"; quantity: number; stop: number; take_profit: number; entry_price?: number; level?: number; level_source?: LevelSource; confidence?: Claims; leverage?: number; breakeven_at?: number; reason: string }) => {
         guardAsset(a.asset);
         const bad = qtyError(a.asset as AssetId, a.quantity);
         if (bad) throw new Error(bad);
@@ -224,10 +223,28 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, targ
         const verified = rules ? await checkEntryRules(rules, thesisFile, a, mid(s, a.asset)) : null;
         const cfg = (await client.leverage()).find((l) => l.asset === a.asset);
         if (!cfg || !leverageOk(cfg)) throw new Error(`no leverage known for ${a.asset}${cfg && !leverageOk(cfg) ? `: ${cfg.error}` : ""}`);
-        const lev = cfg.leverage;
-        const want = target ? targetFor(id, target()) : 0;
-        if (lev < want && lev <= ASSETS[id].maxLeverage) {
-          throw new Error(`${ASSETS[id].label} leverage is ${lev}x, below its target ${want}x: call set_leverage first (needs no position or working orders on it)`);
+        // The agent chooses the leverage: the one it asked for, else the highest at which the stop is inside the liquidation buffer.
+        const label = ASSETS[id].label, max = ASSETS[id].maxLeverage;
+        if (a.leverage !== undefined) { const bad = leverageError(a.leverage, id); if (bad) throw new Error(bad); }
+        const best = maxLeverage(a.side, px, a.stop, max);
+        if (a.leverage === undefined && best === null) throw new Error(`no leverage from 1x to ${max}x puts the stop ${a.stop} inside the liquidation buffer: ${liquidationStopError(a.side, px, a.stop, 1)}`);
+        const want = a.leverage ?? best!;
+        let lev = cfg.leverage, levNote = "";
+        if (want !== lev) {
+          if (s.positions.some((p) => p.asset === a.asset) || s.orders.some((o) => o.asset === a.asset)) {
+            // never change leverage under a position or working orders: keep it if the stop holds, else the asset's other orders must go first
+            const keep = leverageGuardError({ asset: id, side: a.side, ref: px, stop: a.stop, leverage: lev, marginMode: cfg.marginMode });
+            if (keep) throw new Error(`${label} has a position or working orders, so its leverage stays ${lev}x (${want}x was wanted) and the stop does not fit: ${keep}. Cancel the asset's other orders first, or widen the margin to the stop`);
+            levNote = ` (${label} has a position or orders: kept ${lev}x, ${want}x was wanted)`;
+          } else {
+            const out = await mutate(`SET LEVERAGE ${a.asset} ${want}x for the entry | ${a.reason}`, () => client.setLeverage({ asset: id, leverage: want, note: a.reason }));
+            levs = undefined;
+            if (!/^(PAUSED|DRY_RUN)/.test(out)) { // really sent: read it back before sizing on it
+              const now = (await client.leverage()).find((l) => l.asset === a.asset);
+              if (!now || !leverageOk(now) || now.leverage !== want) throw new Error(`${label} leverage did not change to ${want}x (it reads ${now && leverageOk(now) ? now.leverage + "x" : "unknown"}): not placing`);
+            }
+            lev = want;
+          }
         }
         const guard = leverageGuardError({ asset: id, side: a.side, ref: px, stop: a.stop, leverage: lev, marginMode: cfg.marginMode });
         if (guard) throw new Error(guard);
@@ -260,7 +277,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, targ
         try {
           const tag = conf ? `[${scoreTag(conf)}] ` : "";
           out = await mutate(
-            `OPEN ${a.side} ${a.asset} qty=${qty} entry=${a.entry_price ?? "MKT"} SL=${a.stop} TP=${a.take_profit}${a.breakeven_at ? ` BE@${a.breakeven_at}` : ""} ${tag}| ${a.reason}`,
+            `OPEN ${a.side} ${a.asset} qty=${qty} ${lev}x entry=${a.entry_price ?? "MKT"} SL=${a.stop} TP=${a.take_profit}${a.breakeven_at ? ` BE@${a.breakeven_at}` : ""} ${tag}| ${a.reason}`,
             async () => (placed = await client.bracket({ asset: a.asset as AssetId, side: a.side, quantity: qty, stop: a.stop, takeProfit: a.take_profit, entryPrice: a.entry_price, note: `${tag}${a.reason}`.slice(0, 500) })),
           );
         } catch (e) {
@@ -269,12 +286,12 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, targ
         }
         if (!placed) { rules?.releaseEntry(); return out; } // paused or dry: nothing was placed, the slot goes back
         const entryId = placed.orderIds[0]; // the bracket is entry, stop, take profit, in that order
-        if (conf && entryId) rules?.logEntry({ orderId: entryId, asset: a.asset, side: a.side, score: conf.score, factors: FACTORS.filter((f) => conf!.factors[f].ok).join(","), qty, at: new Date().toISOString() });
+        if (conf && entryId) rules?.logEntry({ orderId: entryId, asset: a.asset, side: a.side, score: conf.score, factors: FACTORS.filter((f) => conf!.factors[f].ok).join(","), qty, leverage: lev, at: new Date().toISOString() });
         if (a.breakeven_at !== undefined) {
           if (entryId) breakeven!.add(planFromOrder({ orderId: entryId, asset: a.asset, side: a.side, at: a.breakeven_at }, s.positions));
           else journal(`BREAKEVEN not armed for ${a.asset}: the order response had no entry order id`);
         }
-        return conf ? `${out}\nconfidence ${conf.score}/5 (${factorsLine(conf)});${sizeNote || ` size ${qty}`}` : out;
+        return conf ? `${out}\nleverage ${lev}x${levNote}; confidence ${conf.score}/5 (${factorsLine(conf)});${sizeNote || ` size ${qty}`}` : `${out}${levNote}`;
       },
     },
     {

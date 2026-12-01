@@ -33,7 +33,7 @@ const levs = (sp = 40, nq = 25) => [
 let levReads: number;
 function fakeClient(s: State = state(), lev = levs()): DeskClient {
   const rec = (tool: string) => async (args: any) => (sent.push({ tool, args }), { ok: true as const, orderIds: ["o1"], notify: "queued" as const });
-  return { state: async () => s, leverage: async () => (levReads++, lev), setLeverage: rec("setLeverage"), bracket: rec("bracket"), reduce: rec("reduce"), moveStop: rec("moveStop"), close: rec("close"), cancel: rec("cancel") } as DeskClient;
+  return { state: async () => s, leverage: async () => (levReads++, lev), setLeverage: async (args: any) => { const e = lev.find((l) => l.asset === args.asset); if (e) e.leverage = args.leverage; return rec("setLeverage")(args); }, bracket: rec("bracket"), reduce: rec("reduce"), moveStop: rec("moveStop"), close: rec("close"), cancel: rec("cancel") } as DeskClient;
 }
 
 const tool = (client: DeskClient, dry: boolean, name: string, paused = false) => {
@@ -81,11 +81,59 @@ describe("open_bracket guards", () => {
   });
 });
 
+describe("the agent chooses each trade's leverage", () => {
+  const long = { ...bracket, stop: 6950 }; // 0.71% from the mid 7000: the stop passes up to 56x, so SP500's own maximum (40x) is the default
+  const at = (l: number) => levs().map((x) => (x.asset === "xyz:SP500" ? { ...x, leverage: l } : x));
+  const setLevs = () => sent.filter((x) => x.tool === "setLeverage").map((x) => x.args.leverage);
+  test("the default is the highest leverage whose stop passes the liquidation buffer, capped by the market", async () => {
+    await tool(fakeClient(state(), at(5)), false, "open_bracket")({ ...long, stop: 6900 }); // 1.43% away: 27x passes (0.4 / 27 = 1.48%), 28x does not (1.43%)
+    expect(setLevs()).toEqual([27]);
+    expect(sent.map((x) => x.tool)).toEqual(["setLeverage", "bracket"]); // set BEFORE the bracket
+    sent.length = 0;
+    await tool(fakeClient(state(), at(5)), false, "open_bracket")(long);
+    expect(setLevs()).toEqual([40]); // 56x would pass but SP500 stops at 40x
+  });
+  test("an explicit leverage is honoured, and the margin check uses it", async () => {
+    await tool(fakeClient(state(), at(40)), false, "open_bracket")({ ...long, leverage: 12 });
+    expect(setLevs()).toEqual([12]);
+    sent.length = 0;
+    // 10k used + 12 * 7000 = 84k notional: 2.1k margin more at 40x, 7k at 12x; with 35k used the 12x order breaches the 40k cap
+    await expect(tool(fakeClient(state({ totalInitialMargin: "35000" }), at(40)), false, "open_bracket")({ ...long, quantity: 12, leverage: 12 })).rejects.toThrow("at 12x leverage");
+    await expect(tool(fakeClient(), false, "open_bracket")({ ...long, leverage: 41 })).rejects.toThrow("1 to 40");
+  });
+  test("no leverage fits a stop that is too far: refused with the reason, nothing sent", async () => {
+    await expect(tool(fakeClient(), false, "open_bracket")({ ...long, stop: 4000, take_profit: 9000 })).rejects.toThrow("no leverage from 1x to 40x");
+    expect(sent).toEqual([]);
+  });
+  test("an asset with working orders keeps its leverage if the stop passes at it, and is refused if not", async () => {
+    const entry = { orderId: "e1", asset: "xyz:SP500", type: "limit", side: "buy", positionSide: "long", status: "open", quantity: "1", price: "6000", reduceOnly: false };
+    const busy = { ...state(), orders: [entry] };
+    await tool(fakeClient(busy, at(10)), false, "open_bracket")({ ...long, stop: 6900 }); // wants 28x, has 10x, the stop passes at 10x
+    expect(setLevs()).toEqual([]);
+    expect(sent.map((x) => x.tool)).toEqual(["bracket"]);
+    sent.length = 0;
+    await expect(tool(fakeClient(busy, at(40)), false, "open_bracket")({ ...long, stop: 6900 })).rejects.toThrow("has a position or working orders, so its leverage stays 40x");
+    expect(sent).toEqual([]);
+  });
+  test("leverage is never changed under an open position", async () => {
+    const pos = { positionId: "p", asset: "xyz:SP500", positionSide: "long" as const, quantity: "1", entryPrice: "6900", unrealizedPnl: "0" };
+    await expect(tool(fakeClient({ ...state(), positions: [pos] }, at(40)), false, "open_bracket")({ ...long, stop: 6900 })).rejects.toThrow("leverage stays 40x");
+    await tool(fakeClient({ ...state(), positions: [pos] }, at(20)), false, "open_bracket")({ ...long, stop: 6900, leverage: 30 }); // passes at the 20x it has
+    expect(setLevs()).toEqual([]);
+  });
+  test("dry run and pause do not change the leverage; the journal line names the leverage used", async () => {
+    await tool(fakeClient(state(), at(5)), true, "open_bracket")(long);
+    await tool(fakeClient(state(), at(5)), false, "open_bracket", true)(long);
+    expect(sent).toEqual([]);
+    expect(journal.some((l) => l.includes("DRY would: OPEN long xyz:SP500 qty=1 40x"))).toBe(true);
+  });
+});
+
 describe("leverage", () => {
   const long = { ...bracket, stop: 6950 }; // 0.71% stop distance: inside the liquidation at 40x (1.25%)
   test("the margin check uses the desk's leverage, not a constant", async () => {
     // 10k used + 12 * 7000 = 84k notional: 12.1k margin at 40x passes the 40k cap, 52k at 2x does not
-    await expect(tool(fakeClient(state(), levs(2)), false, "open_bracket")({ ...long, quantity: 12 })).rejects.toThrow("at 2x leverage");
+    await expect(tool(fakeClient(state(), levs(2)), false, "open_bracket")({ ...long, quantity: 12, leverage: 2 })).rejects.toThrow("at 2x leverage");
     const ok = await tool(fakeClient(state(), levs(40)), false, "open_bracket")({ ...long, quantity: 12 });
     expect(JSON.parse(ok).ok).toBe(true);
   });
@@ -100,14 +148,14 @@ describe("leverage", () => {
     await run("open_bracket", long);
     expect(levReads).toBe(3);
   });
-  test("a leverage raised mid-tick tightens the guard at once", async () => {
+  test("leverage changed behind the agent's back is re-read: the entry is sized and guarded at what the desk reports", async () => {
     let lev = levs(10);
-    const client = { ...fakeClient(), leverage: async () => lev } as DeskClient;
+    const client = { ...fakeClient(), leverage: async () => lev, setLeverage: async (a: any) => { lev = lev.map((l) => (l.asset === a.asset ? { ...l, leverage: a.leverage } : l)); return { ok: true as const, orderIds: [], notify: "queued" as const }; } } as DeskClient;
     const t = makeTools({ client, dry: () => false, paused: () => false, journal: () => {}, thesisFile });
     const run = (i: object) => t.find((x) => x.name === "open_bracket")!.run(i);
-    await run({ ...long, stop: 6800 }); // 10x: liquidation 6650, so 6800 is fine
+    await run({ ...long, stop: 6800, leverage: 10 }); // 10x is what the desk has: liquidation 6650, so 6800 is fine
     lev = levs(40); // the desk is raised to 40x before the next call
-    await expect(run({ ...long, stop: 6800 })).rejects.toThrow("too close");
+    await expect(run({ ...long, stop: 6800, leverage: 40 })).rejects.toThrow("too close");
   });
   test("only isolated margin is accepted", async () => {
     const cross = levs().map((l) => ({ ...l, marginMode: "cross" }));
@@ -131,20 +179,21 @@ describe("leverage", () => {
   });
   test("a stop beyond 80% of the liquidation distance is rejected, a closer one passes", async () => {
     // 40x: liquidation 1.25% from entry (87.5), the stop must stay within 70: long above 6930, short below 7070
-    await expect(tool(fakeClient(), false, "open_bracket")({ ...long, stop: 6920 })).rejects.toThrow("too close to the estimated liquidation price 6912.50");
-    await tool(fakeClient(), false, "open_bracket")({ ...long, stop: 6935 });
-    await expect(tool(fakeClient(), false, "open_bracket")({ ...long, side: "short", stop: 7080, take_profit: 6800 })).rejects.toThrow("too close to the estimated liquidation price 7087.50");
-    await tool(fakeClient(), false, "open_bracket")({ ...long, side: "short", stop: 7065, take_profit: 6800 });
+    const x40 = { leverage: 40 };
+    await expect(tool(fakeClient(), false, "open_bracket")({ ...long, ...x40, stop: 6920 })).rejects.toThrow("too close to the estimated liquidation price 6912.50");
+    await tool(fakeClient(), false, "open_bracket")({ ...long, ...x40, stop: 6935 });
+    await expect(tool(fakeClient(), false, "open_bracket")({ ...long, ...x40, side: "short", stop: 7080, take_profit: 6800 })).rejects.toThrow("too close to the estimated liquidation price 7087.50");
+    await tool(fakeClient(), false, "open_bracket")({ ...long, ...x40, side: "short", stop: 7065, take_profit: 6800 });
     expect(sent).toHaveLength(2);
   });
   test("a market entry is checked against the current mid", async () => {
     // mid 7000, no entry_price: same limits as an entry at 7000
-    await expect(tool(fakeClient(), false, "open_bracket")({ ...long, stop: 6925 })).rejects.toThrow("too close");
+    await expect(tool(fakeClient(), false, "open_bracket")({ ...long, leverage: 40, stop: 6925 })).rejects.toThrow("too close");
     // a limit entry at 7100 moves the limit with it: 7100 - 70.. = 7010 is the floor
-    await expect(tool(fakeClient(), false, "open_bracket")({ ...long, entry_price: 7100, stop: 7000, take_profit: 7300 })).rejects.toThrow("too close");
+    await expect(tool(fakeClient(), false, "open_bracket")({ ...long, leverage: 40, entry_price: 7100, stop: 7000, take_profit: 7300 })).rejects.toThrow("too close");
   });
   test("lower leverage widens the room for the stop", async () => {
-    await tool(fakeClient(state(), levs(10)), false, "open_bracket")({ ...long, stop: 6900 });
+    await tool(fakeClient(state(), levs(10)), false, "open_bracket")({ ...long, stop: 6900, leverage: 10 });
     expect(sent).toHaveLength(1);
   });
   test("set_leverage sends the whole number to the desk and rejects bad values", async () => {
@@ -194,10 +243,10 @@ describe("five markets", () => {
   });
   test("the liquidation guard uses each market's own leverage: GOLD 20x allows 2% stops, WTI 10x allows 4%", async () => {
     const t = tool(fakeClient(), false, "open_bracket");
-    await expect(t({ ...gold, stop: 3910 })).rejects.toThrow("too close to the estimated liquidation price 3900.00"); // 2.25% away; 20x liquidates at 2.5% (limit 2%)
-    await t({ ...gold, stop: 3925 });
-    await expect(t({ asset: "xyz:CL", side: "long", quantity: 1, stop: 57, take_profit: 65, reason: "t" })).rejects.toThrow("at 10x"); // 5% away
-    await t({ asset: "xyz:CL", side: "long", quantity: 1, stop: 58, take_profit: 65, reason: "t" }); // 3.3%
+    await expect(t({ ...gold, leverage: 20, stop: 3910 })).rejects.toThrow("too close to the estimated liquidation price 3900.00"); // 2.25% away; 20x liquidates at 2.5% (limit 2%)
+    await t({ ...gold, leverage: 20, stop: 3925 });
+    await expect(t({ asset: "xyz:CL", side: "long", quantity: 1, stop: 57, take_profit: 65, leverage: 10, reason: "t" })).rejects.toThrow("at 10x"); // 5% away
+    await t({ asset: "xyz:CL", side: "long", quantity: 1, stop: 58, take_profit: 65, leverage: 10, reason: "t" }); // 3.3%
   });
   test("quantity ticks follow the registry (BRENT 2 decimals) and the asset enum is the registry", async () => {
     await expect(tool(fakeClient(), false, "open_bracket")({ asset: "xyz:BRENTOIL", side: "long", quantity: 1.005, stop: 63.5, take_profit: 70, reason: "t" })).rejects.toThrow("at most 2 decimals");
@@ -219,23 +268,14 @@ describe("five markets", () => {
 describe("per-market leverage and position caps", () => {
   const gold = { asset: "xyz:GOLD", side: "long", quantity: 1, stop: 3950, take_profit: 4200, reason: "t" }; // mid 4000
   const withLev = (g: number) => levs().map((l) => (l.asset === "xyz:GOLD" ? { ...l, leverage: g } : l));
-  const run = (client: DeskClient, target?: number) => {
-    const t = makeTools({ client, dry: () => false, paused: () => false, journal: () => {}, thesisFile, target: target === undefined ? undefined : () => target }).find((x) => x.name === "open_bracket")!;
+  const run = (client: DeskClient) => {
+    const t = makeTools({ client, dry: () => false, paused: () => false, journal: () => {}, thesisFile }).find((x) => x.name === "open_bracket")!;
     return (i: object) => t.run(i);
   };
-  test("an asset at 1x is refused while the target is higher, and the model is told to call set_leverage", async () => {
-    await expect(run(fakeClient(state(), withLev(1)), 40)(gold)).rejects.toThrow("GOLD leverage is 1x, below its target 20x: call set_leverage first");
-    await expect(run(fakeClient(state(), withLev(19)), 40)(gold)).rejects.toThrow("below its target 20x");
-    expect(sent).toEqual([]);
-  });
-  test("the target is capped by the market's maximum, and met or exceeded leverage passes", async () => {
-    await run(fakeClient(state(), withLev(20)), 40)(gold); // target min(40, 20) = 20
-    await run(fakeClient(state(), withLev(10)), 10)(gold); // a lower target is the bar
-    await run(fakeClient(state(), withLev(20)), 10)(gold); // above target but within the max
-    expect(sent).toHaveLength(3);
-  });
   test("leverage above the market's maximum is refused", async () => {
-    await expect(run(fakeClient(state(), withLev(25)), 10)(gold)).rejects.toThrow("GOLD leverage is 25x, above its 20x maximum");
+    await expect(run(fakeClient(state(), withLev(25)))({ ...gold, leverage: 25 })).rejects.toThrow("1 to 20 for GOLD"); // asked for 25x
+    const resting = { orderId: "g1", asset: "xyz:GOLD", type: "limit", side: "buy", positionSide: "long", status: "open", quantity: "1", price: "3000", reduceOnly: false };
+    await expect(run(fakeClient({ ...state(), orders: [resting] }, withLev(25)))(gold)).rejects.toThrow("above its 20x maximum"); // a busy asset the desk runs above the maximum: leverage cannot be changed, so refused
     expect(sent).toEqual([]);
   });
   test("the market cap counts open positions and resting entries together with the new order", async () => {
@@ -494,7 +534,7 @@ describe("entry rules: limits at levels, with a real stop and a reason", () => {
     const other = { ...long, asset: "xyz:XYZ100", entry_price: 26900, stop: 26700, take_profit: 27300, level: 26900, level_source: "event" };
     const t = makeTools({ client: fakeClient(), dry: () => false, paused: () => false, journal: () => {}, thesisFile: thesisPath, rules: { cfg: () => cfg, candles: series(27000), now: () => NOW, blackout: () => null, events: () => [{ t: NOW + 3_600_000, name: "NFP", markets: "indices", pre: false, post: false }], entriesToday: () => 0, reserveEntry: () => true, releaseEntry: () => {}, lastStopoutAt: (a) => (a === "xyz:SP500" ? stopout : null), digest: () => null, logEntry: () => {} } }).find((x) => x.name === "open_bracket")!;
     await t.run(other);
-    expect(sent).toHaveLength(2);
+    expect(sent.filter((x) => x.tool === "bracket")).toHaveLength(2);
   });
 
   test("blackout around a scheduled event blocks new entries", async () => {
@@ -581,7 +621,7 @@ describe("confidence score gates and sizes entries", () => {
     await open()(big);
     expect(sent[0]!.args.note).toStartWith("[conf 4/5 (level,catalyst,narrative,rr)] t");
     expect(journal.some((l) => l.includes("OPEN long xyz:SP500") && l.includes("[conf 4/5 (level,catalyst,narrative,rr)]"))).toBe(true);
-    expect(logged).toEqual([{ orderId: "o1", asset: "xyz:SP500", side: "long", score: 4, factors: "level,catalyst,narrative,rr", qty: Math.floor(fullQty * 0.8 * 1000) / 1000, at: expect.any(String) }]);
+    expect(logged).toEqual([{ orderId: "o1", asset: "xyz:SP500", side: "long", score: 4, factors: "level,catalyst,narrative,rr", qty: Math.floor(fullQty * 0.8 * 1000) / 1000, leverage: 40, at: expect.any(String) }]);
     logged = [];
     expect(await open({ dry: true })(big)).toStartWith("DRY_RUN");
     expect(logged).toEqual([]);
