@@ -9,6 +9,7 @@ import { INTERVALS, fetchCandles, isBigMove, newsDue, staleLine, staleSetups, su
 import { BEAT_MS, createControl, type Control } from "./control.js";
 import { systemPrompt } from "./prompt.js";
 import { deciderParams, NEWS_MODEL, newsParams, DECIDER_MAX_TURNS, SCREENER_MODEL, screenerParams } from "./requests.js";
+import { assembleDigest, narrativeFlips } from "./narrative.js";
 import { buildSnapshot, forcedEscalation, parseScreen } from "./screen.js";
 import { ASSET_IDS } from "../../backend/src/assets.js";
 import { journalTo, makeTools } from "./tools.js";
@@ -48,10 +49,12 @@ const text = (m: { content: { type: string; text?: string }[] }) => m.content.fl
 async function refreshNews(anthropic: Anthropic, wake: string, now: number, pay: Pay): Promise<void> {
   if (!newsDue(ledger.state.news?.at ?? null, now, ctl.cfg.newsEveryMinutes, wake)) return;
   try {
-    const m = await anthropic.messages.create(newsParams(now));
+    const previous = ledger.state.news;
+    const m = await anthropic.messages.create(newsParams(now, previous));
     pay(NEWS_MODEL, m.usage, "news");
-    const digest = text(m).split("\n").filter(Boolean).slice(0, 8).join("\n").slice(0, 1200);
-    if (digest) ledger.setNews(digest);
+    const digest = assembleDigest(text(m));
+    const flips = narrativeFlips(previous?.text ?? null, digest);
+    if (digest) ledger.setNews(digest, flips.length ? `narrative flip: ${flips.join(", ")}` : null);
   } catch (e) {
     console.error("news digest failed:", (e as Error).message);
   }
@@ -105,7 +108,8 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
     now: nowMs, wake, state, candles, stale, thesis: loadThesis(playbook), lastDecision: tail(1), news: ledger.state.news?.text ?? null,
     sinceEscalationMin: last === null ? null : Math.floor((nowMs - last) / 60_000), aggressiveness: cfg.aggressiveness,
   });
-  let why = forcedEscalation({ wake, mode, state, staleCount: stale.length, lastEscalationAt: last, now: nowMs, maxQuietHours: cfg.maxQuietHours });
+  let why = forcedEscalation({ wake, mode, state, staleCount: stale.length, lastEscalationAt: last, now: nowMs, maxQuietHours: cfg.maxQuietHours, flip: ledger.state.pendingFlip });
+  if (mode === "ok") ledger.clearFlip(); // one shot: whatever decides this wake-up, the flip has been seen
   if (!why && mode === "ok") {
     const v = await screen(anthropic, snapshotText, pay);
     if (v?.escalate) why = `screener: ${v.reason}`;

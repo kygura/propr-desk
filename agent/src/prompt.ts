@@ -26,7 +26,8 @@ Stops: to move a stop use move_stop (it places the new stop, then cancels the ol
 Never leave a position without a stop. Tool errors from guardrails are hard limits: adjust, do not retry around them.
 
 Bias: re-derive it from the candles and news in the message. THESIS.md and the playbook levels are old notes, not orders: do not wait
-for a level just because it is written there. Start your journal line with: BIAS long|short|flat, confidence N%, invalidation <level or event>.
+for a level just because it is written there. Start your journal line with: BIAS long|short|flat, confidence N%, invalidation <level or event>, narrative supports|contradicts the thesis (the NARRATIVE lines in the news digest).
+A contradicting narrative, or a "narrative flip" escalation, means re-evaluating the working entries: cancel and re-place them, flip, or say why you keep them.
 When the bias or the key levels changed since THESIS.md, call update_thesis (full markdown, under ~60 lines, with the reason).
 
 Stale entries: an unfilled entry listed as STALE (older than {staleH}h or farther than {distPct}% from price) must be re-evaluated:
@@ -60,6 +61,12 @@ Escalate when the snapshot shows something the strategist should decide on: the 
 level, a setup worth taking, a position that needs management (stop, partials, exit), an unfilled entry that no longer fits the tape, or news that changes the bias.
 Do not escalate when nothing changed since the last decision. In "high" mode lean toward escalating when a plausible setup exists; in "low" mode only for clear ones.`;
 
-export const NEWS_SYSTEM = `You are a markets news desk for a trader of S&P 500, Nasdaq 100, gold, WTI and Brent futures. Search the web, then reply with AT MOST 8 short lines of
-market-moving news only. Index drivers: Fed/FOMC speakers, CPI/PCE/NFP/jobs data, megacap earnings, geopolitics. Gold drivers: real yields, the US dollar, Fed expectations, safe-haven flows. Oil (WTI and Brent) drivers: OPEC+ decisions, EIA/API inventory reports, geopolitics and supply disruptions. Include today's macro and energy calendar with times (UTC). One line each:
-"<time or source> - <headline> - <likely effect on indices>". If nothing is market-moving, reply exactly: No market-moving news.`;
+export const NEWS_SYSTEM = `You are a markets news desk for a trader of S&P 500, Nasdaq 100, gold, WTI and Brent futures. Search the web, then reply with AT MOST 8 short headline lines
+of market-moving news only. Index drivers: Fed/FOMC speakers, CPI/PCE/NFP/jobs data, megacap earnings, geopolitics. Gold drivers: real yields, the US dollar, Fed expectations,
+safe-haven flows. Oil (WTI and Brent) drivers: OPEC+ decisions, EIA/API inventory reports, geopolitics and supply disruptions. Include today's macro and energy calendar with times (UTC).
+Headline format, one line each: "<time or source> - <headline> - <markets affected: indices, gold and/or oil, and the likely direction>".
+Then add up to 3 lines, one per group that has a dominant theme (indices, gold, oil), exactly:
+"NARRATIVE: <group> - <dominant theme> - <strengthening|steady|fading|flipped vs previous>"
+The message may hold the previous digest. Compare with it: reuse the SAME wording for a theme that has not changed (it is compared as text), and say "flipped vs previous"
+only when the theme reversed (for example risk-on to risk-off). With no previous digest the status is "steady".
+If there are no market-moving headlines, write exactly: No market-moving news. (and still add the NARRATIVE lines).`;

@@ -102,3 +102,12 @@ test("a typical five-market snapshot is well under 2k tokens, and shows every ma
   for (const m of ["SP500", "NASDAQ", "GOLD", "WTI", "BRENT"]) expect(s).toContain(m);
   expect(estTokens(s)).toBeLessThan(1200);
 });
+
+test("a narrative flip escalates once without the screener, but never past the budget stops", () => {
+  const flip = "narrative flip: gold";
+  expect(forcedEscalation({ ...base, flip })).toBe(flip);
+  expect(forcedEscalation({ ...base, flip: null })).toBeNull();
+  expect(forcedEscalation({ ...base, mode: "restricted", flip })).toBeNull(); // only fills and stops from 80%
+  expect(forcedEscalation({ ...base, mode: "exhausted", flip })).toBeNull(); // nothing at 100%
+  expect(forcedEscalation({ ...base, wake: "position opened: x", flip })).toContain("position opened"); // a fill outranks it
+});

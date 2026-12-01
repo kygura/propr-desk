@@ -6,6 +6,8 @@ export const NEWS_MODEL = "claude-haiku-5-5" as const;
 export const DECIDER_MAX_TURNS = 4;
 export const DECIDER_MAX_TOKENS = 8000;
 
+const stamp = (t: number) => new Date(t).toISOString().slice(0, 16).replace("T", " ");
+
 /** One cheap call: no tools, thinking off (accepted on Haiku 5.5 at effort high or below), low effort, a few tokens out. */
 export function screenerParams(snapshot: string): Anthropic.MessageCreateParamsNonStreaming {
   return {
@@ -15,12 +17,12 @@ export function screenerParams(snapshot: string): Anthropic.MessageCreateParamsN
 }
 
 /** The news digest: Haiku with web search (Haiku 5.5 has no dynamic filtering, so the 20250305 tool), two searches at most. */
-export function newsParams(now: number): Anthropic.MessageCreateParamsNonStreaming {
+export function newsParams(now: number, previous?: { at: number; text: string } | null): Anthropic.MessageCreateParamsNonStreaming {
   return {
-    model: NEWS_MODEL, max_tokens: 1200, thinking: { type: "disabled" }, output_config: { effort: "low" },
+    model: NEWS_MODEL, max_tokens: 1500, thinking: { type: "disabled" }, output_config: { effort: "low" },
     system: NEWS_SYSTEM,
     tools: [{ type: "web_search_20250305", name: "web_search", max_uses: 2 }],
-    messages: [{ role: "user", content: `Now: ${new Date(now).toISOString().slice(0, 16).replace("T", " ")} UTC. Give the digest.` }],
+    messages: [{ role: "user", content: `Now: ${stamp(now)} UTC. Give the digest.${previous ? `\n\nPrevious digest (${stamp(previous.at)} UTC):\n${previous.text}` : ""}` }],
   };
 }
 

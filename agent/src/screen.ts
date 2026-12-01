@@ -20,6 +20,8 @@ export function stopNear(s: Pick<State, "positions" | "orders" | "mids">): strin
 export interface EscalateIn {
   wake: string; mode: Mode; state?: Pick<State, "positions" | "orders" | "mids">; staleCount: number;
   lastEscalationAt: number | null; now: number; maxQuietHours: number;
+  /** A narrative flip found by the news digest ("narrative flip: gold"): one shot, skips the screener. */
+  flip?: string | null;
 }
 /**
  * Reasons that skip the screener and go straight to the decider (null = ask the screener). A position that opened, changed or closed
@@ -32,6 +34,7 @@ export function forcedEscalation(i: EscalateIn): string | null {
   const near = i.state ? stopNear(i.state) : null;
   if (near) return near;
   if (i.mode === "restricted") return null;
+  if (i.flip) return i.flip;
   if (i.wake === "manual") return "manual tick";
   if (i.staleCount > 0) return `${i.staleCount} stale entr${i.staleCount > 1 ? "ies" : "y"}`;
   if (i.lastEscalationAt === null) return "no escalation yet";
@@ -61,7 +64,7 @@ export function buildSnapshot(i: SnapshotIn): string {
     ...i.candles.map((c) => cut(c, 200)), ...i.stale.slice(0, 3).map((x) => cut(x, 200)),
     `thesis: ${cut(i.thesis.replace(/\s+/g, " "), 600)}`,
     `last decision: ${cut(i.lastDecision.replace(/\s+/g, " "), 200)}`,
-    `news: ${i.news ? cut(i.news, 800) : "none yet"}`,
+    `news: ${i.news ? cut(i.news, 1000) : "none yet"}`,
   ].join("\n"), 6000);
 }
 

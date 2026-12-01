@@ -32,9 +32,10 @@ export interface Ledger {
   day: string; usd: number; calls: number; screens: number; escalations: number;
   lastEscalationAt: number | null; // survives a restart, so a restart is not a reason to escalate
   news: { at: number; text: string } | null;
+  pendingFlip: string | null; // "narrative flip: gold", consumed by the next evaluation
 }
 const utcDay = (t: number) => new Date(t).toISOString().slice(0, 10);
-const fresh = (t: number, keep?: Pick<Ledger, "lastEscalationAt" | "news">): Ledger => ({ day: utcDay(t), usd: 0, calls: 0, screens: 0, escalations: 0, lastEscalationAt: keep?.lastEscalationAt ?? null, news: keep?.news ?? null });
+const fresh = (t: number, keep?: Pick<Ledger, "lastEscalationAt" | "news" | "pendingFlip">): Ledger => ({ day: utcDay(t), usd: 0, calls: 0, screens: 0, escalations: 0, lastEscalationAt: keep?.lastEscalationAt ?? null, news: keep?.news ?? null, pendingFlip: keep?.pendingFlip ?? null });
 
 /** Spend per UTC day, persisted in `file` (a bad or missing file starts empty). Midnight UTC resets the counters, not the escalation/news memory. */
 export function createLedger(file: string | null, now: () => number = Date.now) {
@@ -48,7 +49,8 @@ export function createLedger(file: string | null, now: () => number = Date.now) 
     /** Record one call's cost. `kind` counts screener calls separately; every call counts as spend. */
     add(usd: number, kind?: "screen") { roll(); l.usd += usd; l.calls++; if (kind === "screen") l.screens++; save(); },
     escalated() { roll(); l.escalations++; l.lastEscalationAt = now(); save(); },
-    setNews(text: string) { roll(); l.news = { at: now(), text }; save(); },
+    setNews(text: string, flip: string | null = null) { roll(); l.news = { at: now(), text }; if (flip) l.pendingFlip = flip; save(); },
+    clearFlip() { roll(); if (l.pendingFlip) { l.pendingFlip = null; save(); } },
     info(cap: number): BudgetInfo { roll(); return { day: l.day, spentUsd: Math.round(l.usd * 1e4) / 1e4, capUsd: cap, mode: budgetMode(l.usd, cap), screens: l.screens, escalations: l.escalations }; },
   };
 }

@@ -66,3 +66,18 @@ test("spend survives a restart, also across a day change; a corrupt file starts 
   require("node:fs").writeFileSync(f, "{not json");
   expect(createLedger(f, () => t).state.usd).toBe(0);
 });
+
+test("a narrative flip is stored with the digest, survives a restart and a day change, and clears once consumed", () => {
+  const f = file();
+  let now = Date.UTC(2026, 11, 2, 23, 0);
+  const l = createLedger(f, () => now);
+  l.setNews("NARRATIVE: gold - real yields up - flipped vs previous", "narrative flip: gold");
+  expect(l.state.pendingFlip).toBe("narrative flip: gold");
+  now = Date.UTC(2026, 11, 3, 1, 0);
+  expect(createLedger(f, () => now).state.pendingFlip).toBe("narrative flip: gold");
+  l.setNews("a quieter digest"); // no flip in this one: the pending one is not overwritten
+  expect(l.state.pendingFlip).toBe("narrative flip: gold");
+  l.clearFlip();
+  expect(l.state.pendingFlip).toBeNull();
+  expect(createLedger(f, () => now).state.pendingFlip).toBeNull();
+});

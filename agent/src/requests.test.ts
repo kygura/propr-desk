@@ -101,3 +101,24 @@ test("the prompt names all five markets with their caps, and the per-market leve
 test("the news digest prompt covers gold and oil drivers", () => {
   for (const k of ["real yields", "US dollar", "OPEC+", "EIA/API", "geopolitics"]) expect(NEWS_SYSTEM).toContain(k);
 });
+
+test("the previous digest and its time go into the next news request; the first one has none", () => {
+  const now = Date.UTC(2026, 11, 2, 15, 0), then = Date.UTC(2026, 11, 2, 12, 0);
+  const first = newsParams(now, null).messages[0]!.content as string;
+  expect(first).not.toContain("Previous digest");
+  const next = newsParams(now, { at: then, text: "NARRATIVE: gold - safe-haven bid - steady" }).messages[0]!.content as string;
+  expect(next).toContain("Previous digest (2026-12-02 12:00 UTC):\nNARRATIVE: gold - safe-haven bid - steady");
+  expect(next).toContain("Now: 2026-12-02 15:00 UTC");
+});
+
+test("the news prompt asks for NARRATIVE lines per group and for the markets affected, not always indices", () => {
+  expect(NEWS_SYSTEM).toContain("NARRATIVE: <group> - <dominant theme> - <strengthening|steady|fading|flipped vs previous>");
+  expect(NEWS_SYSTEM).toContain("<markets affected: indices, gold and/or oil");
+  expect(NEWS_SYSTEM).not.toContain("likely effect on indices");
+});
+
+test("the decider must say whether the narrative supports the thesis and re-evaluate entries on a contradiction", () => {
+  const p = systemPrompt(DEFAULT_CONFIG, playbook);
+  expect(p).toContain("narrative supports|contradicts the thesis");
+  expect(p).toMatch(/contradicting narrative.*re-evaluating the working entries/s);
+});
