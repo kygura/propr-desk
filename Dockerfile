@@ -1,5 +1,5 @@
-# Trading agent image for Fly / Railway / Render. Run with ANTHROPIC_API_KEY, DESK_PASSWORD, DESK_URL (see docs/RUNBOOK.md).
-FROM oven/bun:1
+# Trading agent image for Fly / Railway / Render. Run with ANTHROPIC_API_KEY and DESK_PASSWORD (DESK_URL optional; see docs/RUNBOOK.md).
+FROM oven/bun:1.4.0
 WORKDIR /app
 COPY package.json bun.lock ./
 COPY agent/package.json agent/
@@ -13,4 +13,6 @@ COPY agent/src agent/src
 COPY backend/src backend/src
 COPY client/src client/src
 ENV AGENT_STATE_DIR=/data
+RUN mkdir -p /data && chown bun:bun /data
+USER bun
 CMD ["bun", "run", "agent"]
