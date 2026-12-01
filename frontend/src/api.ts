@@ -1,0 +1,25 @@
+export type NotifyStatus = "ok" | "error" | "skipped";
+export interface Notify { routine: NotifyStatus; github: NotifyStatus; notion: NotifyStatus }
+export interface Position { positionId: string; asset: string; positionSide: "long" | "short"; quantity: string; entryPrice: string; liquidationPrice?: string; unrealizedPnl: string }
+export interface Order { orderId: string; type: string; side: string; positionSide: string; status: string; asset: string; quantity: string; price?: string; triggerPrice?: string; reduceOnly?: boolean }
+export interface State {
+  account: { balance: string; totalUnrealizedPnl: string; availableBalance: string; totalInitialMargin: string };
+  positions: Position[];
+  orders: Order[];
+  mids: Record<string, number>;
+}
+export interface MutationResult { ok: true; orderIds: string[]; notify: Notify }
+
+export class Unauthorized extends Error {}
+
+export async function api<T>(path: string, body?: unknown): Promise<T> {
+  const res = await fetch(`/api${path}`, {
+    method: body === undefined ? "GET" : "POST",
+    headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const j = await res.json().catch(() => ({}));
+  if (res.status === 401 && path !== "/login") throw new Unauthorized();
+  if (!res.ok) throw new Error(j.error ?? `HTTP ${res.status}`);
+  return j as T;
+}

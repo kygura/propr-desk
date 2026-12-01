@@ -1,0 +1,7 @@
+{
+  "name": "backend",
+  "private": true,
+  "type": "module",
+  "scripts": { "dev": "bun --env-file=../.env --watch src/server.ts" },
+  "dependencies": { "hono": "^4.13.23", "zod": "^4.0.0" }
+}
