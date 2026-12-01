@@ -19,6 +19,8 @@ export const setNotifyDry = (f: () => boolean) => { dryNow = f; };
 
 /** The ntfy topic: NTFY_TOPIC, else the trimmed contents of ${AGENT_STATE_DIR}/ntfy_topic (the service definition sets env, no .env file). Null = alerts are off. */
 export function ntfyTopic(env: Record<string, string | undefined> = process.env): string | null {
+  // Never from a test run: `bun test` auto-loads .env, and a real topic there turned simulated failures into real phone alerts.
+  if (env.NODE_ENV === "test" && env === process.env) return null;
   const fromEnv = env.NTFY_TOPIC?.trim();
   if (fromEnv) return fromEnv;
   try {
