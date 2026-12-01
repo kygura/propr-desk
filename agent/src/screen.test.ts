@@ -163,3 +163,10 @@ test("an approach to a level with an order or stop is exempt from the hourly cap
   expect(exemptFromCap(t("SP500 7421 approaching stop level 7425 (0.4 ATR)"))).toBe(true);
   expect(exemptFromCap(t("SP500 7421 approaching thesis level 7425 (0.4 ATR)"))).toBe(false);
 });
+
+test("an upkeep wake is a hard trigger, exempt from the hourly cap, and survives a restricted budget", () => {
+  const w = "upkeep: SP500 short stop 7506.5 outside the liq buffer at 40x, price 7510 is past the furthest allowed stop 7499.14: cannot tighten past price";
+  expect(triggers({ ...base, wake: w })[0]).toMatchObject({ tier: "hard", kind: "upkeep" });
+  expect(triggers({ ...base, wake: w, mode: "restricted" })[0]).toMatchObject({ tier: "hard", kind: "upkeep" });
+  expect(exemptFromCap(triggers({ ...base, wake: w }))).toBe(true);
+});

@@ -14,6 +14,8 @@ const position = { positionId: id, asset, positionSide: side, quantity: px, note
 
 export const bracketSchema = z.object({
   asset, side, quantity: px, entryPrice: px.optional(), stop: px, takeProfit: px, note, clientId,
+  /** Set by the agent's liquidation upkeep when it re-places a bracket it had to cancel: only the structural guards apply (isolated, leverage maximum, liquidation buffer, caps, margin), not the strict entry rules (reward:risk, ATR stop floor, anti-chase) that a fresh entry must pass. */
+  upkeep: z.boolean().optional(),
 });
 export const reduceSchema = z
   .object({ ...position, type: z.enum(["market", "stop_market", "take_profit_market"]), triggerPrice: px.optional() })

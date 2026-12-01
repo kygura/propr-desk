@@ -76,7 +76,7 @@ export function wakeReason(cfg: WakeCfg, last: Snap, cur: Snap, levels: Level[],
   return cur.at - last.at >= cfg.tickSec * 1000 ? "scheduled" : null;
 }
 
-export type WakeKind = "scheduled" | "startup" | "manual" | "position-open-close" | "position-change" | "event" | "session" | "move" | "level" | "approach" | "other";
+export type WakeKind = "scheduled" | "startup" | "manual" | "position-open-close" | "position-change" | "event" | "session" | "move" | "level" | "approach" | "upkeep" | "other";
 export interface WakeInfo { kind: WakeKind; /** the move in percent, for kind "move" */ pct?: number; /** the market named, for kind "move" and "approach" */ label?: string; /** the kind of level, for kind "approach" */ level?: LevelKind; text: string }
 
 /** The one place that reads a wake reason back (it is the inverse of wakeReason and the event / session wakes): a wake may join several moments with " | ". */
@@ -90,6 +90,7 @@ export function classifyWake(wake: string): WakeInfo[] {
     if (/^position /.test(text)) return { kind: "position-change", text };
     if (/^event T[-+]\d+:/.test(text)) return { kind: "event", text };
     if (/^session T[-+]\d+:/.test(text)) return { kind: "session", text };
+    if (/^upkeep: /.test(text)) return { kind: "upkeep", text };
     if (/ of order level /.test(text)) return { kind: "level", text };
     if (text === "manual" || text === "scheduled" || text === "startup") return { kind: text, text };
     return { kind: "other", text };

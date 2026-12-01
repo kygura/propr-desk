@@ -170,9 +170,9 @@ app.post("/bracket", async (c) => {
     return c.json({ error: `Notional ${Math.round(a.quantity * ref)} exceeds MAX_NOTIONAL ${maxNotional()}` }, 400);
   }
   // Strict (the default): opening orders are limits that rest, with a stop that is not noise-sized and a reward worth the risk (shared with the agent).
-  // Structural: the web / TUI user opted out of those, the account guards below stay.
+  // Structural: the web / TUI user opted out of those, the account guards below stay. An upkeep re-place (the agent re-creating its own bracket at a lower leverage) is structural too.
   const cfg = await agentConfigOrFail();
-  if (cfg.manualEntryRules === "strict") {
+  if (cfg.manualEntryRules === "strict" && !a.upkeep) {
     let candles5m, candles4h;
     try {
       const fast = { timeoutMs: 8_000, cacheMs: 60_000 }; // a Vercel function must not hang on Hyperliquid

@@ -1,6 +1,6 @@
 import { ASSETS, isAsset, labelOf } from "../../backend/src/assets.js";
 import { liquidationPrice, STOP_LIQ_SHARE } from "../../backend/src/limits.js";
-import { capError, exposureUsd, leverageGuardError, liquidationStopError } from "../../backend/src/schema.js";
+import { capError, exposureUsd, leverageGuardError, liquidationStopError, triggerError } from "../../backend/src/schema.js";
 import { leverageOk, type DeskClient, type LeverageEntry, type LeverageInfo, type Order, type Position, type State } from "../../client/src/index.js";
 import { currentStop, planFromOrder, type BreakevenStore } from "./breakeven.js";
 import { marginQty } from "./confidence.js";
@@ -100,11 +100,15 @@ export interface UpkeepDeps {
   journal: (line: string) => void;
   /** Shown in the heartbeat as degraded. */
   fail: (msg: string) => void;
+  /** Wake the decider (a hard wake) about something the code cannot fix itself. */
+  escalate?: (why: string) => void;
   breakeven?: BreakevenStore;
   now?: () => number;
 }
 
 const okLevs = (l: LeverageEntry[]) => l.filter(leverageOk);
+/** A cancel that finds the order already gone (cancelled with its parent, filled, expired) is a success. */
+const GONE = /not.?found|already|cancell?ed|no such|does not exist|unknown order|filled|closed|expired|404/i;
 
 /**
  * The autonomous upkeep pass, in code (like the breakeven pass), called every poll with the cached desk state. It only touches the desk when the cached state
@@ -119,38 +123,68 @@ export function createUpkeep(d: UpkeepDeps) {
   const due = (key: string) => now() >= (until.get(key) ?? 0);
   const hold = (key: string) => until.set(key, now() + (d.dry() ? 30 : 10) * MIN);
 
-  async function fixEntries(fix: EntryFix): Promise<boolean> {
+  /** Cancel one order; one that is already gone counts as cancelled. */
+  async function cancelQuiet(id: string, note: string): Promise<void> {
+    try {
+      const r = await d.client.cancel({ orderId: id, note });
+      const bad = r.failed?.find((f) => !GONE.test(f.error));
+      if (bad) throw new Error(`cancel ${id} failed: ${bad.error}`);
+    } catch (e) {
+      if (!GONE.test((e as Error).message) && (e as { status?: number }).status !== 404) throw e;
+    }
+  }
+
+  async function fixEntries(fix: EntryFix, st: State): Promise<boolean> {
     const label = labelOf(fix.asset), cfg = ASSETS[fix.asset as keyof typeof ASSETS];
     const what = fix.brackets.map((b) => `${b.side} ${b.qty} @ ${b.price} SL ${b.stop} TP ${b.tp}`).join("; ");
     const desc = `UPKEEP ${label}: stop outside the liquidation buffer at ${fix.from}x: cancel [${what}], set leverage ${fix.to}x, re-place the same`;
     if (d.paused()) { d.journal(`PAUSED, not done: ${desc}`); return false; }
     if (d.dry()) { d.journal(`DRY would: ${desc}`); return false; }
+    const marginMode = levs.find((l) => l.asset === fix.asset)?.marginMode ?? "isolated";
+    const dec = cfg.szDecimals, tick = 10 ** dec, balance = Number(st.account.balance), id = fix.asset as keyof typeof ASSETS;
+    // Check everything that can be checked BEFORE anything is cancelled: the structural guards the re-place will face (the margin the cancelled orders free is credited, the real check comes after).
+    const mine = new Set(fix.brackets.flatMap((b) => [b.entryId, ...b.legIds]));
+    const rest = st.orders.filter((o) => !mine.has(o.orderId));
+    let freed = fix.brackets.reduce((s, b) => s + (b.qty * b.price) / fix.from, 0);
+    for (const b of fix.brackets) {
+      const room = cfg.capNotional - exposureUsd(id, st.positions, rest, st.mids);
+      const q = Math.min(b.qty, marginQty(balance, Math.max(0, Number(st.account.totalInitialMargin) - freed), MAX_MARGIN_FRAC, fix.to, b.price, dec), Math.floor((Math.max(0, room) / b.price) * tick + 1e-9) / tick, Math.floor((MAX_ENTRY_NOTIONAL / b.price) * tick + 1e-9) / tick);
+      const bad = q < 1 / tick - 1e-12 ? `no size fits at ${fix.to}x` : leverageGuardError({ asset: id, side: b.side, ref: b.price, stop: b.stop, leverage: fix.to, marginMode });
+      if (bad) { d.journal(`UPKEEP ${label}: cannot re-place at ${fix.to}x (${bad}): nothing cancelled, the entry is left as it is`); return false; }
+      freed = 0; // credit the freed margin once
+    }
     d.journal(desc);
     const note = `upkeep: stop outside the liquidation buffer at ${fix.from}x`;
     const be = d.breakeven?.all() ?? {};
     try {
-      for (const b of fix.brackets) for (const id of [b.entryId, ...b.legIds]) {
-        const r = await d.client.cancel({ orderId: id, note });
-        if (r.failed?.length) throw new Error(`cancel ${id} failed: ${r.failed[0]!.error}`);
+      // 1. cancel the entries only, so a fill can no longer add to a position; the stop and take-profit legs stay until we know nothing filled
+      for (const b of fix.brackets) await cancelQuiet(b.entryId, note);
+      const mid = await d.client.state();
+      if (mid.positions.some((p) => p.asset === fix.asset) || mid.orders.some((o) => o.asset === fix.asset && o.status === "partially_filled")) {
+        const msg = `upkeep on ${label} aborted: an entry filled (partly) meanwhile`;
+        d.journal(`UPKEEP ABORTED ${label}: partial fill, stop and take-profit legs KEPT, leverage unchanged. A position exists: check its stop against the liquidation buffer.`);
+        d.fail(msg.slice(0, 100));
+        return false;
       }
-      await d.client.setLeverage({ asset: fix.asset as keyof typeof ASSETS, leverage: fix.to, note });
-      const after = await d.client.state(), marginMode = levs.find((l) => l.asset === fix.asset)?.marginMode ?? "isolated";
-      const dec = cfg.szDecimals, tick = 10 ** dec, balance = Number(after.account.balance);
+      // 2. nothing filled: the legs and the leverage
+      for (const b of fix.brackets) for (const leg of b.legIds) await cancelQuiet(leg, note);
+      await d.client.setLeverage({ asset: id, leverage: fix.to, note });
+      const after = await d.client.state();
       let used = Number(after.account.totalInitialMargin), added = 0;
       for (const b of fix.brackets) {
-        const room = Math.max(0, cfg.capNotional - exposureUsd(b.asset as keyof typeof ASSETS, after.positions, after.orders, after.mids) - added);
+        const room = Math.max(0, cfg.capNotional - exposureUsd(id, after.positions, after.orders, after.mids) - added);
         const byMargin = marginQty(balance, used, MAX_MARGIN_FRAC, fix.to, b.price, dec);
         const byCap = Math.floor((room / b.price) * tick + 1e-9) / tick, byEntry = Math.floor((MAX_ENTRY_NOTIONAL / b.price) * tick + 1e-9) / tick;
         const qty = Math.min(b.qty, byMargin, byCap, byEntry);
         if (qty < 1 / tick - 1e-12) throw new Error(`no size fits at ${fix.to}x (margin allows ${byMargin}, cap room ${byCap}): not re-placed`);
-        const guard = leverageGuardError({ asset: b.asset as keyof typeof ASSETS, side: b.side, ref: b.price, stop: b.stop, leverage: fix.to, marginMode }) ?? capError(b.asset as keyof typeof ASSETS, exposureUsd(b.asset as keyof typeof ASSETS, after.positions, after.orders, after.mids) + added, qty * b.price);
+        const guard = leverageGuardError({ asset: id, side: b.side, ref: b.price, stop: b.stop, leverage: fix.to, marginMode }) ?? capError(id, exposureUsd(id, after.positions, after.orders, after.mids) + added, qty * b.price);
         if (guard) throw new Error(guard);
-        const r = await d.client.bracket({ asset: b.asset as keyof typeof ASSETS, side: b.side, quantity: qty, stop: b.stop, takeProfit: b.tp, entryPrice: b.price, note });
+        const r = await d.client.bracket({ asset: id, side: b.side, quantity: qty, stop: b.stop, takeProfit: b.tp, entryPrice: b.price, note, upkeep: true });
         used += (qty * b.price) / fix.to; added += qty * b.price;
-        const id = r.orderIds[0];
+        const oid = r.orderIds[0];
         d.journal(`UPKEEP ${label}: re-placed ${b.side} ${qty}${qty < b.qty ? ` (cut from ${b.qty} to fit the margin / cap)` : ""} @ ${b.price} SL ${b.stop} TP ${b.tp} at ${fix.to}x, margin ~${Math.round((qty * b.price) / fix.to)}`);
         const plan = Object.values(be).find((p) => p.orderId === b.entryId);
-        if (plan && id) { d.breakeven!.dropOrder(b.entryId); d.breakeven!.add(planFromOrder({ orderId: id, asset: b.asset, side: b.side, at: plan.at }, after.positions)); }
+        if (plan && oid) { d.breakeven!.dropOrder(b.entryId); d.breakeven!.add(planFromOrder({ orderId: oid, asset: b.asset, side: b.side, at: plan.at }, after.positions)); }
       }
       return true;
     } catch (e) {
@@ -161,10 +195,23 @@ export function createUpkeep(d: UpkeepDeps) {
     }
   }
 
-  async function fixStop(fix: StopFix): Promise<boolean> {
+  const escalated = new Set<string>(); // positions whose stop could not be tightened: the decider was woken once
+  async function fixStop(fix: StopFix, mid: number | undefined): Promise<boolean> {
     const p = fix.position, label = labelOf(p.asset);
     const desc = `UPKEEP ${label} ${p.positionSide}: stop ${fix.from} is outside the liquidation buffer at ${fix.leverage}x: tighten it to ${fix.stop}`;
     if (d.paused()) { d.journal(`PAUSED, not done: ${desc}`); return false; }
+    const blocked = mid === undefined ? null : triggerError(p.positionSide, "stop_market", fix.stop, mid);
+    if (blocked) { // the price is already past the furthest allowed stop: a tighter stop would trigger at once
+      const why = `${label} ${p.positionSide} stop ${fix.from} outside the liq buffer at ${fix.leverage}x, price ${mid} is past the furthest allowed stop ${fix.stop}: cannot tighten past price`;
+      if (!escalated.has(p.positionId)) {
+        escalated.add(p.positionId);
+        d.journal(`UPKEEP ${why}: waking the decider`);
+        d.fail(why.slice(0, 100));
+        d.escalate?.(why);
+      }
+      until.set(`stop:${p.positionId}`, now() + 60 * MIN); // not retried every 10 minutes
+      return false;
+    }
     try {
       const out = await d.moveStop({ position_id: p.positionId, asset: p.asset, position_side: p.positionSide, quantity: Number(p.quantity), trigger_price: fix.stop, reason: "upkeep: stop outside the liquidation buffer" });
       d.journal(out.startsWith("DRY_RUN") ? `DRY would: ${desc}` : desc);
@@ -191,8 +238,19 @@ export function createUpkeep(d: UpkeepDeps) {
     const plan = planUpkeep(fresh, levs);
     let done = 0;
     for (const s of plan.skips) if (due(s.key)) { d.journal(s.text); hold(s.key); }
-    for (const f of plan.entries) { const k = `entry:${f.asset}`; if (!due(k)) continue; hold(k); if (await fixEntries(f)) done++; }
-    for (const f of plan.stops) { const k = `stop:${f.position.positionId}`; if (!due(k)) continue; hold(k); if (await fixStop(f)) done++; }
+    let st = fresh;
+    for (const [i, f0] of plan.entries.entries()) {
+      const k = `entry:${f0.asset}`;
+      if (!due(k)) continue;
+      hold(k);
+      if (i > 0) { // an earlier fix took time: decide this asset on a fresh read too
+        try { st = await d.client.state(); levs = okLevs(await d.client.leverage()); levAt = now(); } catch { continue; }
+      }
+      const f = planUpkeep(st, levs).entries.find((e) => e.asset === f0.asset);
+      if (f && (await fixEntries(f, st))) done++;
+    }
+    for (const id of [...escalated]) if (!plan.stops.some((s) => s.position.positionId === id)) escalated.delete(id); // fixed or gone: a later problem wakes again
+    for (const f of plan.stops) { const k = `stop:${f.position.positionId}`; if (!due(k)) continue; hold(k); if (await fixStop(f, fresh.mids[f.position.asset])) done++; }
     if (done) levAt = -Infinity;
     return done;
   };

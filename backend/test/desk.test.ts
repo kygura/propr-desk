@@ -879,6 +879,15 @@ describe("review fixes: stops only tighten, manual rules, config outage, candle 
   });
   const err2 = async (res: Response) => ((await res.json()) as any).error as string;
 
+  test("upkeep: true (the agent re-placing its own bracket) skips the strict entry rules but keeps the structural guards", async () => {
+    const cookie = await login(); // strict is the default
+    const market = { asset: "xyz:SP500", side: "long", quantity: 1, stop: 6940, takeProfit: 7050 };
+    expect(await err2(await post("/bracket", cookie, market))).toContain("must be limit orders");
+    expect((await post("/bracket", cookie, { ...market, upkeep: true })).status).toBe(200);
+    expect(await err2(await post("/bracket", cookie, { ...market, stop: 6900, upkeep: true }))).toContain("too close to the estimated liquidation price");
+    expect(await err2(await post("/bracket", cookie, { ...market, quantity: 400, upkeep: true }))).toContain("MAX_NOTIONAL");
+  });
+
   test("if the agent settings cannot be read the order is refused, not run on defaults", async () => {
     setStore({ read: async () => { throw new Error("blob outage"); }, write: async () => {} });
     const res = await post("/bracket", await login(), LONG);

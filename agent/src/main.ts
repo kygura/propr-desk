@@ -88,6 +88,7 @@ async function screen(anthropic: Anthropic, snapshotText: string, pay: Pay): Pro
 type Pay = (model: PricedModel, usage: Usage, kind?: string) => number;
 let lastMode: string = "ok";
 
+let upkeepWake: string | null = null; // set by the upkeep pass when it cannot fix a stop itself: the next poll wakes the decider
 const armed = new Set<string>(); // levels already announced by an approach wake (re-armed when price moves away)
 /** 1h ATR14 per asset (candles cached 15 min). A failure shows as degraded in the heartbeat and backs the asset off for 5 min; a value older than 2h is dropped. */
 const atrIssue = (a: string) => `candles unavailable for ${labelOf(a)}: ATR wakes fall back to percent rules`;
@@ -259,6 +260,7 @@ async function waitForWake(desk: DeskClient, last: Snap): Promise<Wake> {
     await sleep(IDLE_MS);
     if (ctl.manualWake()) return { wake: "manual", keys: [] }; // drops a request seen while paused
     if (ctl.paused) continue; // heartbeats keep flowing; on resume the old baseline reports what moved meanwhile
+    if (upkeepWake) { const w = upkeepWake; upkeepWake = null; return { wake: w, keys: [] }; }
     const due = ledger.peekDue(); // scheduled catalysts and session windows, before (plan) and after (react); pending until their tick completes
     if (due.length) return { wake: due.map((d) => d.reason).join(" | "), keys: due.map((d) => d.key) };
     if (Date.now() - polledAt < ctl.cfg.pollSeconds * 1000) continue;
@@ -304,7 +306,7 @@ async function main() {
   breakevens = createBreakevenStore(join(STATE_DIR, "breakeven.json"));
   ctl = createControl(desk, ENV_DRY, { stateFile: CONFIG_FILE, offline: ONCE, journal, budget: () => ledger.info(ctl.cfg.dailyBudgetUsd), recentEntries: () => ledger.state.entryLog.slice(-5), sessions: () => nextSessions(Date.now(), 4), regime: () => regimeLine(regimeNow()), events: () => ledger.upcoming(5).map((e) => ({ at: new Date(e.t).toISOString().slice(0, 16) + "Z", name: e.name.slice(0, 100), markets: e.markets.slice(0, 100) })) });
   const moveStop = makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS }).find((t) => t.name === "move_stop")!;
-  upkeep = createUpkeep({ client: desk, moveStop: (a) => moveStop.run(a), dry: ctl.dry, paused: () => ctl.paused, journal, fail: noteIssue, breakeven: breakevens });
+  upkeep = createUpkeep({ client: desk, moveStop: (a) => moveStop.run(a), dry: ctl.dry, paused: () => ctl.paused, journal, fail: noteIssue, breakeven: breakevens, escalate: (why) => { upkeepWake ??= `upkeep: ${why}`; } });
   console.log(`config source: ${await ctl.start()}`); // desk down: saved config, else paused
   setInterval(() => void ctl.beat(), BEAT_MS / 3).unref(); // throttled to BEAT_MS; keeps the card live through long ticks
   let next: Wake | null = { wake: "startup", keys: [] };
