@@ -56,9 +56,12 @@ test("catalyst: a known event of the asset's group inside the horizon, or a sess
   expect(onlyEvent([]).factors.catalyst.ok).toBe(false);
   expect(onlyEvent([ev(Date.UTC(2026, 11, 5, 22, 30))]).factors.catalyst.why).toBe("event NFP");
   expect(onlyEvent([ev(Date.UTC(2026, 11, 5, 22, 30), "oil")]).factors.catalyst.ok).toBe(false); // wrong group
+  expect(onlyEvent([ev(Date.UTC(2026, 11, 5, 22, 30), "all markets")]).factors.catalyst.ok).toBe(false); // it has to name the group
+  expect(onlyEvent([ev(Date.UTC(2026, 11, 5, 22, 30), "indices, oil")], { asset: "xyz:CL", entry: 60, stop: 59, tp: 63, level: 60 }).factors.catalyst.ok).toBe(true);
+  expect(onlyEvent([ev(Date.UTC(2026, 11, 5, 22, 30), "indices, gold")], { asset: "xyz:BRENTOIL", entry: 64, stop: 63, tp: 67, level: 64 }).factors.catalyst.ok).toBe(false);
   expect(onlyEvent([ev(Date.UTC(2026, 11, 6, 3, 0))]).factors.catalyst.ok).toBe(false); // beyond the horizon
   expect(onlyEvent([ev(Date.UTC(2026, 11, 5, 20, 0))]).factors.catalyst.ok).toBe(false); // already past
-  expect(score({ horizonH: 24 }).factors.catalyst.why).toContain("session window"); // a weekday has windows
+  expect(score({ horizonH: 12 }).factors.catalyst.why).toContain("session window"); // a weekday has windows
 });
 
 test("catalyst: a crude-only or Tokyo-only window does not count for the other markets", () => {
@@ -81,14 +84,32 @@ test("htf: the 4h AND the 1d close on the side's side of their EMA20, long and s
   expect(score({ closed1d: up(DAY).slice(-10) }).factors.htf.why).toContain("fewer than 20 closed candles");
 });
 
-test("narrative: only a verbatim quote of a current NARRATIVE line counts; the rest of the digest, invented text and short snippets do not", () => {
-  expect(score().factors.narrative.ok).toBe(true);
-  expect(score({ claims: { ...base.claims, narrative: "rate-cut hopes - steady" } }).factors.narrative.ok).toBe(true); // a verbatim part of the line
-  for (const quote of ["", "   ", "NARRATIVE: gold - safe haven - steady", "FOMC minutes", "09:00 FOMC minutes", "rate-cut", "NARRATIVE: indices - rate-cut hopes - fading"]) {
-    expect(score({ claims: { ...base.claims, narrative: quote } }).factors.narrative.ok).toBe(false);
-  }
+test("narrative: a quote of at least 25 characters of a current NARRATIVE line counts; the label, short snippets, invented text and other lines do not", () => {
+  const q = (narr: string, o: Partial<ScoreIn> = {}) => score({ claims: { ...base.claims, narrative: narr }, ...o }).factors.narrative.ok;
+  expect(q(narrative)).toBe(true); // the whole line, label included
+  expect(q("indices - rate-cut hopes - steady")).toBe(true); // 32 characters of the body
+  expect(q("rate-cut hopes - steady")).toBe(false); // 23: under 25
+  expect(q("rate-cut hopes - steady!!")).toBe(false); // not in the line
+  expect(q("NARRATIVE: indices - rate-cut hopes - fading")).toBe(false); // another status
+  for (const quote of ["", "   ", "NARRATIVE:", "narrative:   ", "NARRATIVE: indices -", "NARRATIVE: indices - rate-cut", "NARRATIVE: gold - safe haven - strengthening", "FOMC minutes", "09:00 FOMC minutes hawkish"]) expect(q(quote)).toBe(false);
+  expect(q("NARRATIVE:" + " ".repeat(40))).toBe(false); // padding is not a quote
+  expect(q("NARRATIVE:   indices   -   rate-cut   hopes   -   steady")).toBe(true); // spacing is normalized ...
+  expect(q("narrative: INDICES - Rate-Cut Hopes - STEADY")).toBe(true); // ... and so is case
   expect(score({ digest: null }).factors.narrative.ok).toBe(false);
-  expect(narrativeQuote(`x\n${narrative}`, narrative)).toBe(narrative);
+});
+
+test("narrative: the line's group must be the asset's group (indices / gold / oil)", () => {
+  const digest = ["NARRATIVE: indices - rate-cut hopes - steady", "NARRATIVE: gold - real yields falling - strengthening", "NARRATIVE: oil - opec cut talk - fading"].join("\n");
+  const q = (asset: ScoreIn["asset"], narr: string) => score({ asset, digest, claims: { ...base.claims, narrative: narr } }).factors.narrative;
+  expect(q("xyz:SP500", "indices - rate-cut hopes - steady").ok).toBe(true);
+  expect(q("xyz:XYZ100", "indices - rate-cut hopes - steady").ok).toBe(true);
+  expect(q("xyz:GOLD", "indices - rate-cut hopes - steady").ok).toBe(false); // an indices line does not back gold
+  expect(q("xyz:GOLD", "gold - real yields falling - strengthening").ok).toBe(true);
+  expect(q("xyz:CL", "gold - real yields falling - strengthening").ok).toBe(false);
+  expect(q("xyz:BRENTOIL", "oil - opec cut talk - fading").ok).toBe(true);
+  expect(q("xyz:CL", "oil - opec cut talk - fading").ok).toBe(true);
+  expect(q("xyz:SP500", "oil - opec cut talk - fading").why).toContain("indices NARRATIVE line");
+  expect(narrativeQuote(`x\n${narrative}`, narrative)).toBe(narrative); // without an asset: any group
   expect(narrativeQuote("a NARRATIVE: not at line start - x - y", "NARRATIVE: not at line start")).toBeNull();
 });
 

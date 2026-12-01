@@ -2,7 +2,8 @@
 //   always: isolated margin, leverage within the market's maximum, stop inside the liquidation buffer, the market's notional cap (open + resting + new);
 //   with manualEntryRules "strict" (the default) also: opening orders are limits resting >= minEntryOffsetPct from the mid, reward:risk >= minRR,
 //   stop >= minStopAtr x the 4h ATR, and no limit within EXTREME_PCT of the last hour's extreme. POST /move-stop only ever tightens a stop.
-// The agent's open_bracket enforces all of these, always, plus what needs its own state: level anchoring, the event blackout, the daily and re-entry limits.
+// The agent's open_bracket enforces all of these, always, plus what needs its own state: level anchoring, the event blackout, the daily and re-entry limits, and the
+// confidence score with its size cut. POST /bracket does NOT apply the confidence gate: a manual order carries no evidence to score.
 import { closedOnly, type Candle } from "./candles.js";
 
 type Side = "long" | "short";

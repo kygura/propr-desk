@@ -1,7 +1,7 @@
 import { ASSETS, type AssetId } from "../../backend/src/assets.js";
 import { closedOnly, type Candle } from "../../backend/src/candles.js";
 import { htfAgrees, levelTouches, SWING_BARS, thesisPrices } from "../../backend/src/guards.js";
-import { eventForAsset, HORIZON_H, type EventRec } from "./events.js";
+import { HORIZON_H, type EventRec } from "./events.js";
 import { occurrences } from "./sessions.js";
 
 export const FACTORS = ["level", "catalyst", "htf", "narrative", "rr"] as const;
@@ -23,11 +23,20 @@ export interface ScoreIn {
   events: EventRec[]; digest: string | null;
 }
 
-/** The first NARRATIVE line of the digest containing the quote (verbatim), or null. */
-export function narrativeQuote(digest: string | null, quote: string): string | null {
-  const q = quote.trim();
-  if (q.length < 12 || !digest) return null;
-  return digest.split("\n").find((l) => /^NARRATIVE:/i.test(l.trim()) && l.includes(q)) ?? null;
+export const MIN_QUOTE_CHARS = 25; // of the quote's body, without the "NARRATIVE:" label
+const squash = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim();
+
+/**
+ * The NARRATIVE line of the digest that the quote matches, or null. The "NARRATIVE:" label does not count toward the quote: what is left (the body) must be at least
+ * MIN_QUOTE_CHARS and appear in the line, ignoring case and spacing, and the line's group (indices, gold, oil) must be the asset's.
+ */
+export function narrativeQuote(digest: string | null, quote: string, asset?: AssetId): string | null {
+  const body = squash(quote.replace(/^\s*narrative:\s*/i, ""));
+  if (body.length < MIN_QUOTE_CHARS || !digest) return null;
+  return digest.split("\n").find((l) => {
+    const m = l.trim().match(/^NARRATIVE:\s*([a-z]+)\s+-/i);
+    return m && squash(l.trim().replace(/^narrative:\s*/i, "")).includes(body) && (!asset || m[1]!.toLowerCase() === ASSETS[asset].group);
+  }) ?? null;
 }
 
 /**
@@ -43,12 +52,13 @@ export function scoreEntry(i: ScoreIn): Confidence {
     return { ok: false, why: `${i.level} is not in the THESIS table and was touched ${t4}x (4h) / ${t1}x (1d), under ${MIN_TOUCHES}` };
   })();
   const horizonEnd = i.now + Math.min(i.horizonH, HORIZON_H) * HOUR;
-  const ev = eventForAsset(i.events.filter((e) => e.t >= i.now && e.t <= horizonEnd), i.asset, i.now);
+  const group = ASSETS[i.asset].group;
+  const ev = i.events.find((e) => e.t >= i.now && e.t <= horizonEnd && e.markets.toLowerCase().includes(group)); // the event must name the asset's group
   const session = occurrences(i.now, undefined, 4).find((o) => o.t > i.now && o.t <= horizonEnd && (!o.window.markets || o.window.markets.includes(i.asset)));
   const catalyst = ev ? { ok: true, why: `event ${ev.name}` } : session ? { ok: true, why: `session window ${session.window.name}` } : { ok: false, why: `no event or session window for ${ASSETS[i.asset].label} in the next ${i.horizonH}h` };
   const htf = htfAgrees(i.side, i.closed4h, i.closed1d);
-  const line = narrativeQuote(i.digest, i.claims.narrative);
-  const narrative = line ? { ok: true, why: `quotes "${line.trim().slice(0, 80)}"` } : { ok: false, why: i.claims.narrative.trim() ? "the quote is not a current NARRATIVE line of the digest" : "no narrative quoted" };
+  const line = narrativeQuote(i.digest, i.claims.narrative, i.asset);
+  const narrative = line ? { ok: true, why: `quotes "${line.trim().slice(0, 80)}"` } : { ok: false, why: i.claims.narrative.trim() ? `the quote is not (${MIN_QUOTE_CHARS}+ chars of) a current ${ASSETS[i.asset].group} NARRATIVE line of the digest` : "no narrative quoted" };
   const rr = Math.abs(i.tp - i.entry) / Math.abs(i.entry - i.stop);
   const rrF = { ok: rr >= RR_FACTOR - 1e-9, why: `reward:risk ${rr.toFixed(2)} (needs ${RR_FACTOR})` };
   const factors = { level, catalyst, htf, narrative, rr: rrF };

@@ -1,7 +1,7 @@
 import { ASSET_LIST, targetFor } from "../../backend/src/assets.js";
 import { EXTREME_PCT, SWING_BARS } from "../../backend/src/guards.js";
 import { STOP_LIQ_SHARE, type AGGRESSIVENESS } from "../../backend/src/limits.js";
-import { RR_FACTOR } from "./confidence.js";
+import { MIN_QUOTE_CHARS, RR_FACTOR } from "./confidence.js";
 import { DECIDER_MAX_TURNS } from "./constants.js";
 import { BLACKOUT_AFTER_MIN, BLACKOUT_BEFORE_MIN, POST_MIN, PRE_MIN } from "./events.js";
 import { MAX_MARGIN_FRAC } from "./tools.js";
@@ -37,7 +37,7 @@ within ${EXTREME_PCT}% of the last hour's extreme. open_bracket needs the level 
 ${SWING_BARS["1d"]} daily candles) or "event" (a level you plan for a scheduled event; one must be in the digest). The limit must sit within the level tolerance of it. Wait for price to come to the level: an unfilled limit is fine.
 The code refuses: stops tighter than the minimum multiple of the 4h ATR (still inside the liquidation buffer), reward:risk under the minimum, more than the daily number of entries, a re-entry on an
 asset soon after a stop-out, and any new entry from ${BLACKOUT_BEFORE_MIN} minutes before to ${BLACKOUT_AFTER_MIN} minutes after a scheduled event.
-Confidence: open_bracket takes a "confidence" object with a short piece of evidence per factor (level, catalyst, htf, narrative, rr; "" = absent). The code scores each itself: level = a THESIS level or a swing touched twice; catalyst = an event or session window inside the horizon; htf = the 4h and 1d closes on the trade's side of their EMA20; narrative = you QUOTE a current NARRATIVE line verbatim; rr = reward:risk of at least ${RR_FACTOR}. A score under the minimum is refused; the size is cut to the score's share of the margin-allowed size (see Settings).
+Confidence: open_bracket takes a "confidence" object with a short piece of evidence per factor (level, catalyst, htf, narrative, rr; "" = absent). The code scores each itself: level = a THESIS level or a swing touched twice; catalyst = an event naming the asset's group (indices, gold, oil) or a session window of that asset, inside the horizon; htf = the 4h and 1d closes on the trade's side of their EMA20; narrative = you QUOTE at least ${MIN_QUOTE_CHARS} characters of a current NARRATIVE line of the asset's group (the "NARRATIVE:" label does not count); rr = reward:risk of at least ${RR_FACTOR}. A score under the minimum is refused; the size is cut to the score's share of the margin-allowed size (see Settings).
 
 Events and session windows: a hard wake before one ("event T-${PRE_MIN}", "session T-..") means plan: limits at levels for the expected flow, or reduce risk. One after ("T+${POST_MIN}")
 means react: retest limits after the move. Only events blackout new entries. The message lists upcoming events and windows, and the news digest's NARRATIVE per group.

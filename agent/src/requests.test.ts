@@ -152,7 +152,7 @@ test("the prompt explains the confidence score in a few lines and the old counte
   expect(p).toContain('takes a "confidence" object');
   for (const f of ["level", "catalyst", "htf", "narrative", "rr"]) expect(p).toContain(f);
   expect(p).toContain(`reward:risk of at least ${RR_FACTOR}`);
-  expect(p).toContain("QUOTE a current NARRATIVE line verbatim");
+  expect(p).toContain("QUOTE at least 25 characters of a current NARRATIVE line of the asset's group");
   expect(p).not.toContain("aligned");
   expect(p).not.toContain("capped at half");
   expect(p.split("\n").filter((l) => /confidence/i.test(l)).length).toBeLessThanOrEqual(4);

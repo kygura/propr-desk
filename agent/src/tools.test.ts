@@ -501,19 +501,19 @@ describe("confidence score gates and sizes entries", () => {
   const MS: Record<string, number> = { "5m": 300_000, "4h": 14_400_000, "1d": 86_400_000 };
   const NARR = "NARRATIVE: indices - rate-cut hopes - steady";
   /** Candles around 7000: 5m and 4h/1d ranges as in the entry-rule tests; `trend` makes the closes rise (or fall) so the last close is clear of its EMA20. */
-  const mk = (trend: 1 | 0 | -1) => async (_a: string, iv: string): Promise<Candle[]> => {
+  const mk = (trend: 1 | 0 | -1, mid = 7000) => async (_a: string, iv: string): Promise<Candle[]> => {
     const ms = MS[iv]!, tall = { "5m": 0.001, "4h": 0.01, "1d": 0.02 }[iv]!;
-    return Array.from({ length: 40 }, (_, i) => { const c = 7000 + trend * (i - 20) * 5; return { t: Math.floor(NOW / ms) * ms - (40 - i) * ms, o: c, h: 7000 * (1 + tall / 2), l: 7000 * (1 - tall / 2), c }; });
+    return Array.from({ length: 40 }, (_, i) => { const c = mid * (1 + (trend * (i - 20) * 5) / 7000); return { t: Math.floor(NOW / ms) * ms - (40 - i) * ms, o: c, h: mid * (1 + tall / 2), l: mid * (1 - tall / 2), c }; });
   };
   const thesisPath = join(mkdtempSync(join(tmpdir(), "thesis-conf-")), "THESIS.md");
-  writeFileSync(thesisPath, "## Levels\n| | SP500 |\n|-|-|\n| 61.8% | 6992 |\n");
+  writeFileSync(thesisPath, "## Levels\n| | SP500 | GOLD | BRENT |\n|-|-|-|-|\n| 61.8% | 6992 | 3992 | 63.8 |\n| R | 7012 | | |\n");
   const small = () => ({ ...state({ balance: "10000", totalInitialMargin: "0" }) });
   let logged: EntryRecord[], entries: number, digest: string | null;
-  const cfg = { minEntryOffsetPct: 0.1, levelTolerancePct: 0.15, minStopAtr: 0.5, minRR: 2, maxNewEntriesPerDay: 9, reentryCooldownMin: 120, minConfidence: 3, catalystHorizonH: 24, confidenceSize: { 3: 60, 4: 80, 5: 100 } };
-  const open = (o: { trend?: 1 | 0 | -1; cfg?: Partial<typeof cfg>; dry?: boolean; client?: DeskClient } = {}) => {
+  const cfg = { minEntryOffsetPct: 0.1, levelTolerancePct: 0.15, minStopAtr: 0.5, minRR: 2, maxNewEntriesPerDay: 9, reentryCooldownMin: 120, minConfidence: 3, catalystHorizonH: 12, confidenceSize: { 3: 60, 4: 80, 5: 100 } };
+  const open = (o: { trend?: 1 | 0 | -1; mid?: number; cfg?: Partial<typeof cfg>; dry?: boolean; client?: DeskClient } = {}) => {
     const t = makeTools({
       client: o.client ?? fakeClient(small()), dry: () => o.dry ?? false, paused: () => false, journal: (l) => journal.push(l), thesisFile: thesisPath,
-      rules: { cfg: () => ({ ...cfg, ...o.cfg }), candles: mk(o.trend ?? 0), now: () => NOW, blackout: () => null, events: () => [], entriesToday: () => entries, reserveEntry: () => true, releaseEntry: () => {}, lastStopoutAt: () => null, digest: () => digest, logEntry: (e) => void logged.push(e) },
+      rules: { cfg: () => ({ ...cfg, ...o.cfg }), candles: mk(o.trend ?? 0, o.mid), now: () => NOW, blackout: () => null, events: () => [], entriesToday: () => entries, reserveEntry: () => true, releaseEntry: () => {}, lastStopoutAt: () => null, digest: () => digest, logEntry: (e) => void logged.push(e) },
     }).find((x) => x.name === "open_bracket")!;
     return (i: object) => t.run(i);
   };
@@ -526,7 +526,7 @@ describe("confidence score gates and sizes entries", () => {
 
   test("a score under the minimum is refused, with every factor and why", async () => {
     digest = null; // no narrative: level + catalyst = 2
-    await expect(open()(order)).rejects.toThrow(/confidence 2\/5 is below the minimum 3: level: yes .*catalyst: yes .*htf: NO .*narrative: NO \(the quote is not a current NARRATIVE line of the digest\).*rr: NO \(reward:risk 2\.33/);
+    await expect(open()(order)).rejects.toThrow(/confidence 2\/5 is below the minimum 3: level: yes .*catalyst: yes .*htf: NO .*narrative: NO \(the quote is not \(25\+ chars of\) a current indices NARRATIVE line of the digest\).*rr: NO \(reward:risk 2\.33/);
     expect(sent).toEqual([]);
     digest = `${NARR}\n09:00 FOMC minutes`; // with the quote valid it is 3
     await expect(open({ cfg: { minConfidence: 4 } })(order)).rejects.toThrow("confidence 3/5 is below the minimum 4"); // the minimum is the user's
@@ -535,7 +535,7 @@ describe("confidence score gates and sizes entries", () => {
   });
 
   test("a made-up narrative quote earns nothing, so the entry falls under the gate", async () => {
-    await expect(open()({ ...order, confidence: { ...order.confidence, narrative: "NARRATIVE: gold - safe haven - strengthening" } })).rejects.toThrow("narrative: NO (the quote is not a current NARRATIVE line of the digest)");
+    await expect(open()({ ...order, confidence: { ...order.confidence, narrative: "NARRATIVE: gold - safe haven - strengthening" } })).rejects.toThrow("narrative: NO (the quote is not (25+ chars of) a current indices NARRATIVE line of the digest)");
   });
 
   test("size: 3 -> 60%, 4 -> 80%, 5 -> 100% of the margin-allowed quantity; the order goes out cut to that", async () => {
@@ -585,7 +585,38 @@ describe("confidence score gates and sizes entries", () => {
       };
       expect(await withEvents(-1)(short)).toContain("htf yes"); // falling closes: a short is with the trend
       expect(await withEvents(1)(short)).toContain("htf NO");
-    } finally { writeFileSync(thesisPath, "## Levels\n| | SP500 |\n|-|-|\n| 61.8% | 6992 |\n"); }
+    } finally { writeFileSync(thesisPath, "## Levels\n| | SP500 | GOLD | BRENT |\n|-|-|-|-|\n| 61.8% | 6992 | 3992 | 63.8 |\n| R | 7012 | | |\n"); }
+  });
+
+  test("short side sizing: the same shares, priced at the short's entry", async () => {
+    const short = { ...order, side: "short", entry_price: 7010, stop: 7070, take_profit: 6830, level: 7012, quantity: 60 }; // 3R; level 7012 is in the thesis table
+    const short5 = open({ trend: -1 });
+    await open()(short); // level, catalyst, narrative, rr = 4 (flat closes: no htf)
+    await short5(short); // falling closes: htf too = 5
+    const dec = (frac: number) => Math.floor(marginQty(10_000, 0, 0.8, 40, 7010, 3) * frac * 1000 + 1e-9) / 1000;
+    expect(sent.map((x) => x.args.quantity)).toEqual([dec(0.8), dec(1)]);
+    expect(sent.map((x) => x.args.side)).toEqual(["short", "short"]);
+    expect(logged.map((e) => [e.side, e.score])).toEqual([["short", 4], ["short", 5]]);
+  });
+
+  test("sizes round down to the market's own size tick: GOLD 4 decimals, BRENT 2", async () => {
+    const gold = { asset: "xyz:GOLD", side: "long", quantity: 100, entry_price: 3990, stop: 3930, take_profit: 4170, level: 3992, level_source: "thesis", confidence: { ...order.confidence, narrative: "NARRATIVE: gold - real yields falling - strengthening" }, reason: "t" };
+    digest = "NARRATIVE: gold - real yields falling - strengthening\nNARRATIVE: oil - opec cut talk - fading";
+    await open({ mid: 4000 })(gold); // level, catalyst (a session window moves gold), narrative (a gold line), 3R rr = 4
+    const g = Math.floor(marginQty(10_000, 0, 0.8, 20, 3990, 4) * 0.8 * 10_000 + 1e-9) / 10_000;
+    expect(sent[0]!.args.quantity).toBe(g);
+    expect(String(g).split(".")[1]!.length).toBeLessThanOrEqual(4);
+    const brent = { ...gold, quantity: 2000, asset: "xyz:BRENTOIL", entry_price: 63.8, stop: 63.2, take_profit: 65.6, level: 63.8, confidence: { ...gold.confidence, narrative: "NARRATIVE: oil - opec cut talk - fading" } };
+    await open({ mid: 64 })(brent);
+    const b = Math.floor(marginQty(10_000, 0, 0.8, 10, 63.8, 2) * 0.8 * 100 + 1e-9) / 100;
+    expect(sent[1]!.args.quantity).toBe(b);
+    expect(String(b).split(".")[1]?.length ?? 0).toBeLessThanOrEqual(2);
+    expect(Number.isInteger(Math.round(b * 100 * 1e6) / 1e6)).toBe(true);
+  });
+
+  test("a gold entry cannot lean on an indices narrative or an indices event", async () => {
+    const gold = { asset: "xyz:GOLD", side: "long", quantity: 1, entry_price: 3990, stop: 3930, take_profit: 4170, level: 3992, level_source: "thesis", confidence: { ...order.confidence }, reason: "t" }; // the quote is the indices line
+    await expect(open({ mid: 4000, cfg: { minConfidence: 4 } })(gold)).rejects.toThrow(/narrative: NO \(the quote is not \(25\+ chars of\) a current gold NARRATIVE line/);
   });
 
   test("an allowed size under one tick refuses the entry", async () => {

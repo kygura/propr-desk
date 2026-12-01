@@ -242,7 +242,7 @@ test("a desk from before the newer settings existed still configures the agent (
   await ctl.start();
   expect(ctl.cfg.movePct).toBe(1);
   expect(ctl.cfg.targetLeverage).toBe(DEFAULT_CONFIG.targetLeverage);
-  expect(ctl.cfg).toMatchObject({ aggressiveness: "high", newsEveryMinutes: 180, staleSetupHours: 12, maxEntryDistancePct: 0.6, dailyBudgetUsd: 10, maxQuietHours: 6, deciderModel: "claude-opus-5-5", deciderEffort: "medium", managerModel: "claude-sonnet-5-5", softPersist: 3, softCooldownMin: 120, maxEscalationsPerHour: 4, minRR: 2, maxNewEntriesPerDay: 3, minConfidence: 3, catalystHorizonH: 24, confidenceSize: { 3: 60, 4: 80, 5: 100 }, manualEntryRules: "strict" });
+  expect(ctl.cfg).toMatchObject({ aggressiveness: "high", newsEveryMinutes: 180, staleSetupHours: 12, maxEntryDistancePct: 0.6, dailyBudgetUsd: 10, maxQuietHours: 6, deciderModel: "claude-opus-5-5", deciderEffort: "medium", managerModel: "claude-sonnet-5-5", softPersist: 3, softCooldownMin: 120, maxEscalationsPerHour: 4, minRR: 2, maxNewEntriesPerDay: 3, minConfidence: 3, catalystHorizonH: 12, confidenceSize: { 3: 60, 4: 80, 5: 100 }, manualEntryRules: "strict" });
   config = { ...DEFAULT_CONFIG, targetLeverage: 12 };
   await ctl.beat({}, true);
   expect(ctl.cfg.targetLeverage).toBe(12);

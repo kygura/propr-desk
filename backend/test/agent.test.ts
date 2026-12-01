@@ -75,11 +75,14 @@ describe("heartbeat events and sessions", () => {
 describe("confidence settings and recorded entries", () => {
   test("defaults, bounds and the size map", async () => {
     const c = await login();
-    expect(DEFAULT_CONFIG).toMatchObject({ minConfidence: 3, catalystHorizonH: 24, confidenceSize: { 3: 60, 4: 80, 5: 100 }, manualEntryRules: "strict" });
+    expect(DEFAULT_CONFIG).toMatchObject({ minConfidence: 3, catalystHorizonH: 12, confidenceSize: { 3: 60, 4: 80, 5: 100 }, manualEntryRules: "strict" });
     const put = async (b: object) => (await call("PUT", "/agent/config", c, b)).status;
     expect([await put({ minConfidence: 1 }), await put({ minConfidence: 5 }), await put({ minConfidence: 0 }), await put({ minConfidence: 6 }), await put({ minConfidence: 2.5 })]).toEqual([200, 200, 400, 400, 400]);
     expect([await put({ catalystHorizonH: 1 }), await put({ catalystHorizonH: 72 }), await put({ catalystHorizonH: 73 })]).toEqual([200, 200, 400]);
     expect([await put({ confidenceSize: { 3: 50, 4: 70, 5: 90 } }), await put({ confidenceSize: { 3: 0, 4: 70, 5: 90 } }), await put({ confidenceSize: { 3: 50, 4: 70 } }), await put({ confidenceSize: { 3: 50, 4: 70, 5: 101 } })]).toEqual([200, 400, 400, 400]);
+    // a higher score never gets a smaller share
+    expect([await put({ confidenceSize: { 3: 60, 4: 60, 5: 60 } }), await put({ confidenceSize: { 3: 80, 4: 60, 5: 100 } }), await put({ confidenceSize: { 3: 60, 4: 100, 5: 80 } }), await put({ confidenceSize: { 3: 100, 4: 100, 5: 100 } })]).toEqual([200, 400, 400, 200]);
+    expect(await put({ confidenceSize: { 3: 50, 4: 70, 5: 90 } })).toBe(200);
     expect((await (await call("GET", "/agent", c)).json()).config.confidenceSize).toEqual({ 3: 50, 4: 70, 5: 90 });
     expect([await put({ manualEntryRules: "structural" }), await put({ manualEntryRules: "loose" })]).toEqual([200, 400]);
   });

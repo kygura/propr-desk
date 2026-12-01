@@ -130,11 +130,12 @@ export const configSchema = z.object({
   minRR: bounded("minRR"),
   maxNewEntriesPerDay: bounded("maxNewEntriesPerDay").int(),
   reentryCooldownMin: bounded("reentryCooldownMin").int(),
-  /** What POST /bracket (web and TUI orders) enforces: "strict" = limit-only, reward:risk, 4h-ATR stop floor, anti-chase; "structural" = only isolated, liquidation, margin, leverage and caps. The agent is always strict. */
+  /** What POST /bracket (web and TUI orders) enforces: "strict" = limit-only, reward:risk, 4h-ATR stop floor, anti-chase; "structural" = only isolated, liquidation, margin, leverage and caps. NEITHER applies the confidence score or its size cut: a manual order carries no evidence to score, so that gate (and the level, event, daily-entry and re-entry rules) is the agent's alone. The agent is always strict. */
   manualEntryRules: z.enum(["strict", "structural"]),
   minConfidence: bounded("minConfidence").int(),
   catalystHorizonH: bounded("catalystHorizonH"),
-  confidenceSize: z.object({ 3: z.number().min(1).max(100), 4: z.number().min(1).max(100), 5: z.number().min(1).max(100) }),
+  /** Share (%) of the margin-allowed size at confidence 3, 4 and 5: a higher score never gets less. */
+  confidenceSize: z.object({ 3: z.number().min(1).max(100), 4: z.number().min(1).max(100), 5: z.number().min(1).max(100) }).refine((s) => s[3] <= s[4] && s[4] <= s[5], { message: "confidenceSize must not decrease with the score (3 <= 4 <= 5)" }),
 });
 /** PUT body: any subset of the settings. tickNowAt is only set by POST /agent/tick-now. */
 export const configPatchSchema = configSchema.partial().strict().refine((p) => Object.keys(p).length > 0, { message: "no settings given" });

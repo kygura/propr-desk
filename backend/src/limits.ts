@@ -23,7 +23,7 @@ export const CONFIG_BOUNDS = {
   maxNewEntriesPerDay: { min: 1, max: 20, def: 3 }, // entry orders placed per UTC day
   reentryCooldownMin: { min: 10, max: 1440, def: 120 }, // quiet time on an asset after a stop-out
   minConfidence: { min: 1, max: 5, def: 3 }, // confidence score (0-5) an entry needs
-  catalystHorizonH: { min: 1, max: 72, def: 24 }, // an event or session window within this many hours gives the catalyst point
+  catalystHorizonH: { min: 1, max: 72, def: 12 }, // an event or session window within this many hours gives the catalyst point
   targetLeverage: { min: 1, max: 40, def: 40 }, // the leverage the agent aims for; the competition cap is 40x
 } as const;
 /** The highest leverage of any market (each asset has its own, lower or equal, cap in assets.ts). Propr's public /leverage-limits/effective says 10x but the competition account runs 40x, so this is ours; Propr stays the authority. */
