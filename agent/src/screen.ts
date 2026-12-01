@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { State } from "../../client/src/index.js";
-import { labelOf as label } from "../../backend/src/assets.js";
+import { idOf, labelOf as label } from "../../backend/src/assets.js";
 import type { Mode } from "./budget.js";
 import { isBigMove } from "./context.js";
 import { classifyWake } from "./wake.js";
@@ -11,21 +11,21 @@ type Book = Pick<State, "positions" | "orders" | "mids">;
 const pctFrom = (px: number, mid: number) => (Math.abs(px - mid) / mid) * 100;
 
 /** Protective stops within STOP_NEAR_PCT of the price on an asset with an open position. */
-export function stopsNear(s: Book): { orderId: string; trigger: number; text: string }[] {
+export function stopsNear(s: Book): { orderId: string; asset: string; trigger: number; text: string }[] {
   return s.orders.flatMap((o) => {
     const mid = s.mids[o.asset], trigger = Number(o.triggerPrice);
     if (!/stop/.test(o.type) || !(trigger > 0) || !mid || !s.positions.some((p) => p.asset === o.asset)) return [];
     const pct = pctFrom(trigger, mid);
-    return pct <= STOP_NEAR_PCT ? [{ orderId: o.orderId, trigger, text: `${label(o.asset)} stop ${trigger} is ${pct.toFixed(2)}% from price` }] : [];
+    return pct <= STOP_NEAR_PCT ? [{ orderId: o.orderId, asset: o.asset, trigger, text: `${label(o.asset)} stop ${trigger} is ${pct.toFixed(2)}% from price` }] : [];
   });
 }
 
 /** Working non-stop orders (entries, take-profits) whose level is within `nearPct` of the price: "order level touched". */
-export function levelsNear(s: Book, nearPct: number): { key: string; text: string }[] {
+export function levelsNear(s: Book, nearPct: number): { key: string; asset: string; text: string }[] {
   return s.orders.flatMap((o) => {
     const mid = s.mids[o.asset], px = Number(o.price ?? o.triggerPrice);
     if (/stop/.test(o.type) || !(px > 0) || !mid || pctFrom(px, mid) > nearPct) return [];
-    return [{ key: `level:${o.asset}:${px}`, text: `${label(o.asset)} price ${mid} is within ${nearPct}% of the ${o.type} level ${px}` }];
+    return [{ key: `level:${o.asset}:${px}`, asset: o.asset, text: `${label(o.asset)} price ${mid} is within ${nearPct}% of the ${o.type} level ${px}` }];
   });
 }
 
@@ -33,14 +33,17 @@ export function levelsNear(s: Book, nearPct: number): { key: string; text: strin
  * HARD triggers go to the senior decider at once: a position that opened, changed or closed, a manual tick, a narrative flip, a move of 0.8% or more.
  * SOFT ones (a stop or order level near price, a stale entry, a smaller move, the quiet backstop) are debounced by their key and go to the manager.
  */
-export type TriggerKind = "fill-open-close" | "fill-change" | "event" | "session" | "flip" | "manual" | "bigmove" | "first" | "stop" | "level" | "stale" | "move" | "quiet";
-export interface Trigger { tier: "hard" | "soft"; kind: TriggerKind; key: string; reason: string }
+export type TriggerKind = "fill-open-close" | "fill-change" | "event" | "session" | "flip" | "manual" | "bigmove" | "first" | "stop" | "level" | "stale" | "move" | "quiet" | "approach";
+/** `to: "manager"`: a hard trigger that starts with the manager (which can still hand over) instead of the senior. `asset`: the market it is about (soft triggers of a quiet market are dropped). */
+export interface Trigger { tier: "hard" | "soft"; kind: TriggerKind; key: string; reason: string; asset?: string; to?: "manager" }
 
 export interface TriggerIn {
-  wake: string; mode: Mode; state?: Book; stale: { orderId: string; text: string }[];
+  wake: string; mode: Mode; state?: Book; stale: { orderId: string; asset?: string; text: string }[];
   lastEscalationAt: number | null; now: number; maxQuietHours: number; nearPct: number;
   /** A narrative flip found by the news digest ("narrative flip: gold"): one shot. */
   flip?: string | null;
+  /** Assets in the quiet regime: their soft triggers and approach wakes are not escalated (the screener still sees the wake). */
+  quiet?: ReadonlySet<string>;
 }
 /**
  * Everything that wants the LLM this wake-up. Exhausted budget: nothing. From 80% only a fill (position opened / changed / closed) counts, soft
@@ -59,14 +62,16 @@ export function triggers(i: TriggerIn): Trigger[] {
   if (big) out.push({ tier: "hard", kind: "bigmove", key: `bigmove:${i.wake}`, reason: `big move: ${i.wake}` });
   if (i.lastEscalationAt === null) out.push({ tier: "hard", kind: "first", key: "first", reason: "no escalation yet" });
   if (i.state) {
-    for (const s of stopsNear(i.state)) out.push({ tier: "soft", kind: "stop", key: `stop:${s.orderId}:${s.trigger}`, reason: s.text });
-    for (const l of levelsNear(i.state, i.nearPct)) out.push({ tier: "soft", kind: "level", key: l.key, reason: l.text });
+    for (const s of stopsNear(i.state)) out.push({ tier: "soft", kind: "stop", key: `stop:${s.orderId}:${s.trigger}`, reason: s.text, asset: s.asset });
+    for (const l of levelsNear(i.state, i.nearPct)) out.push({ tier: "soft", kind: "level", key: l.key, reason: l.text, asset: l.asset });
   }
-  for (const o of i.stale) out.push({ tier: "soft", kind: "stale", key: `stale:${o.orderId}`, reason: o.text });
+  for (const o of i.stale) out.push({ tier: "soft", kind: "stale", key: `stale:${o.orderId}`, reason: o.text, asset: o.asset });
   const move = !big && wakes.find((w) => w.kind === "move");
-  if (move) out.push({ tier: "soft", kind: "move", key: `move:${move.label}`, reason: move.text });
+  if (move) out.push({ tier: "soft", kind: "move", key: `move:${move.label}`, reason: move.text, asset: idOf(move.label!) });
+  // Approach to a key level: active market = hard (a level with an order or stop on it goes to the senior, a thesis level to the manager); quiet = screener only.
+  for (const w of wakes) if (w.kind === "approach" && !i.quiet?.has(idOf(w.label!))) out.push({ tier: "hard", kind: "approach", key: `approach:${w.text}`, reason: w.text, asset: idOf(w.label!), ...(w.level === "thesis" && { to: "manager" as const }) });
   if (i.lastEscalationAt !== null && i.now - i.lastEscalationAt >= i.maxQuietHours * HOUR) out.push({ tier: "soft", kind: "quiet", key: "quiet", reason: `quiet for ${i.maxQuietHours}h` });
-  return out;
+  return out.filter((t) => t.tier === "hard" || !t.asset || !i.quiet?.has(t.asset));
 }
 
 export interface SnapshotIn {
@@ -74,6 +79,8 @@ export interface SnapshotIn {
   thesis: string; lastDecision: string; news: string | null; sinceEscalationMin: number | null; aggressiveness: string;
   /** Soft triggers that are active but still debouncing ("watching: ..."), and armed breakevens: facts for the screener, not yet a reason to wake the LLM. */
   watch?: string[]; breakevens?: string[];
+  /** Levels in reach this session (code-computed), added to session / event plan wakes. */
+  reach?: string | null;
   /** Scheduled catalysts coming up ("event: ..."). */
   upcoming?: string[];
 }
@@ -93,7 +100,7 @@ export function buildSnapshot(i: SnapshotIn): string {
     `bal ${a.balance} upnl ${a.totalUnrealizedPnl} avail ${a.availableBalance} margin ${a.totalInitialMargin} | mids ${Object.entries(s.mids).map(([k, v]) => `${label(k)} ${v}`).join(" ")}`,
     ...(pos.length ? pos : ["no positions"]), ...(ord.length ? ord : ["no working orders"]),
     ...i.candles.map((c) => cut(c, 200)), ...i.stale.slice(0, 3).map((x) => cut(x, 200)),
-    ...(i.watch ?? []).slice(0, 4).map((x) => cut(`watching: ${x}`, 160)), ...(i.breakevens ?? []).slice(0, 3).map((x) => cut(x, 160)), ...(i.upcoming ?? []).slice(0, 4).map((x) => cut(x, 160)),
+    ...(i.watch ?? []).slice(0, 4).map((x) => cut(`watching: ${x}`, 160)), ...(i.breakevens ?? []).slice(0, 3).map((x) => cut(x, 160)), ...(i.upcoming ?? []).slice(0, 4).map((x) => cut(x, 160)), ...(i.reach ? [cut(i.reach, 700)] : []),
     `thesis: ${cut(i.thesis.replace(/\s+/g, " "), 600)}`,
     `last decision: ${cut(i.lastDecision.replace(/\s+/g, " "), 200)}`,
     `news: ${i.news ? cut(i.news, 1000) : "none yet"}`,

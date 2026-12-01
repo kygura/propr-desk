@@ -42,6 +42,11 @@ const wireConfig = agentConfigSchema.extend({
   minConfidence: shape.minConfidence.default(CONFIG_BOUNDS.minConfidence.def),
   catalystHorizonH: shape.catalystHorizonH.default(CONFIG_BOUNDS.catalystHorizonH.def),
   confidenceSize: shape.confidenceSize.default({ ...DEFAULT_CONFIG.confidenceSize }),
+  moveAtr: shape.moveAtr.default(CONFIG_BOUNDS.moveAtr.def),
+  approachAtr: shape.approachAtr.default(CONFIG_BOUNDS.approachAtr.def),
+  activeTickSeconds: shape.activeTickSeconds.default(CONFIG_BOUNDS.activeTickSeconds.def),
+  quietTickSeconds: shape.quietTickSeconds.default(CONFIG_BOUNDS.quietTickSeconds.def),
+  quietEntries: shape.quietEntries.default(DEFAULT_CONFIG.quietEntries),
 });
 const replySchema = z.object({ config: wireConfig, conflict: z.boolean().optional() });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -58,6 +63,8 @@ export interface ControlOptions {
   events?: () => { at: string; name: string; markets: string }[];
   /** The next session windows (US open, London open ...), same shape. */
   sessions?: () => { at: string; name: string; markets: string }[];
+  /** Activity regime per asset group, one short line. */
+  regime?: () => string;
   /** The last entries placed (score and factors), for the Agent tab. */
   recentEntries?: () => EntryRecord[];
   startTries?: number; // first-heartbeat attempts at startup (default 12 x 5s, about a minute)
@@ -84,7 +91,7 @@ export function createControl(desk: Pick<DeskClient, "agentHeartbeat">, envDry: 
 
   async function send(extra?: Partial<Heartbeat>): Promise<boolean> {
     lastBeat = Date.now();
-    const body = { at: new Date().toISOString(), host: host(), version: pkg.version, ...(opts.budget && { budget: opts.budget() }), ...(opts.events && { events: opts.events() }), ...(opts.sessions && { sessions: opts.sessions() }), ...(opts.recentEntries && { recentEntries: opts.recentEntries() }), ...(stateIssues() && { degraded: stateIssues() }), ...(extra ?? pending) } as Heartbeat;
+    const body = { at: new Date().toISOString(), host: host(), version: pkg.version, ...(opts.budget && { budget: opts.budget() }), ...(opts.events && { events: opts.events() }), ...(opts.sessions && { sessions: opts.sessions() }), ...(opts.regime && { regime: opts.regime() }), ...(opts.recentEntries && { recentEntries: opts.recentEntries() }), ...(stateIssues() && { degraded: stateIssues() }), ...(extra ?? pending) } as Heartbeat;
     try {
       const reply = replySchema.safeParse(await desk.agentHeartbeat(body));
       if (!reply.success) throw new Error("unexpected heartbeat reply");

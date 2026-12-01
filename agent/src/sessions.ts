@@ -14,14 +14,16 @@ export interface SessionWindow {
   /** Minutes before the window to wake and plan (null = no pre-window wake), and minutes after it to wake and react. */
   pre: number | null;
   post: number | null;
+  /** Minutes after the window the markets stay active (regime.ts); defaults to `post`. The active period starts `pre` minutes before it. */
+  active?: number;
 }
 
 /** The session windows, in one place. Times are local to their exchange, so the UTC moment follows daylight saving by itself. */
 export const SESSIONS: SessionWindow[] = [
-  { id: "tokyo-open", name: "Tokyo open", tz: "Asia/Tokyo", time: "09:00", markets: ["xyz:SP500", "xyz:XYZ100"], pre: 90, post: 10 },
-  { id: "london-open", name: "London open", tz: "Europe/London", time: "08:00", pre: 90, post: 10 },
-  { id: "us-open", name: "US cash open", tz: "America/New_York", time: "09:30", pre: 90, post: 10 },
-  { id: "nymex-settle", name: "NYMEX crude settlement", tz: "America/New_York", time: "14:30", markets: ["xyz:CL", "xyz:BRENTOIL"], pre: 90, post: 10 },
+  { id: "tokyo-open", name: "Tokyo open", tz: "Asia/Tokyo", time: "09:00", markets: ["xyz:SP500", "xyz:XYZ100"], pre: 90, post: 10, active: 60 },
+  { id: "london-open", name: "London open", tz: "Europe/London", time: "08:00", pre: 90, post: 10, active: 90 },
+  { id: "us-open", name: "US cash open", tz: "America/New_York", time: "09:30", pre: 90, post: 10, active: 390 },
+  { id: "nymex-settle", name: "NYMEX crude settlement", tz: "America/New_York", time: "14:30", markets: ["xyz:CL", "xyz:BRENTOIL"], pre: 90, post: 10, active: 15 },
   { id: "us-moc", name: "US MOC imbalance window", tz: "America/New_York", time: "15:50", pre: 20, post: null },
   { id: "us-close", name: "US cash close", tz: "America/New_York", time: "16:00", pre: 90, post: 10 },
 ];

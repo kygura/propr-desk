@@ -8,6 +8,8 @@ import { factorsLine, FACTORS, marginQty, scoreEntry, scoreTag, sizeFraction, ty
 import { breakevenError, currentStop, planFromOrder, planFromPosition, type BreakevenStore } from "./breakeven.js";
 import { BLACKOUT_AFTER_MIN, BLACKOUT_BEFORE_MIN, eventForAsset, type EventRec } from "./events.js";
 import { candleLines, fetchCandles } from "./context.js";
+import type { Regime } from "./regime.js";
+import { planTune, tuneSchema, TUNE_KEYS, TUNES_PER_DAY, type TuneCfg } from "./tune.js";
 import { MAX_LEVERAGE } from "../../backend/src/limits.js";
 import { bracketError, capError, exposureUsd, leverageError, leverageGuardError, qtyError, triggerError, type EntryRecord } from "../../backend/src/schema.js";
 import { leverageOk, type DeskClient, type LeverageEntry, type MutationResult, type State } from "../../client/src/index.js";
@@ -18,7 +20,9 @@ export const MAX_ENTRY_NOTIONAL = 600_000; // per new entry
 
 /** What the entry rules need from the outside: the live settings, candles, the event blackout and the day's entry / stop-out record. Unset = the rules are not applied (tests). */
 export interface EntryRules {
-  cfg: () => { minEntryOffsetPct: number; levelTolerancePct: number; minStopAtr: number; minRR: number; maxNewEntriesPerDay: number; reentryCooldownMin: number; minConfidence: number; catalystHorizonH: number; confidenceSize: { 3: number; 4: number; 5: number } };
+  cfg: () => { minEntryOffsetPct: number; levelTolerancePct: number; minStopAtr: number; minRR: number; maxNewEntriesPerDay: number; reentryCooldownMin: number; minConfidence: number; catalystHorizonH: number; confidenceSize: { 3: number; 4: number; 5: number }; quietEntries?: boolean };
+  /** The asset's activity regime now. Unset = no regime rule (tests). */
+  regime?: (asset: AssetId) => Regime;
   candles?: (asset: string, interval: string, hours: number) => Promise<Candle[]>;
   now?: () => number;
   blackout: () => { name: string } | null;
@@ -46,6 +50,8 @@ export interface Ctx {
   /** Where breakeven plans live (the wake loop acts on them). Unset = the breakeven options are refused. */
   breakeven?: BreakevenStore;
   rules?: EntryRules;
+  /** Self-tuning of the wake settings (tune_wakes). Unset = the tool does not exist. */
+  tune?: { cfg: () => TuneCfg; anyActive: () => boolean; used: () => number; reserve: () => boolean; release: () => void; apply: (patch: Partial<TuneCfg>) => Promise<void> };
   /** A desk state fetched at the start of the tick: the first get_state reuses it (briefly, and never after a mutation). */
   seed?: State;
 }
@@ -70,6 +76,7 @@ interface Verified { now: number; closed4h: Candle[]; closed1d: Candle[]; thesis
 /** The entry rules that need more than the order itself: the event blackout, the daily and re-entry limits, and (shared with the server) the limit / RR / ATR / extreme guard, then the level anchor. */
 async function checkEntryRules(r: EntryRules, thesisFile: string, a: { asset: string; side: "long" | "short"; stop: number; take_profit: number; entry_price?: number; level?: number; level_source?: LevelSource }, mid: number): Promise<Verified> {
   const c = r.cfg(), now = r.now?.() ?? Date.now(), id = a.asset as AssetId;
+  if (!c.quietEntries && r.regime?.(id) === "quiet") throw new Error(`${ASSETS[id].label} is in a quiet regime (no session window or scheduled event for it from 90 minutes before to its end): new entries are blocked there; manage existing positions, or place the limit at the next session's T-90 plan wake`);
   const ev = r.blackout();
   if (ev) throw new Error(`no new entries from ${BLACKOUT_BEFORE_MIN} minutes before to ${BLACKOUT_AFTER_MIN} minutes after ${ev.name}`);
   if (r.entriesToday() >= c.maxNewEntriesPerDay) throw new Error(`already ${r.entriesToday()} new entries today (max ${c.maxNewEntriesPerDay}): wait for tomorrow's UTC day`);
@@ -125,7 +132,7 @@ const mid = (s: State, a: string): number => {
 const summary = (r: MutationResult) =>
   JSON.stringify({ ok: r.ok, orderIds: r.orderIds, cancelled: r.cancelled, failed: r.failed, warning: r.warning });
 
-export function makeTools({ client, dry, paused, journal, thesisFile, seed, target, breakeven, rules }: Ctx): ToolSpec[] {
+export function makeTools({ client, dry, paused, journal, thesisFile, seed, target, breakeven, rules, tune }: Ctx): ToolSpec[] {
   const seededAt = Date.now();
   const takeSeed = () => { const s = seed && Date.now() - seededAt < SEED_MS ? seed : undefined; seed = undefined; return s; };
   // get_state shows leverage from a per-tick cache (makeTools runs per tick); open_bracket never trusts it and re-reads right before its guard.
@@ -392,6 +399,20 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, targ
         return "ok";
       },
     },
+    ...(tune ? [{
+      name: "tune_wakes",
+      description: `Fine-tune how easily the agent is woken (during an active session or event only, at most ${TUNES_PER_DAY} calls per UTC day, each setting hard-bounded). Settable: ${TUNE_KEYS.join(", ")}. Raise thresholds when wakes are noise, lower them when moves or level approaches were missed. It cannot touch risk, entry, budget, leverage or model settings.`,
+      inputSchema: tuneSchema.strict(),
+      run: async (a: unknown) => {
+        if (paused()) { journal("PAUSED, not tuned"); return "PAUSED: the operator paused the agent, nothing was changed."; }
+        const { patch, line } = planTune(a, tune.cfg(), { usedToday: tune.used(), anyActive: tune.anyActive() });
+        if (dry()) { journal(`DRY would tune wakes: ${line}`); return `DRY_RUN: not applied. ${line}`; }
+        if (!tune.reserve()) throw new Error(`already tuned ${TUNES_PER_DAY} times today (max ${TUNES_PER_DAY} per UTC day)`);
+        try { await tune.apply(patch); } catch (e) { tune.release(); throw new Error(`could not save the settings: ${(e as Error).message}`); }
+        journal(`TUNE WAKES: ${line}`);
+        return `ok: ${line}`;
+      },
+    }] : []),
     {
       name: "write_journal",
       description: "Append your one-line tick summary (thesis status, what you did or why you held) to the journal.",

@@ -47,9 +47,10 @@ export function mergeEvents(known: EventRec[], parsed: ParsedEvent[], now: numbe
 
 /** An event that can anchor an "event" level for `asset`: within the next 72h or the last 2h, and about the asset's group (or all markets). */
 export function eventForAsset(events: EventRec[], asset: AssetId, now: number): EventRec | null {
-  const group = ASSETS[asset].group;
-  return events.find((e) => e.t >= now - 2 * H && e.t <= now + HORIZON_H * H && (/\ball\b/i.test(e.markets) || e.markets.toLowerCase().includes(group))) ?? null;
+  return events.find((e) => e.t >= now - 2 * H && e.t <= now + HORIZON_H * H && eventMatches(e, asset)) ?? null;
 }
+/** The event is about the asset's group (or all markets). */
+export const eventMatches = (e: Pick<EventRec, "markets">, asset: AssetId) => /\ball\b/i.test(e.markets) || e.markets.toLowerCase().includes(ASSETS[asset].group);
 
 export interface DueEvent { event: EventRec; phase: "pre" | "post"; reason: string }
 

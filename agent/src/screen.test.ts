@@ -2,6 +2,8 @@ import { expect, test } from "bun:test";
 import type { State } from "../../client/src/index";
 import { summarizeAsset, summarizeCandles, type Candle } from "./context";
 import { ASSET_IDS } from "../../backend/src/assets";
+import { decide } from "./decide";
+import { createSoftGate } from "./soft";
 import { buildSnapshot, estTokens, parseScreen, stopsNear, triggers } from "./screen";
 
 const NOW = Date.UTC(2026, 11, 2, 12);
@@ -33,7 +35,7 @@ test("HARD: position opened / changed / closed, manual tick, narrative flip, a m
 
 test("SOFT: a stop near price, an order level touched, a stale entry, a smaller move, the quiet backstop", () => {
   const s = triggers({ ...base, state: near });
-  expect(s).toEqual([{ tier: "soft", kind: "stop", key: "stop:urn:prp-order:s1:6985", reason: expect.stringContaining("SP500 stop 6985") }]);
+  expect(s).toEqual([{ tier: "soft", kind: "stop", key: "stop:urn:prp-order:s1:6985", asset: "xyz:SP500", reason: expect.stringContaining("SP500 stop 6985") }]);
   const entry = { ...stop("7005"), orderId: "e1", type: "limit", side: "buy", reduceOnly: false, price: "7005", triggerPrice: undefined }; // 0.07% away
   expect(triggers({ ...base, state: state({ orders: [entry] }) })[0]).toMatchObject({ tier: "soft", key: "level:xyz:SP500:7005" });
   expect(triggers({ ...base, stale: [{ orderId: "e9", text: "STALE" }] })[0]).toMatchObject({ tier: "soft", key: "stale:e9" });
@@ -125,4 +127,31 @@ test("watch and breakeven facts reach the snapshot", () => {
   });
   expect(s).toContain("watching: SP500 stop 6985 is 0.21% from price (1/3 wakes)");
   expect(s).toContain("breakeven armed: xyz:SP500 long at 7050");
+});
+
+test("approach wakes: a thesis level starts with the manager, an order or stop level with the senior, a quiet market only reaches the screener", () => {
+  const go = (wake: string, quiet?: Set<string>) => {
+    const t = triggers({ ...base, wake, quiet });
+    return { t, d: decide({ triggers: t, mode: "ok", escalationTimes: [], now: NOW, maxPerHour: 4, gate: createSoftGate().evaluate([], NOW, { softPersist: 3, softCooldownMin: 120 }) }) };
+  };
+  expect(go("SP500 7421 approaching thesis level 7425 (0.4 ATR)").d).toMatchObject({ tier: "manager" });
+  expect(go("SP500 7421 approaching order level 7425 (0.4 ATR)").d).toMatchObject({ tier: "senior" });
+  expect(go("SP500 7421 approaching stop level 7425 (0.4 ATR)").d).toMatchObject({ tier: "senior" });
+  const q = go("SP500 7421 approaching order level 7425 (0.4 ATR)", new Set(["xyz:SP500"]));
+  expect(q.t).toEqual([]);
+  expect(q.d).toMatchObject({ tier: null, needsScreen: true });
+});
+
+test("a quiet market drops its soft triggers (move, stop, level, stale) but not a fill or a big move", () => {
+  const quiet = new Set(["xyz:SP500"]);
+  expect(triggers({ ...base, wake: "SP500 +0.5% in 7m", quiet })).toEqual([]);
+  expect(triggers({ ...base, state: near, quiet })).toEqual([]);
+  expect(triggers({ ...base, stale: [{ orderId: "e9", asset: "xyz:SP500", text: "STALE" }], quiet })).toEqual([]);
+  expect(triggers({ ...base, wake: "NASDAQ +0.5% in 7m", quiet })).toHaveLength(1); // another market, not quiet
+  expect(tiers({ ...base, wake: "SP500 +0.9% in 7m", quiet })).toEqual(["hard:bigmove"]);
+  expect(tiers({ ...base, wake: "position opened: xyz:SP500 long - -> 1", quiet })).toEqual(["hard:fill"]);
+});
+
+test("plan wakes carry the levels-in-reach line", () => {
+  expect(buildSnapshot({ now: NOW, wake: "session T-90: US", state: state(), candles: [], stale: [], thesis: "t", lastDecision: "", news: null, sinceEscalationMin: 5, aggressiveness: "high", reach: "levels in reach this session: SP500 7025 thesis 0.4ATR above" })).toContain("levels in reach this session: SP500 7025");
 });

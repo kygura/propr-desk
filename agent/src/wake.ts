@@ -5,15 +5,39 @@ export type Mids = Record<string, number>;
 /** Open quantity per "asset side" key, e.g. "xyz:SP500 short" -> "66.435". */
 export type Positions = Record<string, string>;
 export interface Snap { at: number; mids: Mids; positions: Positions }
-export interface Level { asset: string; px: number }
-export interface WakeCfg { movePct: number; nearPct: number; minGapSec: number; tickSec: number }
+export type LevelKind = "order" | "stop" | "thesis";
+/** A price the agent cares about: a working order or trigger, a position's stop, or a level of the thesis table. */
+export interface Level { asset: string; px: number; kind?: LevelKind }
+export interface WakeCfg { movePct: number; nearPct: number; minGapSec: number; tickSec: number; /** 1h-ATR move multiple (movePct is the fallback without an ATR). */ moveAtr?: number; /** Wake when within this many 1h ATRs of a level, moving toward it. */ approachAtr?: number }
+/** Per-asset volatility and regime for the ATR triggers. `armed` holds the levels already announced (one wake per approach); it is mutated. */
+export interface WakeCtx { atr: Record<string, number | null | undefined>; quiet: ReadonlySet<string>; armed: Set<string> }
+/** In the quiet regime the move threshold is this many times higher. */
+export const QUIET_MULT = 2;
+/** A level re-arms once price is more than this many ATRs away. */
+export const REARM_ATR = 1;
 
 const MOVERS = ASSET_IDS;
 const short = labelOf;
 const pct = (a: number, b: number) => ((a - b) / b) * 100;
 
-/** Pure: why should we run a tick now? null = keep sleeping. `levels` are working-order prices / triggers. */
-export function wakeReason(cfg: WakeCfg, last: Snap, cur: Snap, levels: Level[]): string | null {
+/** Levels that price is closing in on (within `approachAtr` x ATR, nearer than at the last snapshot) and has not announced yet; announces them in `armed` and re-arms those more than REARM_ATR away. */
+export function approaching(levels: Level[], last: Mids, cur: Mids, ctx: WakeCtx, approachAtr: number): string[] {
+  const out: string[] = [];
+  for (const { asset, px, kind = "order" } of levels) {
+    const [from, to, a] = [last[asset], cur[asset], ctx.atr[asset]];
+    if (!to || !a) continue;
+    const key = `${asset}|${kind}|${px}`, d = Math.abs(to - px);
+    if (d > REARM_ATR * a) ctx.armed.delete(key);
+    else if (!ctx.armed.has(key) && d <= approachAtr * a && from && d < Math.abs(from - px)) {
+      ctx.armed.add(key);
+      out.push(`${short(asset)} ${to} approaching ${kind} level ${px} (${(d / a).toFixed(1)} ATR)`);
+    }
+  }
+  return out;
+}
+
+/** Pure but for `ctx.armed`: why should we run a tick now? null = keep sleeping. `levels` are working-order prices / triggers, position stops and thesis levels; without `ctx` only the percent rules apply. */
+export function wakeReason(cfg: WakeCfg, last: Snap, cur: Snap, levels: Level[], ctx?: WakeCtx): string | null {
   const mins = Math.round((cur.at - last.at) / 60_000);
   if (cur.at - last.at < cfg.minGapSec * 1000) return null;
   for (const k of new Set([...Object.keys(last.positions), ...Object.keys(cur.positions)])) {
@@ -23,26 +47,37 @@ export function wakeReason(cfg: WakeCfg, last: Snap, cur: Snap, levels: Level[])
   for (const a of MOVERS) {
     const [from, to] = [last.mids[a], cur.mids[a]];
     if (!from || !to) continue;
-    const m = pct(to, from);
-    if (Math.abs(m) >= cfg.movePct) return `${short(a)} ${m > 0 ? "+" : ""}${m.toFixed(2)}% in ${mins}m`;
+    const m = pct(to, from), mult = ctx?.quiet.has(a) ? QUIET_MULT : 1, atr = ctx?.atr[a];
+    const moved = `${short(a)} ${m > 0 ? "+" : ""}${m.toFixed(2)}%`;
+    if (cfg.moveAtr && atr) {
+      const n = Math.abs(to - from) / atr;
+      if (n >= cfg.moveAtr * mult) return `${moved} (${n.toFixed(1)} ATR) in ${mins}m`;
+    } else if (Math.abs(m) >= cfg.movePct * mult) return `${moved} in ${mins}m`;
   }
-  for (const { asset, px } of levels) {
+  for (const { asset, px, kind } of levels) {
+    if (kind === "thesis") continue; // thesis levels only wake on an approach
     const [from, to] = [last.mids[asset], cur.mids[asset]];
     if (!to) continue;
     // Only on entering the zone: price already hovering there at the last tick must not re-wake every min gap.
     if (Math.abs(pct(to, px)) <= cfg.nearPct && !(from && Math.abs(pct(from, px)) <= cfg.nearPct)) return `${short(asset)} ${to} within ${cfg.nearPct}% of order level ${px}`;
   }
+  if (ctx && cfg.approachAtr) {
+    const hits = approaching(levels, last.mids, cur.mids, ctx, cfg.approachAtr);
+    if (hits.length) return hits.join(" | ");
+  }
   return cur.at - last.at >= cfg.tickSec * 1000 ? "scheduled" : null;
 }
 
-export type WakeKind = "scheduled" | "startup" | "manual" | "position-open-close" | "position-change" | "event" | "session" | "move" | "level" | "other";
-export interface WakeInfo { kind: WakeKind; /** the move in percent, for kind "move" */ pct?: number; /** the market named, for kind "move" */ label?: string; text: string }
+export type WakeKind = "scheduled" | "startup" | "manual" | "position-open-close" | "position-change" | "event" | "session" | "move" | "level" | "approach" | "other";
+export interface WakeInfo { kind: WakeKind; /** the move in percent, for kind "move" */ pct?: number; /** the market named, for kind "move" and "approach" */ label?: string; /** the kind of level, for kind "approach" */ level?: LevelKind; text: string }
 
 /** The one place that reads a wake reason back (it is the inverse of wakeReason and the event / session wakes): a wake may join several moments with " | ". */
 export function classifyWake(wake: string): WakeInfo[] {
   return wake.split(" | ").map((text) => {
-    const move = text.match(/^(\S+) ([+-]?\d+(?:\.\d+)?)% in \d+m$/);
+    const move = text.match(/^(\S+) ([+-]?\d+(?:\.\d+)?)%(?: \(\d+(?:\.\d+)? ATR\))? in \d+m$/);
     if (move) return { kind: "move", pct: Number(move[2]), label: move[1], text };
+    const near = text.match(/^(\S+) \S+ approaching (order|stop|thesis) level /);
+    if (near) return { kind: "approach", label: near[1], level: near[2] as LevelKind, text };
     if (/^position (opened|closed)/.test(text)) return { kind: "position-open-close", text };
     if (/^position /.test(text)) return { kind: "position-change", text };
     if (/^event T[-+]\d+:/.test(text)) return { kind: "event", text };
@@ -71,6 +106,10 @@ export async function fetchDesk(desk: DeskClient): Promise<{ positions: Position
     positions: Object.fromEntries(s.positions.map((p) => [`${p.asset} ${p.positionSide}`, p.quantity])),
     full: s.positions,
     orders: s.orders,
-    levels: s.orders.flatMap((o) => [o.price, o.triggerPrice].filter(Boolean).map((px) => ({ asset: o.asset, px: Number(px) }))),
+    levels: levelsOf(s.orders),
   };
 }
+
+/** The prices of working orders and triggers; stops are marked, so an approach to one is told apart. */
+export const levelsOf = (orders: State["orders"]): Level[] =>
+  orders.flatMap((o) => [o.price, o.triggerPrice].filter(Boolean).map((px) => ({ asset: o.asset, px: Number(px), kind: (/stop/.test(o.type) ? "stop" : "order") as LevelKind })));

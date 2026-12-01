@@ -1,0 +1,29 @@
+import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { labelOf } from "../../backend/src/assets";
+import { levelsInReach, reachAtr, thesisLevels } from "./levels";
+
+test("the PLAYBOOK Levels table maps its columns to assets, ranges give both edges", () => {
+  const lv = thesisLevels(readFileSync(new URL("../../PLAYBOOK.md", import.meta.url), "utf8"));
+  const sp = lv.filter((l) => l.asset === "xyz:SP500").map((l) => l.px), nq = lv.filter((l) => l.asset === "xyz:XYZ100").map((l) => l.px);
+  expect(sp).toEqual(expect.arrayContaining([7650, 7487, 7398, 7437, 7359, 7269, 6888]));
+  expect(nq).toEqual(expect.arrayContaining([28586, 27350, 27530, 24926]));
+  expect(lv.every((l) => l.kind === "thesis")).toBe(true);
+  expect(lv.some((l) => l.px === 61.8 || l.px === 78.6 || l.px === 50)).toBe(false); // row labels are not levels
+});
+
+test("thousands commas, other header names, and unparseable cells are handled", () => {
+  const t = "## Levels\n| | NASDAQ | GOLD | Notes |\n|-|-|-|-|\n| shelf | 27,350-27,530 | tbd | 9999 |\n| x | n/a | ~4,010 (approx) | |\n\n| 1 | 2 |\n";
+  expect(thesisLevels(t).map((l) => `${labelOf(l.asset)} ${l.px}`)).toEqual(["NASDAQ 27350", "NASDAQ 27530", "GOLD 4010"]);
+  expect(thesisLevels("no table here")).toEqual([]);
+});
+
+test("levels in reach: within 2 x sqrt(2h) ATRs, nearest first, with the order flag", () => {
+  const lv = [{ asset: "xyz:SP500", px: 7030, kind: "thesis" as const }, { asset: "xyz:SP500", px: 7028, kind: "order" as const }, { asset: "xyz:SP500", px: 7100, kind: "thesis" as const }, { asset: "xyz:SP500", px: 6990, kind: "thesis" as const }];
+  const line = levelsInReach(lv, { "xyz:SP500": 7000 }, { "xyz:SP500": 10 }, labelOf)!;
+  expect(reachAtr()).toBeCloseTo(2.83, 2);
+  expect(line).toContain("SP500 6990 thesis 1.0ATR below; SP500 7028 order 2.8ATR above");
+  expect(line).not.toContain("7100"); // 10 ATR away
+  expect(line).not.toContain("7030"); // 3.0 ATR is beyond the reach of 2.83
+  expect(levelsInReach(lv, { "xyz:SP500": 7000 }, {}, labelOf)).toBeNull(); // no ATR: nothing computed
+});

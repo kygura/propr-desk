@@ -9,7 +9,8 @@ import { Badge, Button, DataTable, EmptyBlock, ErrorBlock, NoteBlock, Panel, Sta
 
 const KEYS = Object.keys(CONFIG_BOUNDS) as (keyof typeof CONFIG_BOUNDS)[];
 const LABELS: Record<(typeof KEYS)[number], string> = {
-  tickSeconds: "Tick every (s)", movePct: "Wake on move (%)", nearPct: "Wake near level (%)", minGapSeconds: "Min gap (s)", pollSeconds: "Poll every (s)", targetLeverage: "Target leverage (x)",
+  tickSeconds: "Tick every (s, fallback)", movePct: "Wake on move (%, no-ATR fallback)", nearPct: "Wake near level (%)",
+  moveAtr: "Wake on move (x 1h ATR)", approachAtr: "Wake on level approach (x 1h ATR)", activeTickSeconds: "Tick every, active regime (s)", quietTickSeconds: "Tick every, quiet regime (s)", minGapSeconds: "Min gap (s)", pollSeconds: "Poll every (s)", targetLeverage: "Target leverage (x)",
   newsEveryMinutes: "News search every (min)", staleSetupHours: "Stale entry after (h)", maxEntryDistancePct: "Max entry distance (%)",
   dailyBudgetUsd: "Daily LLM budget ($)", maxQuietHours: "Max quiet hours",
   minEntryOffsetPct: "Min entry offset from mid (%)", levelTolerancePct: "Level tolerance (%)", minStopAtr: "Min stop (x 4h ATR)", minRR: "Min reward:risk",
@@ -93,6 +94,7 @@ export function AgentTab({ onUnauthorized, levs, orders }: { onUnauthorized: () 
                 {config.dryRun && <Badge tone="gray">dry-run</Badge>}
               </span>
             </Stat>
+            <Stat label="Regime">{status?.regime ?? "-"}</Stat>
           </div>
           {status?.conflict && !stale && (
             <ErrorBlock message={`Two agents are running (${status.conflict.hosts.join(" and ")}, since ${when(status.conflict.since)}). Both pause themselves. Stop one, then restart the other.`} />
@@ -166,12 +168,13 @@ function Thresholds({ config, levs, save }: { config: AgentConfig; levs: Leverag
   const picks = (c: AgentConfig) => ({ aggressiveness: c.aggressiveness, deciderModel: c.deciderModel, deciderEffort: c.deciderEffort, managerModel: c.managerModel, manualEntryRules: c.manualEntryRules });
   const [pick, setPick] = useState(picks(config));
   const [size, setSize] = useState(config.confidenceSize); // % of the margin-allowed size at confidence 3, 4, 5
+  const [quietEntries, setQuietEntries] = useState(config.quietEntries);
   const [dirty, setDirty] = useState(false);
-  useEffect(() => { if (!dirty) { setF(from(config)); setPick(picks(config)); setSize(config.confidenceSize); } }, [config, dirty]);
+  useEffect(() => { if (!dirty) { setF(from(config)); setPick(picks(config)); setSize(config.confidenceSize); setQuietEntries(config.quietEntries); } }, [config, dirty]);
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (await save({ ...Object.fromEntries(KEYS.map((k) => [k, Number(f[k])])), ...pick, confidenceSize: { 3: Number(size[3]), 4: Number(size[4]), 5: Number(size[5]) } })) setDirty(false);
+    if (await save({ ...Object.fromEntries(KEYS.map((k) => [k, Number(f[k])])), ...pick, quietEntries, confidenceSize: { 3: Number(size[3]), 4: Number(size[4]), 5: Number(size[5]) } })) setDirty(false);
   };
   return (
     <form onSubmit={submit} className="p-[var(--panel-pad)] flex flex-col gap-4">
@@ -189,6 +192,11 @@ function Thresholds({ config, levs, save }: { config: AgentConfig; levs: Leverag
               onChange={(e) => { setDirty(true); setF({ ...f, [k]: e.target.value }); }} />
           </label>
         ))}
+        <label className="field"><span className="label">New entries while a market is quiet</span>
+          <select value={String(quietEntries)} onChange={(e) => { setDirty(true); setQuietEntries(e.target.value === "true"); }}>
+            <option value="false">blocked</option><option value="true">allowed</option>
+          </select>
+        </label>
         {([3, 4, 5] as const).map((n) => (
           <label key={n} className="field"><span className="label">Size at confidence {n} (% of margin-allowed)</span>
             <input type="number" inputMode="decimal" step="any" min={1} max={100} value={size[n]} onChange={(e) => { setDirty(true); setSize({ ...size, [n]: e.target.value as unknown as number }); }} />

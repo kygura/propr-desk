@@ -368,6 +368,19 @@ describe("entry rules: limits at levels, with a real stop and a reason", () => {
   const short = { ...long, side: "short", entry_price: 7010, stop: 7070, take_profit: 6870, level: 7437, level_source: "thesis" };
   beforeEach(() => { entries = 0; stopout = null; blackout = null; events = []; released = 0; digest = null; logged = []; });
 
+  test("a quiet market blocks new entries unless quietEntries is on; an active one does not", async () => {
+    const quiet = (over: { quietEntries?: boolean }, regime: "quiet" | "active") => {
+      const t = makeTools({ client: fakeClient(), dry: () => false, paused: () => false, journal: () => {}, thesisFile: thesisPath,
+        rules: { cfg: () => ({ ...cfg, ...over }), regime: () => regime, candles: series(), now: () => NOW, blackout: () => null, events: () => [], entriesToday: () => 0, reserveEntry: () => true, releaseEntry: () => {}, lastStopoutAt: () => null, digest: () => null, logEntry: () => {} } }).find((x) => x.name === "open_bracket")!;
+      return t.run(long);
+    };
+    await expect(quiet({}, "quiet")).rejects.toThrow("SP500 is in a quiet regime");
+    expect(sent).toEqual([]);
+    await quiet({ quietEntries: true }, "quiet");
+    await quiet({}, "active");
+    expect(sent).toHaveLength(2);
+  });
+
   test("a limit at a thesis level passes, long and short, and counts as an entry", async () => {
     await open()(long);
     await open()({ ...long, side: "short", entry_price: 7437, level: 7437, stop: 7497, take_profit: 7317 });

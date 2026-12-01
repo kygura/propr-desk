@@ -4,7 +4,7 @@ import { classifyWake } from "./wake.js";
 import { atr } from "../../backend/src/guards.js";
 
 export { fetchCandles, type Candle } from "../../backend/src/candles.js";
-import type { Candle } from "../../backend/src/candles.js";
+import { closedOnly, fetchCandles, type Candle } from "../../backend/src/candles.js";
 export const INTERVALS = ["1h", "4h", "1d"] as const;
 const HOUR = 3_600_000;
 
@@ -48,6 +48,11 @@ export function summarizeAsset(asset: string, byInterval: Record<string, Candle[
   if (!ivs.length) return `${labelOf(asset)}: no candles`;
   const [, main] = ivs.find(([iv]) => iv === "1h") ?? ivs[0]!;
   return `${labelOf(asset)} ${px(main.last)} | day ${main.day} | 24h ${main.h24} | ${ivs.map(([iv, t]) => `${iv} ${t.trend} ${signedPct(t.dev)}${t.atrPct === null ? "" : ` atr ${t.atrPct.toFixed(2)}%`}`).join(" | ")}`;
+}
+
+/** The 1h ATR14 of an asset, from candles cached for 15 minutes (Hyperliquid candles are free). Null without enough candles or when the API is down. */
+export async function atr1h(asset: string, now = Date.now()): Promise<number | null> {
+  try { return atr(closedOnly(await fetchCandles(asset, "1h", 48, { cacheMs: 15 * 60_000, timeoutMs: 5_000 }), "1h", now)); } catch { return null; }
 }
 
 export const BIG_MOVE_PCT = 0.8;

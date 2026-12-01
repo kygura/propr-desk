@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { classifyWake, fetchDesk, fetchMids, wakeReason, type Snap, type WakeCfg } from "./wake";
+import { approaching, classifyWake, fetchDesk, fetchMids, wakeReason, type Snap, type WakeCfg, type WakeCtx } from "./wake";
 
 const cfg: WakeCfg = { movePct: 0.35, nearPct: 0.15, minGapSec: 180, tickSec: 1800 };
 const T0 = 1_000_000_000_000;
@@ -71,7 +71,7 @@ describe("pollers (mocked fetch)", () => {
       positions: { "xyz:SP500 short": "66.4" },
       full: [expect.objectContaining({ asset: "xyz:SP500", quantity: "66.4" })],
       orders: [{ asset: "xyz:SP500", price: "7424.9" }, { asset: "xyz:SP500", triggerPrice: "7506.5" }],
-      levels: [{ asset: "xyz:SP500", px: 7424.9 }, { asset: "xyz:SP500", px: 7506.5 }],
+      levels: [{ asset: "xyz:SP500", px: 7424.9, kind: "order" }, { asset: "xyz:SP500", px: 7506.5, kind: "order" }],
     });
   });
 });
@@ -101,5 +101,43 @@ describe("classifyWake: the one place a wake reason is read back", () => {
     expect(classifyWake(w!)[0]!.pct).toBeCloseTo(-1, 1);
     const pos = wakeReason(cfg2, snap(T0), snap(T0 + min(7), 7000, 27000, { "xyz:SP500 long": "1" }), []);
     expect(kinds(pos!)).toEqual(["position-open-close"]);
+  });
+});
+
+describe("ATR-normalized moves and level approaches", () => {
+  const acfg: WakeCfg = { ...cfg, moveAtr: 1, approachAtr: 0.5 };
+  const ctx = (o: Partial<WakeCtx> = {}): WakeCtx => ({ atr: { "xyz:SP500": 10 }, quiet: new Set(), armed: new Set(), ...o });
+
+  test("a move of one 1h ATR wakes with the ATR multiple; a smaller one does not, whatever the percent", () => {
+    expect(wakeReason(acfg, last, snap(T0 + min(20), 7010), [], ctx())).toBe("SP500 +0.14% (1.0 ATR) in 20m");
+    expect(wakeReason(acfg, last, snap(T0 + min(20), 7009), [], ctx())).toBeNull();
+    expect(wakeReason(acfg, last, snap(T0 + min(20), 7000 * 0.995), [], ctx({ atr: { "xyz:SP500": 100 } }))).toBeNull(); // -0.5% but only 0.35 ATR
+    expect(classifyWake("SP500 +0.14% (1.0 ATR) in 20m")).toEqual([{ kind: "move", pct: 0.14, label: "SP500", text: "SP500 +0.14% (1.0 ATR) in 20m" }]);
+  });
+  test("quiet doubles the threshold; without an ATR movePct is the fallback (also doubled in quiet)", () => {
+    const q = ctx({ quiet: new Set(["xyz:SP500"]) });
+    expect(wakeReason(acfg, last, snap(T0 + min(20), 7010), [], q)).toBeNull();
+    expect(wakeReason(acfg, last, snap(T0 + min(20), 7020), [], q)).toBe("SP500 +0.29% (2.0 ATR) in 20m");
+    expect(wakeReason(acfg, last, snap(T0 + min(7), 7000 * 1.004), [], ctx({ atr: {} }))).toBe("SP500 +0.40% in 7m");
+    expect(wakeReason(acfg, last, snap(T0 + min(7), 7000 * 1.004), [], ctx({ atr: {}, quiet: new Set(["xyz:SP500"]) }))).toBeNull();
+  });
+  test("approach: within 0.5 ATR and nearer than before, once per approach, re-armed beyond 1 ATR", () => {
+    const lv = [{ asset: "xyz:SP500", px: 7025, kind: "thesis" as const }];
+    const c = ctx(), from = snap(T0, 7012); // 1.3 ATR from the level
+    expect(wakeReason(acfg, from, snap(T0 + min(5), 7019), lv, c)).toBeNull(); // 0.6 ATR away
+    expect(wakeReason(acfg, from, snap(T0 + min(5), 7021), lv, c)).toBe("SP500 7021 approaching thesis level 7025 (0.4 ATR)");
+    expect(wakeReason(acfg, snap(T0 + min(5), 7021), snap(T0 + min(10), 7023), lv, c)).toBeNull(); // already announced
+    expect(c.armed.size).toBe(1);
+    expect(approaching(lv, { "xyz:SP500": 7021 }, { "xyz:SP500": 7040 }, c, 0.5)).toEqual([]); // 1.5 ATR away: re-armed
+    expect(c.armed.size).toBe(0);
+    expect(approaching(lv, { "xyz:SP500": 7040 }, { "xyz:SP500": 7022 }, c, 0.5)).toHaveLength(1);
+    expect(approaching(lv, { "xyz:SP500": 7022 }, { "xyz:SP500": 7021 }, ctx(), 0.5)).toEqual([]); // moving away is not an approach
+    expect(approaching(lv, { "xyz:SP500": 7025 }, { "xyz:SP500": 7028 }, ctx(), 0.5)).toEqual([]);
+  });
+  test("thesis levels never wake on the order-level percent rule; order and stop levels do, and are named", () => {
+    const near = snap(T0, 7010);
+    expect(wakeReason(cfg, near, snap(T0 + min(5), 7027), [{ asset: "xyz:SP500", px: 7030, kind: "thesis" }])).toBeNull();
+    expect(wakeReason(cfg, near, snap(T0 + min(5), 7029), [{ asset: "xyz:SP500", px: 7030, kind: "stop" }])).toBe("SP500 7029 within 0.15% of order level 7030");
+    expect(classifyWake("SP500 7021 approaching stop level 7025 (0.4 ATR)")).toMatchObject([{ kind: "approach", label: "SP500", level: "stop" }]);
   });
 });

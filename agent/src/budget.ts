@@ -38,6 +38,7 @@ export interface Ledger {
   pendingFlip: string | null; // "narrative flip: gold", consumed by the next evaluation
   events: EventRec[]; // scheduled catalysts from the news digest, with their T-90 / T+10 flags
   entriesToday: number; // entry orders placed this UTC day
+  tunesToday: number; // wake-setting tunes by the agent this UTC day
   stopouts: Record<string, number>; // asset -> when its last stop-out was seen
   sessionsFired: Record<string, number>; // "<window>|<utc ms>|pre" -> when it woke the agent (kept for two days)
   entryLog: EntryRecord[]; // entries placed, newest last (the last 8 are kept)
@@ -46,7 +47,7 @@ export interface Ledger {
   corruptUntil: number | null; // the spend file was unreadable: treated as spent until this time (the next UTC midnight) or a user tick
 }
 const utcDay = (t: number) => new Date(t).toISOString().slice(0, 10);
-const fresh = (t: number, keep?: Pick<Ledger, "lastEscalationAt" | "news" | "pendingFlip" | "events" | "stopouts" | "sessionsFired" | "corruptUntil" | "seen" | "entryLog">): Ledger => ({ day: utcDay(t), usd: 0, calls: 0, screens: 0, escalations: 0, lastEscalationAt: keep?.lastEscalationAt ?? null, news: keep?.news ?? null, pendingFlip: keep?.pendingFlip ?? null, events: keep?.events ?? [], entriesToday: 0, stopouts: keep?.stopouts ?? {}, sessionsFired: keep?.sessionsFired ?? {}, eventWakesToday: 0, corruptUntil: keep?.corruptUntil ?? null, seen: keep?.seen ?? [], entryLog: keep?.entryLog ?? [] });
+const fresh = (t: number, keep?: Pick<Ledger, "lastEscalationAt" | "news" | "pendingFlip" | "events" | "stopouts" | "sessionsFired" | "corruptUntil" | "seen" | "entryLog">): Ledger => ({ day: utcDay(t), usd: 0, calls: 0, screens: 0, escalations: 0, lastEscalationAt: keep?.lastEscalationAt ?? null, news: keep?.news ?? null, pendingFlip: keep?.pendingFlip ?? null, events: keep?.events ?? [], entriesToday: 0, tunesToday: 0, stopouts: keep?.stopouts ?? {}, sessionsFired: keep?.sessionsFired ?? {}, eventWakesToday: 0, corruptUntil: keep?.corruptUntil ?? null, seen: keep?.seen ?? [], entryLog: keep?.entryLog ?? [] });
 
 const RETRY_MS = 5 * 60_000;
 const eventKey = (e: { t: number; name: string }, phase: "pre" | "post") => `event|${e.t}|${phase}|${e.name}`;
@@ -109,6 +110,9 @@ export function createLedger(file: string | null, now: () => number = Date.now) 
     blackout(): EventRec | null { roll(); return blackoutEvent(l.events, now()); },
     /** Take one of the day's entry slots in the same step as checking there is one (false = none left). */
     reserveEntry(max: number): boolean { roll(); if (l.entriesToday >= max) return false; l.entriesToday++; save(); return true; },
+    /** Same for the agent's own wake tuning (max per UTC day). */
+    reserveTune(max: number): boolean { roll(); if (l.tunesToday >= max) return false; l.tunesToday++; save(); return true; },
+    releaseTune() { roll(); l.tunesToday = Math.max(0, l.tunesToday - 1); save(); },
     releaseEntry() { roll(); l.entriesToday = Math.max(0, l.entriesToday - 1); save(); },
     logEntry(e: EntryRecord) { roll(); l.entryLog = [...l.entryLog, e].slice(-8); save(); },
     setSeen(seen: Seen[]) { roll(); l.seen = seen; save(); },

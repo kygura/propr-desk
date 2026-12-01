@@ -16,8 +16,8 @@ export const ESCALATE_TOOL = () => betaZodTool({
 });
 
 /** What the manager may do: look, manage what exists (tighter stops, cancel, reduce, close, breakeven) and journal. Opening positions and rewriting the thesis are the senior's. */
-export const MANAGER_TOOLS = new Set(["get_state", "get_candles", "move_stop", "cancel_order", "reduce_position", "close_position", "set_breakeven", "write_journal"]);
-export const MANAGER_NOTE = `You are the first-line manager (a cheaper model, at most ${MANAGER_MAX_TURNS} turns). You can look, tighten stops, cancel orders, reduce or close, arm a breakeven and journal; you cannot open positions or edit the thesis. For a new position, a flip, a large change of risk, or when you are unsure, call escalate_to_senior with the reason and stop.\n`;
+export const MANAGER_TOOLS = new Set(["get_state", "get_candles", "move_stop", "cancel_order", "reduce_position", "close_position", "set_breakeven", "tune_wakes", "write_journal"]);
+export const MANAGER_NOTE = `You are the first-line manager (a cheaper model, at most ${MANAGER_MAX_TURNS} turns). You can look, tighten stops, cancel orders, reduce or close, arm a breakeven, tune the wake settings and journal; you cannot open positions or edit the thesis. For a new position, a flip, a large change of risk, or when you are unsure, call escalate_to_senior with the reason and stop.\n`;
 
 export interface RunStats { iterations: number; input: number; cacheWrite: number; cached: number; output: number; searches: number; thesisUpdates: number; final?: Anthropic.Beta.BetaMessage; handoff?: string }
 export type Pay = (model: PricedModel, usage: Usage, kind?: string) => number;
