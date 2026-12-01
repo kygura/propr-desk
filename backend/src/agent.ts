@@ -40,7 +40,9 @@ export function s3Store(env = process.env): Store | null {
     },
   };
 }
-let store: Store = s3Store() ?? blobStore;
+/** Blob is disabled for now (its free advanced-ops quota is spent; it resets on a rolling 30 days): STATE_STORE=blob switches back. Nothing configured = errors, never a silent fallback onto a quota. */
+const missingStore: Store = { read: () => Promise.reject(new Error("state store not configured (STATE_S3_*)")), write: () => Promise.reject(new Error("state store not configured (STATE_S3_*)")) };
+let store: Store = process.env.STATE_STORE === "blob" ? blobStore : s3Store() ?? missingStore;
 export const setStore = (s: Store) => { store = s; };
 
 const CONFIG = "agent/config.json", LIVE = "agent/live.json", STATUS = "agent/status.json", TICKS = "agent/ticks.json";
