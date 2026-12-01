@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ulid } from "../../backend/src/ulid";
 import { AgentTab } from "./Agent";
 import { api, Unauthorized, type MutationResult, type Order, type Position, type State } from "./api";
+import { groupOrders, type OrderCard } from "./orders";
 import { closeQty, DECIMALS, stopOnWrongSide } from "./qty";
 import { Badge, Button, DataTable, EasedNumber, EmptyBlock, ErrorBlock, NoteBlock, Panel, Segmented, Stat, type Column } from "./ui/components";
 
@@ -236,7 +237,7 @@ function Ticket({ mids, run }: { mids: Record<string, number>; run: Run }) {
           <Stat label="R">{risk > 0 ? (reward / risk).toFixed(2) : "-"}</Stat>
         </div>
         {warn && <p className="text-sm text-red-text">{warn}</p>}
-        <Button tier="neutral" type="submit" className="w-full h-[var(--control-lg)]" disabled={!ready || !sidesOk || busy}>
+        <Button tier="neutral" type="submit" className={`w-full h-[var(--control-lg)] ${side === "long" ? "enabled:bg-green enabled:hover:bg-green/85" : "enabled:bg-red enabled:hover:bg-red/85"} enabled:text-body`} disabled={!ready || !sidesOk || busy}>
           {busy ? "Sending…" : `${side === "long" ? "Buy" : "Sell"} ${label} ${f.entry.trim() ? "limit" : "market"} + stop + TP`}
         </Button>
       </form>
@@ -313,52 +314,48 @@ function PositionActions({ p, mid, run }: { p: Position; mid: number | undefined
   );
 }
 
-/** The exchange reports reduce-only legs with the order's own side (a buy stop closing a short says "long"), so the position they belong to is the opposite of the order side. */
-const direction = (o: Order) => (o.reduceOnly ? (o.side === "buy" ? "short" : "long") : o.positionSide);
-
-/** Orders on the same asset and direction read as one ticket: entry first, then stop, then take profit. */
-const RANK: Record<string, number> = { market: 0, limit: 0, stop_market: 1, take_profit_market: 2 };
-const LEG: Record<string, { name: string; cls: string }> = {
-  limit: { name: "Limit", cls: "text-text-primary" }, market: { name: "Market", cls: "text-text-primary" },
-  stop_market: { name: "Stop", cls: "text-red-text" }, take_profit_market: { name: "TP", cls: "text-green-text" },
+const LEG: Record<string, { name: string; cancel: string; cls: string }> = {
+  limit: { name: "Limit", cancel: "limit", cls: "text-text-primary" }, market: { name: "Market", cancel: "market", cls: "text-text-primary" },
+  stop_market: { name: "Stop", cancel: "stop", cls: "text-red-text" }, take_profit_market: { name: "TP", cancel: "TP", cls: "text-green-text" },
 };
 
 function Orders({ orders, run }: { orders: Order[]; run: Run }) {
-  const by = new Map<string, Order[]>();
-  for (const o of orders) by.set(`${o.asset}|${direction(o)}`, [...(by.get(`${o.asset}|${direction(o)}`) ?? []), o]);
-  const groups = [...by.values()].map((g) => g.sort((x, y) => (RANK[x.type] ?? 3) - (RANK[y.type] ?? 3)));
+  const cards = groupOrders(orders);
   return (
     <Section title="Working orders">
-      {groups.length === 0 ? <Panel><EmptyBlock label="No working orders." /></Panel> : (
+      {cards.length === 0 ? <Panel><EmptyBlock label="No working orders." /></Panel> : (
         <div className="grid gap-[var(--gutter)] md:grid-cols-2">
-          {groups.map((g) => <TicketCard key={g.map((o) => o.orderId).join()} orders={g} run={run} />)}
+          {cards.map((c) => <TicketCard key={c.key} card={c} run={run} />)}
         </div>
       )}
     </Section>
   );
 }
 
-function TicketCard({ orders, run }: { orders: Order[]; run: Run }) {
-  const first = orders[0]!;
-  const entry = orders.find((o) => o.type === "limit");
+function TicketCard({ card, run }: { card: OrderCard; run: Run }) {
+  const { orders, entry, direction: dir } = card;
   const uniq = (xs: string[]) => [...new Set(xs)].join(" / ");
+  // A bracket whose entry already filled (or a position's own stop/TP) has no entry price to show.
+  const title = `${labelOf(orders[0]!.asset)}${dir ? ` ${dir}` : ""}${entry?.type === "limit" ? ` at ${level(entry.price)}` : entry ? "" : " protection"}`;
   return (
     <article className="panel p-[var(--panel-pad)] flex flex-col gap-2">
       <div className="flex items-start justify-between gap-3">
-        <h3 className="text-md font-medium">{labelOf(first.asset)} {direction(first)}{entry ? ` at ${level(entry.price)}` : ""}</h3>
-        {sideBadge(direction(first))}
+        <h3 className="text-md font-medium">{title}</h3>
+        {dir && sideBadge(dir)}
       </div>
       <div className="flex flex-wrap gap-x-3 gap-y-1 text-sm tabular">
         {orders.map((o) => {
-          const leg = LEG[o.type] ?? { name: o.type, cls: "text-text-primary" };
+          const leg = LEG[o.type] ?? { name: o.type, cancel: o.type, cls: "text-text-primary" };
           return <span key={o.orderId} className={leg.cls}>{leg.name} {level(o.price ?? o.triggerPrice)}</span>;
         })}
       </div>
       <p className="text-sm text-text-secondary tabular">qty {uniq(orders.map((o) => o.quantity))} · {uniq(orders.map((o) => o.status))}</p>
       <div className="flex flex-wrap gap-2 pt-1">
         {orders.map((o) => {
-          const leg = LEG[o.type]?.name ?? o.type;
-          return <Button key={o.orderId} tier="ghost" aria-label={`Cancel ${leg} ${level(o.price ?? o.triggerPrice)}`} onClick={() => run("Cancel", "/cancel", { orderId: o.orderId })}>Cancel {leg.toLowerCase()}</Button>;
+          const label = `Cancel ${LEG[o.type]?.cancel ?? o.type} ${level(o.price ?? o.triggerPrice)}`;
+          // A stop may be a live position's only protection, so it asks first.
+          const go = () => (o.type !== "stop_market" || confirm(`${label}? ${labelOf(o.asset)} may be left without a stop.`)) && run("Cancel", "/cancel", { orderId: o.orderId });
+          return <Button key={o.orderId} tier="ghost" onClick={go}>{label}</Button>;
         })}
       </div>
     </article>

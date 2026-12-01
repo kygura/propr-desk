@@ -1,5 +1,5 @@
 export interface Position { positionId: string; asset: string; positionSide: "long" | "short"; quantity: string; entryPrice: string; liquidationPrice?: string; unrealizedPnl: string }
-export interface Order { orderId: string; type: string; side: string; positionSide: string; status: string; asset: string; quantity: string; price?: string; triggerPrice?: string; reduceOnly?: boolean }
+export interface Order { orderId: string; type: string; side: string; positionSide: string; status: string; asset: string; quantity: string; price?: string; triggerPrice?: string; reduceOnly?: boolean; orderGroupId?: string | null }
 export interface State {
   account: { balance: string; totalUnrealizedPnl: string; availableBalance: string; totalInitialMargin: string };
   positions: Position[];
