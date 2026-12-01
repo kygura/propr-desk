@@ -7,7 +7,8 @@ process.env.PROPR_ACCOUNT_ID = "urn:prp-account:TEST";
 process.env.APP_PASSWORD = PASSWORD;
 process.env.SESSION_SECRET = "s".repeat(32);
 
-import { setStore, blobStore } from "../src/agent";
+import { setStore, blobStore, type Store } from "../src/agent";
+import { clearCandleCache, fetchCandles } from "../src/candles";
 import { app, bracketError, bracketSchema, qtyError, triggerError } from "../src/app";
 import { ASSET_IDS, ASSET_LIST, ASSETS, targetFor } from "../src/assets";
 import { MAX_LEVERAGE, parseProprLimit } from "../src/limits";
@@ -21,6 +22,9 @@ type Call = { url: string; method: string; headers: Record<string, string>; body
 let calls: Call[] = [];
 let working: any[] = []; // what Propr "has" as working orders
 let positions: any[] = []; // and as open positions
+/** The agent settings the server reads (empty = defaults), standing in for the Blob store. */
+let docs = new Map<string, unknown>();
+const memStore = (): Store => ({ read: async (n) => (docs.has(n) ? structuredClone(docs.get(n)) : null), write: async (n, d) => { docs.set(n, structuredClone(d)); } });
 /** Hyperliquid candles for the order guards: a calm market around each mid (5m bars 0.1% tall, 4h 1%, 1d 2%). A test may replace it, or make it fail. */
 const MIDS: Record<string, number> = { "xyz:SP500": 7000, "xyz:XYZ100": 27000, "xyz:GOLD": 4000, "xyz:CL": 60, "xyz:BRENTOIL": 64 };
 const MS: Record<string, number> = { "5m": 300_000, "4h": 14_400_000, "1d": 86_400_000 };
@@ -44,7 +48,10 @@ beforeEach(() => {
   working = [];
   positions = [];
   resetLimitsCache();
+  clearCandleCache();
   candles = calmCandles;
+  docs = new Map();
+  setStore(memStore());
   place = okPlace;
   process.env.APP_PASSWORD = PASSWORD;
   process.env.SESSION_SECRET = "s".repeat(32);
@@ -782,14 +789,14 @@ describe("entry rules (limit-only, level-safe)", () => {
 
   test("anti-chase: a limit within 0.1% of the last hour's high (long) or low (short) is refused", async () => {
     const cookie = await login();
-    candles = (coin, iv) => iv === "5m" ? calmCandles(coin, iv).map((k) => ({ ...k, h: "6995", l: "6930" })) : calmCandles(coin, iv); // the hour's high is 6995
+    candles = (coin, iv) => iv === "5m" ? calmCandles(coin, iv).map((k) => ({ ...k, h: "6995", l: "6930" })) : calmCandles(coin, iv); clearCandleCache(); // the hour's high is 6995
     const long = await post("/bracket", cookie, LONG); // 6990 >= 6995 x 0.999
     expect(await err(long)).toContain("within 0.1% of the last hour's high 6995");
-    candles = (coin, iv) => iv === "5m" ? calmCandles(coin, iv).map((k) => ({ ...k, h: "7090", l: "7005" })) : calmCandles(coin, iv);
+    candles = (coin, iv) => iv === "5m" ? calmCandles(coin, iv).map((k) => ({ ...k, h: "7090", l: "7005" })) : calmCandles(coin, iv); clearCandleCache();
     const short = await post("/bracket", cookie, SHORT); // 7010 <= 7005 x 1.001
     expect(await err(short)).toContain("within 0.1% of the last hour's low 7005");
     expect(sent()).toBe(0);
-    candles = (coin, iv) => iv === "5m" ? calmCandles(coin, iv).map((k) => ({ ...k, h: "6990", l: "6900" })) : calmCandles(coin, iv); // the high is 6990: a limit under 6990 x 0.999 is fine
+    candles = (coin, iv) => iv === "5m" ? calmCandles(coin, iv).map((k) => ({ ...k, h: "6990", l: "6900" })) : calmCandles(coin, iv); clearCandleCache(); // the high is 6990: a limit under 6990 x 0.999 is fine
     expect((await post("/bracket", cookie, { ...LONG, entryPrice: 6980, stop: 6920, takeProfit: 7120 })).status).toBe(200);
   });
 
@@ -811,7 +818,7 @@ describe("entry rules (limit-only, level-safe)", () => {
 
   test("candles that cannot be fetched refuse the order, with no order placed", async () => {
     const cookie = await login();
-    candles = () => new Response("down", { status: 500 });
+    candles = () => new Response("down", { status: 500 }); clearCandleCache();
     const res = await post("/bracket", cookie, LONG);
     expect(res.status).toBe(502);
     expect(await err(res)).toContain("candles unavailable");
@@ -819,12 +826,91 @@ describe("entry rules (limit-only, level-safe)", () => {
   });
 
   test("the thresholds come from the desk's agent config", async () => {
-    const docs = new Map<string, unknown>([["agent/config.json", { minRR: 3, minStopAtr: 0.2, minEntryOffsetPct: 0.5 }]]);
-    setStore({ read: async (n) => (docs.has(n) ? structuredClone(docs.get(n)) : null), write: async () => {} });
+    docs.set("agent/config.json", { minRR: 3, minStopAtr: 0.2, minEntryOffsetPct: 0.5 });
     try {
       const cookie = await login();
       expect(await err(await post("/bracket", cookie, LONG))).toContain("only 0.143% from the mid"); // 0.5% offset now
       expect(await err(await post("/bracket", cookie, { ...LONG, entryPrice: 6960, stop: 6900, takeProfit: 7100 }))).toContain("below the minimum 3"); // 2.33R
     } finally { setStore(blobStore); }
+  });
+});
+
+describe("review fixes: stops only tighten, manual rules, config outage, candle cache", () => {
+  const stopLeg = (side: "sell" | "buy", trigger: string, orderId = "s0") => ({ orderId, asset: "xyz:SP500", type: "stop_market", side, positionSide: side === "sell" ? "long" : "short", reduceOnly: true, status: "open", triggerPrice: trigger });
+  const moveStop = (cookie: string, positionSide: "long" | "short", triggerPrice: number) =>
+    post("/move-stop", cookie, { positionId: "p1", asset: "xyz:SP500", positionSide, quantity: 1, triggerPrice });
+
+  test("a long's stop is only ever moved up: a looser one is refused before anything is placed, a tighter one goes through and replaces the old", async () => {
+    const cookie = await login();
+    working = [stopLeg("sell", "6950")];
+    const loose = await moveStop(cookie, "long", 6940);
+    expect(loose.status).toBe(400);
+    expect(((await loose.json()) as any).error).toContain("a long stop only moves toward the price: 6940 is looser than the current stop 6950");
+    expect(orderPosts()).toEqual([]);
+    expect(cancels()).toEqual([]);
+    const tight = await moveStop(cookie, "long", 6960);
+    expect(tight.status).toBe(200);
+    expect(orderPosts()).toHaveLength(1);
+    expect(cancels().map((c) => c.url)).toEqual([expect.stringContaining("s0")]);
+    expect((await moveStop(cookie, "long", 6950)).status).toBe(200); // the same trigger as the current stop is not looser
+  });
+
+  test("a short's stop is only moved down; with several old stops the tightest counts; with none anything goes", async () => {
+    const cookie = await login();
+    working = [stopLeg("buy", "7050"), stopLeg("buy", "7080", "s1")];
+    const loose = await moveStop(cookie, "short", 7060);
+    expect(((await loose.json()) as any).error).toContain("a short stop only moves toward the price: 7060 is looser than the current stop 7050");
+    expect((await moveStop(cookie, "short", 7040)).status).toBe(200);
+    working = [];
+    expect((await moveStop(cookie, "long", 6000)).status).toBe(200); // no stop yet: nothing to loosen
+  });
+
+  test("manualEntryRules structural: web / TUI orders skip the limit / RR / ATR / anti-chase rules but keep the account guards", async () => {
+    docs.set("agent/config.json", { manualEntryRules: "structural" });
+    const cookie = await login();
+    const market = { asset: "xyz:SP500", side: "long", quantity: 1, stop: 6940, takeProfit: 7050 }; // a market buy, 1.4R, at the mid: strict refuses all of it
+    expect((await post("/bracket", cookie, market)).status).toBe(200);
+    expect((await post("/bracket", cookie, { ...LONG, entryPrice: 7000, stop: 6940, takeProfit: 7010 })).status).toBe(200); // marketable limit, reward under the risk
+    expect(calls.filter((c) => c.body?.type === "candleSnapshot")).toEqual([]); // and no candles were needed
+    expect(await err2(await post("/bracket", cookie, { ...market, stop: 6900 }))).toContain("too close to the estimated liquidation price"); // the liquidation guard stays
+    expect(await err2(await post("/bracket", cookie, { ...market, quantity: 400 }))).toContain("MAX_NOTIONAL");
+    docs.set("agent/config.json", { manualEntryRules: "strict" });
+    expect(await err2(await post("/bracket", cookie, market))).toContain("must be limit orders");
+  });
+  const err2 = async (res: Response) => ((await res.json()) as any).error as string;
+
+  test("if the agent settings cannot be read the order is refused, not run on defaults", async () => {
+    setStore({ read: async () => { throw new Error("blob outage"); }, write: async () => {} });
+    const res = await post("/bracket", await login(), LONG);
+    expect(res.status).toBe(502);
+    expect(await err2(res)).toContain("Agent settings unavailable");
+    expect(orderPosts()).toEqual([]);
+    expect(proprCalls().filter((c) => c.url.includes("/margin-config/"))).toEqual([]);
+  });
+
+  test("candles are cached for 60 seconds across brackets, per asset, and a failure is not cached", async () => {
+    const cookie = await login();
+    const fetches = () => calls.filter((c) => c.body?.type === "candleSnapshot").length;
+    await post("/bracket", cookie, LONG);
+    expect(fetches()).toBe(2); // 5m and 4h
+    await post("/bracket", cookie, { ...LONG, entryPrice: 6985 });
+    expect(fetches()).toBe(2); // served from the cache
+    await post("/bracket", cookie, { asset: "xyz:GOLD", side: "long", quantity: 1, entryPrice: 3990, stop: 3960, takeProfit: 4090 });
+    expect(fetches()).toBe(4); // another asset: fetched
+    clearCandleCache();
+    candles = () => new Response("down", { status: 500 });
+    expect((await post("/bracket", cookie, LONG)).status).toBe(502);
+    candles = calmCandles;
+    expect((await post("/bracket", cookie, LONG)).status).toBe(200); // the failure was not remembered
+  });
+
+  test("fetchCandles gives up after its timeout", async () => {
+    const real = globalThis.fetch;
+    globalThis.fetch = ((_u: any, init: any) => new Promise((_res, rej) => init.signal.addEventListener("abort", () => rej(new Error("aborted"))))) as unknown as typeof fetch;
+    try {
+      const t0 = Date.now();
+      await expect(fetchCandles("xyz:SP500", "4h", 200, { timeoutMs: 30 })).rejects.toThrow();
+      expect(Date.now() - t0).toBeLessThan(1000);
+    } finally { globalThis.fetch = real; }
   });
 });

@@ -35,6 +35,24 @@ export function wakeReason(cfg: WakeCfg, last: Snap, cur: Snap, levels: Level[])
   return cur.at - last.at >= cfg.tickSec * 1000 ? "scheduled" : null;
 }
 
+export type WakeKind = "scheduled" | "startup" | "manual" | "position-open-close" | "position-change" | "event" | "session" | "move" | "level" | "other";
+export interface WakeInfo { kind: WakeKind; /** the move in percent, for kind "move" */ pct?: number; /** the market named, for kind "move" */ label?: string; text: string }
+
+/** The one place that reads a wake reason back (it is the inverse of wakeReason and the event / session wakes): a wake may join several moments with " | ". */
+export function classifyWake(wake: string): WakeInfo[] {
+  return wake.split(" | ").map((text) => {
+    const move = text.match(/^(\S+) ([+-]?\d+(?:\.\d+)?)% in \d+m$/);
+    if (move) return { kind: "move", pct: Number(move[2]), label: move[1], text };
+    if (/^position (opened|closed)/.test(text)) return { kind: "position-open-close", text };
+    if (/^position /.test(text)) return { kind: "position-change", text };
+    if (/^event T[-+]\d+:/.test(text)) return { kind: "event", text };
+    if (/^session T[-+]\d+:/.test(text)) return { kind: "session", text };
+    if (/ of order level /.test(text)) return { kind: "level", text };
+    if (text === "manual" || text === "scheduled" || text === "startup") return { kind: text, text };
+    return { kind: "other", text };
+  });
+}
+
 export async function fetchMids(): Promise<Mids> {
   const res = await fetch("https://api.hyperliquid.xyz/info", {
     method: "POST",
@@ -47,11 +65,12 @@ export async function fetchMids(): Promise<Mids> {
 }
 
 /** Positions and working-order levels from the desk state (the only non-free call, so callers throttle it). */
-export async function fetchDesk(desk: DeskClient): Promise<{ positions: Positions; levels: Level[]; full: State["positions"] }> {
+export async function fetchDesk(desk: DeskClient): Promise<{ positions: Positions; levels: Level[]; full: State["positions"]; orders: State["orders"] }> {
   const s = await desk.state();
   return {
     positions: Object.fromEntries(s.positions.map((p) => [`${p.asset} ${p.positionSide}`, p.quantity])),
     full: s.positions,
+    orders: s.orders,
     levels: s.orders.flatMap((o) => [o.price, o.triggerPrice].filter(Boolean).map((px) => ({ asset: o.asset, px: Number(px) }))),
   };
 }

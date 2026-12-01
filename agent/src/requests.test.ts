@@ -1,10 +1,14 @@
 import { expect, test } from "bun:test";
 import { z } from "zod";
+import { EXTREME_PCT, SWING_BARS } from "../../backend/src/guards";
+import { STOP_LIQ_SHARE } from "../../backend/src/limits";
 import { DEFAULT_CONFIG } from "../../backend/src/schema";
+import { DECIDER_MAX_TURNS } from "./constants";
+import { BLACKOUT_AFTER_MIN, BLACKOUT_BEFORE_MIN, PRE_MIN } from "./events";
 import type { DeskClient } from "../../client/src/index";
 import { callCost } from "./budget";
-import { marketsText, systemPrompt, SYSTEM, targetsText, NEWS_SYSTEM } from "./prompt";
-import { deciderParams, DECIDER_MAX_TURNS, newsParams, screenerParams } from "./requests";
+import { marketsText, settingsText, systemPrompt, SYSTEM, targetsText, NEWS_SYSTEM } from "./prompt";
+import { deciderParams, newsParams, screenerParams } from "./requests";
 import { estTokens } from "./screen";
 import { makeTools } from "./tools";
 
@@ -13,7 +17,7 @@ const playbook = "## Thesis\nBias long above 6950\n".repeat(20);
 const tools = () => makeTools({ client: {} as DeskClient, dry: () => false, paused: () => false, journal: () => {}, thesisFile: "/dev/null" })
   .map((t) => ({ name: t.name, description: t.description, input_schema: z.toJSONSchema(t.inputSchema) }));
 const params = (o: { user?: string; system?: string; model?: string; tools?: ReturnType<typeof tools> } = {}) =>
-  deciderParams({ model: o.model ?? "claude-opus-5-5", effort: "medium", system: o.system ?? systemPrompt(DEFAULT_CONFIG, playbook), user: o.user ?? "snapshot 1", tools: o.tools ?? tools() });
+  deciderParams({ model: o.model ?? "claude-opus-5-5", effort: "medium", system: o.system ?? systemPrompt(playbook), user: o.user ?? "snapshot 1", tools: o.tools ?? tools() });
 
 /** A stand-in for the API's prefix cache: tools + system up to the marker are one entry; nothing else is read. Models do not share entries. */
 function fakeApi() {
@@ -41,9 +45,9 @@ test("the stable prefix (tools + system) carries the cache marker and is above t
 });
 
 test("the system prompt has no placeholders left and does not change between calls", () => {
-  const a = systemPrompt(DEFAULT_CONFIG, playbook);
+  const a = systemPrompt(playbook);
   expect(a).not.toMatch(/\{(bar|staleH|distPct|target|playbook)\}/);
-  expect(a).toBe(systemPrompt(DEFAULT_CONFIG, playbook));
+  expect(a).toBe(systemPrompt(playbook));
   expect(SYSTEM).not.toMatch(/\d{4}-\d{2}-\d{2}/); // no dates in the cached prefix
 });
 
@@ -58,10 +62,12 @@ test("the second escalation reads the prefix from cache (cache_read > 0) and cos
   expect(callCost("claude-opus-5-5", second)).toBeLessThan(callCost("claude-opus-5-5", first));
 });
 
-test("anything that changes the prefix misses the cache: a config change, a different model, a different tool set", () => {
+test("a settings change does NOT touch the cached prefix (settings live in the user header); a different model or tool set does", () => {
   const api = fakeApi();
   api(params());
-  expect(api(params({ system: systemPrompt({ ...DEFAULT_CONFIG, targetLeverage: 20 }, playbook) })).cache_read_input_tokens).toBe(0);
+  const header = (c: object) => settingsText({ ...DEFAULT_CONFIG, ...c });
+  expect(header({ targetLeverage: 20 })).not.toBe(header({}));
+  expect(api(params({ user: header({ targetLeverage: 20 }) })).cache_read_input_tokens).toBeGreaterThan(0); // same system, same tools: still a hit
   expect(api(params({ model: "claude-sonnet-5-5" })).cache_read_input_tokens).toBe(0);
   expect(api(params({ tools: tools().slice(1) })).cache_read_input_tokens).toBe(0);
   expect(api(params()).cache_read_input_tokens).toBeGreaterThan(0); // the original is still cached
@@ -90,12 +96,13 @@ test("the news digest uses Haiku with the web search version it supports and at 
 });
 
 test("the prompt names all five markets with their caps, and the per-market leverage targets", () => {
-  const p = systemPrompt(DEFAULT_CONFIG, playbook);
+  const p = systemPrompt(playbook);
   for (const m of ["SP500", "NASDAQ", "GOLD", "WTI", "BRENT", "xyz:BRENTOIL", "$770,000", "$680,000"]) expect(p).toContain(m);
+  expect(p).not.toContain(targetsText(DEFAULT_CONFIG.targetLeverage)); // the per-market targets are in the header, not the cached prefix
+  expect(settingsText(DEFAULT_CONFIG)).toContain(targetsText(DEFAULT_CONFIG.targetLeverage));
   expect(targetsText(40)).toBe("SP500 40x, NASDAQ 40x, GOLD 20x, WTI 10x, BRENT 10x");
   expect(targetsText(15)).toBe("SP500 15x, NASDAQ 15x, GOLD 15x, WTI 10x, BRENT 10x");
   expect(marketsText()).toContain("BRENT (xyz:BRENTOIL, max 10x");
-  expect(p).toContain(targetsText(DEFAULT_CONFIG.targetLeverage));
 });
 
 test("the news digest prompt covers gold and oil drivers", () => {
@@ -118,7 +125,23 @@ test("the news prompt asks for NARRATIVE lines per group and for the markets aff
 });
 
 test("the decider must say whether the narrative supports the thesis and re-evaluate entries on a contradiction", () => {
-  const p = systemPrompt(DEFAULT_CONFIG, playbook);
+  const p = systemPrompt(playbook);
   expect(p).toContain("narrative supports|contradicts the thesis");
   expect(p).toMatch(/contradicting narrative.*re-evaluating the working entries/s);
+});
+
+test("the settings header carries every threshold the guards enforce, from the config", () => {
+  const h = settingsText({ ...DEFAULT_CONFIG, minEntryOffsetPct: 0.2, levelTolerancePct: 0.3, minStopAtr: 0.7, minRR: 2.5, maxNewEntriesPerDay: 2, reentryCooldownMin: 90, staleSetupHours: 8, maxEntryDistancePct: 0.4, aggressiveness: "low" });
+  for (const t of ["at least 0.2% from the mid", "within 0.3% of their level", "at least 0.7 x the 4h ATR", "reward:risk at least 2.5", "at most 2 new entries", "90 min without a re-entry", "older than 8h", "farther than 0.4%", "Be very selective"]) expect(h).toContain(t);
+});
+
+test("the cached prefix quotes the code's constants, so the text cannot drift from the guards", () => {
+  const p = systemPrompt(playbook);
+  expect(p).toContain(`within ${EXTREME_PCT}% of the last hour's extreme`);
+  expect(p).toContain(`last ${SWING_BARS["4h"]} closed 4h`);
+  expect(p).toContain(`${SWING_BARS["1d"]} daily candles`);
+  expect(p).toContain(`from ${BLACKOUT_BEFORE_MIN} minutes before to ${BLACKOUT_AFTER_MIN} minutes after`);
+  expect(p).toContain(`at most ${DECIDER_MAX_TURNS} model turns`);
+  expect(p).toContain(`event T-${PRE_MIN}`);
+  expect(p).toContain(`${STOP_LIQ_SHARE * 100}% of that distance`);
 });

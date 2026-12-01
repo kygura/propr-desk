@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createClient, type DeskClient, type State } from "../../client/src/index";
 import type { Candle } from "../../backend/src/candles";
+import type { EventRec } from "./events";
 import { createBreakevenStore } from "./breakeven";
 import { makeTools, MAX_ENTRY_NOTIONAL } from "./tools";
 
@@ -254,13 +255,22 @@ describe("breakeven", () => {
     return { store, run: (i: object) => t.run(i) };
   };
   const long = { ...bracket, stop: 6950, take_profit: 7200, breakeven_at: 7050 }; // mid 7000
-  test("open_bracket stores the plan per asset and side once the order is really sent", async () => {
+  test("open_bracket binds the plan to the entry ORDER (not to asset and side), once the order is really sent", async () => {
     const t = withStore(fakeClient(), "open_bracket");
     await t.run(long);
-    expect(t.store.all()).toEqual({ "xyz:SP500 long": { at: 7050, armed: false } });
+    const plans = Object.values(t.store.all());
+    expect(plans).toHaveLength(1);
+    expect(plans[0]).toMatchObject({ id: "order:o1", orderId: "o1", asset: "xyz:SP500", side: "long", at: 7050, before: [] });
+    expect(plans[0]!.positionId).toBeUndefined();
     const s = withStore(fakeClient(), "open_bracket");
     await s.run({ ...long, side: "short", stop: 7050, take_profit: 6800, breakeven_at: 6950 });
-    expect(s.store.all()).toEqual({ "xyz:SP500 short": { at: 6950, armed: false } });
+    expect(Object.values(s.store.all())[0]).toMatchObject({ side: "short", at: 6950 });
+  });
+  test("positions that already exist on that asset and side are remembered, so the plan never adopts one of them", async () => {
+    const pos = { positionId: "old", asset: "xyz:SP500", positionSide: "long" as const, quantity: "1", entryPrice: "6800", unrealizedPnl: "0" };
+    const t = withStore(fakeClient({ ...state(), positions: [pos] }), "open_bracket");
+    await t.run(long);
+    expect(Object.values(t.store.all())[0]!.before).toEqual(["old"]);
   });
   test("a dry run or a paused agent stores nothing", async () => {
     const d = withStore(fakeClient(), "open_bracket", true);
@@ -277,14 +287,30 @@ describe("breakeven", () => {
     await expect(t.run({ ...long, side: "short", stop: 7050, take_profit: 6800, breakeven_at: 7010 })).rejects.toThrow("below the entry");
     expect(sent).toEqual([]);
   });
-  test("set_breakeven arms an existing position on its own side, replaces an earlier plan, and works without sending orders", async () => {
+  test("cancel_order on the entry order drops its plan", async () => {
+    const t = withStore(fakeClient({ ...state(), orders: [{ orderId: "o1", asset: "xyz:SP500", type: "limit", side: "buy", positionSide: "long", status: "open", quantity: "1", price: "6990", reduceOnly: false }] }), "open_bracket");
+    await t.run(long);
+    expect(Object.keys(t.store.all())).toEqual(["order:o1"]);
+    const cancel = makeTools({ client: fakeClient({ ...state(), orders: [{ orderId: "o1", asset: "xyz:SP500", type: "limit", side: "buy", positionSide: "long", status: "open", quantity: "1", price: "6990", reduceOnly: false }] }), dry: () => false, paused: () => false, journal: () => {}, thesisFile, breakeven: t.store }).find((x) => x.name === "cancel_order")!;
+    await cancel.run({ order_id: "o1", reason: "t" });
+    expect(t.store.all()).toEqual({});
+  });
+  test("a cancel that was only a dry run keeps the plan", async () => {
+    const store = createBreakevenStore(null);
+    store.add({ id: "order:o1", orderId: "o1", asset: "xyz:SP500", side: "long", at: 7050, before: [], failures: 0, nextTryAt: 0 });
+    const cancel = makeTools({ client: fakeClient(), dry: () => true, paused: () => false, journal: () => {}, thesisFile, breakeven: store }).find((x) => x.name === "cancel_order")!;
+    await cancel.run({ order_id: "o1", reason: "t" });
+    expect(Object.keys(store.all())).toEqual(["order:o1"]);
+  });
+  test("set_breakeven arms an existing position (bound to its id), replaces an earlier plan for it, and works without sending orders", async () => {
     const pos = { positionId: "p", asset: "xyz:SP500", positionSide: "short" as const, quantity: "1", entryPrice: "7100", unrealizedPnl: "0" };
     const t = withStore(fakeClient({ ...state(), positions: [pos] }), "set_breakeven", true);
     await t.run({ asset: "xyz:SP500", price: 6950, reason: "t" });
-    expect(t.store.all()).toEqual({ "xyz:SP500 short": { at: 6950, armed: false } });
+    expect(Object.values(t.store.all())[0]).toMatchObject({ id: "position:p", positionId: "p", side: "short", at: 6950 });
     expect(sent).toEqual([]);
     await t.run({ asset: "xyz:SP500", price: 6900, reason: "t" });
-    expect(t.store.all()["xyz:SP500 short"]!.at).toBe(6900);
+    expect(Object.values(t.store.all())).toHaveLength(1);
+    expect(Object.values(t.store.all())[0]!.at).toBe(6900);
   });
   test("set_breakeven refuses without a position, on the wrong side, or when the price already crossed", async () => {
     const pos = { positionId: "p", asset: "xyz:SP500", positionSide: "long" as const, quantity: "1", entryPrice: "6900", unrealizedPnl: "0" };
@@ -293,6 +319,26 @@ describe("breakeven", () => {
     await expect(t.run({ asset: "xyz:SP500", price: 6850, reason: "t" })).rejects.toThrow("above the entry");
     await expect(t.run({ asset: "xyz:SP500", price: 6950, reason: "t" })).rejects.toThrow("already crossed");
     expect(t.store.all()).toEqual({});
+  });
+});
+
+describe("move_stop only tightens", () => {
+  const stopLeg = (side: "sell" | "buy", trigger: string, id = "s1") => ({ orderId: id, asset: "xyz:SP500", type: "stop_market", side, positionSide: side === "sell" ? "long" : "short", status: "open", quantity: "1", triggerPrice: trigger, reduceOnly: true });
+  const move = (orders: any[], side: "long" | "short", trigger: number) =>
+    tool(fakeClient({ ...state(), orders }), false, "move_stop")({ position_id: "p", asset: "xyz:SP500", position_side: side, quantity: 1, trigger_price: trigger, reason: "t" });
+  test("a long's stop never moves down, a short's never up", async () => {
+    await expect(move([stopLeg("sell", "6950")], "long", 6940)).rejects.toThrow("a long stop only moves toward the price: 6940 is looser than the current stop 6950");
+    await expect(move([stopLeg("buy", "7050")], "short", 7060)).rejects.toThrow("a short stop only moves toward the price: 7060 is looser than the current stop 7050");
+    expect(sent).toEqual([]);
+    await move([stopLeg("sell", "6950")], "long", 6960);
+    await move([stopLeg("buy", "7050")], "short", 7040);
+    await move([stopLeg("sell", "6950")], "long", 6950);
+    expect(sent).toHaveLength(3);
+  });
+  test("the tightest of several stops is the bar; no stop at all means nothing to loosen", async () => {
+    await expect(move([stopLeg("sell", "6900"), stopLeg("sell", "6960", "s2")], "long", 6950)).rejects.toThrow("current stop 6960");
+    await move([], "long", 6500);
+    expect(sent).toHaveLength(1);
   });
 });
 
@@ -307,24 +353,24 @@ describe("entry rules: limits at levels, with a real stop and a reason", () => {
     async (_a: string, iv: string) => (iv === "5m" ? bars("5m", mid, 0.001, o.m5) : iv === "4h" ? bars("4h", mid, 0.01, o.h4) : bars("1d", mid, 0.02, o.d1));
   const thesisPath = join(mkdtempSync(join(tmpdir(), "thesis-rules-")), "THESIS.md");
   writeFileSync(thesisPath, "## Thesis\nbearish\n\n## Levels\n| | SP500 |\n|-|-|\n| 61.8% | 6992 |\n| Shelf | 7398-7437 |\n");
-  let entries: number, stopout: number | null, blackout: { name: string } | null, onEntry: number;
+  let entries: number, stopout: number | null, blackout: { name: string } | null, events: EventRec[], released: number;
   const open = (candles = series(), client: DeskClient = fakeClient(), over: { dry?: boolean; cfg?: Partial<typeof cfg> } = {}) => {
     const t = makeTools({
       client, dry: () => over.dry ?? false, paused: () => false, journal: () => {}, thesisFile: thesisPath,
-      rules: { cfg: () => ({ ...cfg, ...over.cfg }), candles, now: () => NOW, blackout: () => blackout, entriesToday: () => entries, lastStopoutAt: () => stopout, onEntry: () => void onEntry++ },
+      rules: { cfg: () => ({ ...cfg, ...over.cfg }), candles, now: () => NOW, blackout: () => blackout, events: () => events, entriesToday: () => entries, reserveEntry: () => (entries < cfg.maxNewEntriesPerDay ? (entries++, true) : false), releaseEntry: () => { entries--; released++; }, lastStopoutAt: () => stopout },
     }).find((x) => x.name === "open_bracket")!;
     return (i: object) => t.run(i);
   };
   // a long limit 0.14% under the 7000 mid, anchored on the thesis' 6992, 60 stop, 2.3R
   const long = { asset: "xyz:SP500", side: "long", quantity: 1, entry_price: 6990, stop: 6930, take_profit: 7130, level: 6992, level_source: "thesis", aligned: true, reason: "t" };
   const short = { ...long, side: "short", entry_price: 7010, stop: 7070, take_profit: 6870, level: 7437, level_source: "thesis" };
-  beforeEach(() => { entries = 0; stopout = null; blackout = null; onEntry = 0; });
+  beforeEach(() => { entries = 0; stopout = null; blackout = null; events = []; released = 0; });
 
   test("a limit at a thesis level passes, long and short, and counts as an entry", async () => {
     await open()(long);
     await open()({ ...long, side: "short", entry_price: 7437, level: 7437, stop: 7497, take_profit: 7317 });
     expect(sent).toHaveLength(2);
-    expect(onEntry).toBe(2);
+    expect(entries).toBe(2); // each placed entry holds a slot
   });
 
   test("market and marketable entries are refused, including the 02:52 market chase at 7365.8", async () => {
@@ -332,6 +378,7 @@ describe("entry rules: limits at levels, with a real stop and a reason", () => {
     await expect(open()({ ...short, entry_price: undefined })).rejects.toThrow("opening orders must be limit orders");
     await expect(open()({ ...long, entry_price: 7000 })).rejects.toThrow("marketable");
     await expect(open()({ ...short, entry_price: 7005 })).rejects.toThrow("only 0.071% from the mid");
+    events = [{ t: NOW + 3_600_000, name: "NFP", markets: "indices", pre: false, post: false }]; // the event level below needs one
     const chaseState = { ...state(), mids: { ...state().mids, "xyz:SP500": 7365.8 } };
     const hourHigh = series(7365.8, { m5: () => ({ h: 7371.3, l: 7348.7 }) });
     await expect(open(hourHigh, fakeClient(chaseState))({ ...long, entry_price: undefined, stop: 7346, take_profit: 7430, level: 7371, level_source: "event" })).rejects.toThrow("opening orders must be limit orders");
@@ -384,20 +431,43 @@ describe("entry rules: limits at levels, with a real stop and a reason", () => {
     await expect(open(forming)({ ...long, entry_price: 6800, stop: 6740, take_profit: 6920, level: 6800, level_source: "1d" })).rejects.toThrow("last 10 closed 1d");
   });
 
-  test("level and level_source are required, an event level needs only the tolerance", async () => {
+  const H_ = (h: number) => h * 3_600_000;
+  test("level and level_source are required; an \"event\" level needs a known event for the asset's group", async () => {
     await expect(open()({ ...long, level: undefined })).rejects.toThrow("level and level_source are required");
+    await expect(open()({ ...long, level_source: "event", level: 6990 })).rejects.toThrow('level_source "event" needs a known scheduled event for indices');
+    const nfp = (t: number, markets = "indices, gold"): EventRec => ({ t, name: "NFP", markets, pre: false, post: false });
+    events = [nfp(NOW + 6 * 3_600_000)];
     await open()({ ...long, level_source: "event", level: 6990 });
     await expect(open()({ ...long, level_source: "event", level: 6900 })).rejects.toThrow("not within 0.15%");
+    for (const bad of [nfp(NOW + 73 * 3_600_000), nfp(NOW - 3 * 3_600_000), nfp(NOW + H_(1), "oil")]) { events = [bad]; await expect(open()({ ...long, level_source: "event", level: 6990 })).rejects.toThrow('needs a known scheduled event'); }
+    events = [nfp(NOW - 3_600_000)]; // an event of the last 2 hours still counts (the post-event retest)
+    await open()({ ...long, level_source: "event", level: 6990 });
+    events = [nfp(NOW + H_(2), "all markets")];
+    await open()({ ...long, level_source: "event", level: 6990 });
   });
 
-  test("daily cap: the fourth entry of the UTC day is refused; a dry run is not counted", async () => {
+  test("daily cap: the fourth entry of the UTC day is refused; a dry run does not use a slot", async () => {
     entries = 3;
     await expect(open()(long)).rejects.toThrow("already 3 new entries today (max 3)");
     entries = 2;
     await open()(long);
-    expect(onEntry).toBe(1);
+    expect(entries).toBe(3);
+    entries = 2;
     expect(await open(series(), fakeClient(), { dry: true })(long)).toStartWith("DRY_RUN");
-    expect(onEntry).toBe(1);
+    expect(entries).toBe(2); // the slot went back
+    expect(released).toBe(1);
+  });
+
+  test("the slot is taken before the order goes out, so two parallel entries cannot both use the last one; a failed send gives it back", async () => {
+    entries = 2;
+    const both = await Promise.allSettled([open()(long), open()({ ...long, entry_price: 6985, stop: 6925, take_profit: 7105, level: 6992 })]);
+    expect(both.map((r) => r.status).sort()).toEqual(["fulfilled", "rejected"]);
+    expect(entries).toBe(3);
+    entries = 0; released = 0;
+    const failing = { ...fakeClient(), bracket: async () => { throw new Error("Propr 502"); } } as DeskClient;
+    await expect(open(series(), failing)(long)).rejects.toThrow("Propr 502");
+    expect(entries).toBe(0);
+    expect(released).toBe(1);
   });
 
   test("cooldown after a stop-out on the same asset only", async () => {
@@ -407,7 +477,7 @@ describe("entry rules: limits at levels, with a real stop and a reason", () => {
     await open()(long);
     stopout = NOW - 60 * 60_000;
     const other = { ...long, asset: "xyz:XYZ100", entry_price: 26900, stop: 26700, take_profit: 27300, level: 26900, level_source: "event" };
-    const t = makeTools({ client: fakeClient(), dry: () => false, paused: () => false, journal: () => {}, thesisFile: thesisPath, rules: { cfg: () => cfg, candles: series(27000), now: () => NOW, blackout: () => null, entriesToday: () => 0, lastStopoutAt: (a) => (a === "xyz:SP500" ? stopout : null), onEntry: () => {} } }).find((x) => x.name === "open_bracket")!;
+    const t = makeTools({ client: fakeClient(), dry: () => false, paused: () => false, journal: () => {}, thesisFile: thesisPath, rules: { cfg: () => cfg, candles: series(27000), now: () => NOW, blackout: () => null, events: () => [{ t: NOW + 3_600_000, name: "NFP", markets: "indices", pre: false, post: false }], entriesToday: () => 0, reserveEntry: () => true, releaseEntry: () => {}, lastStopoutAt: (a) => (a === "xyz:SP500" ? stopout : null) } }).find((x) => x.name === "open_bracket")!;
     await t.run(other);
     expect(sent).toHaveLength(2);
   });

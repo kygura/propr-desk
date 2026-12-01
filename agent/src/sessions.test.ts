@@ -67,20 +67,35 @@ test("each window has its own pre/post: the MOC window wakes at T-20 and never a
   expect(dueSessions(utc(2026, 12, 3, 22, 30), new Set()).map((d) => d.reason)).toContain("session T-90: Tokyo open (SP500, NASDAQ) at 2026-12-04T00:00Z");
 });
 
-test("the ledger fires each window once, remembers it across a restart, and forgets old ones", () => {
+test("the ledger offers a window until its tick completes, then never again (also after a restart), and forgets old ones", () => {
   const f = join(mkdtempSync(join(tmpdir(), "sess-")), "spend.json");
-  let now = utc(2026, 12, 3, 13, 0); // 14:30Z - 90m = 13:00Z: the US open's pre wake (and the NYMEX settlement's pre wake is 18:00Z)
+  let now = utc(2026, 12, 3, 13, 0); // 14:30Z - 90m = 13:00Z: the US open's pre wake
   const l = createLedger(f, () => now);
-  const first = l.consumeSessions();
+  const first = l.peekDue();
   expect(first.map((d) => d.reason)).toEqual(["session T-90: US cash open (all markets) at 2026-12-03T14:30Z"]);
-  expect(l.consumeSessions()).toEqual([]); // once
-  now += 5 * 60_000;
-  expect(createLedger(f, () => now).consumeSessions()).toEqual([]); // and a restart does not repeat it
+  expect(l.peekDue()).toEqual([]); // handed out: not offered again at once ...
+  now += 6 * 60_000;
+  expect(l.peekDue().map((d) => d.reason)).toEqual(first.map((d) => d.reason)); // ... but retried after 5 minutes, because its tick never completed
+  l.markDone(first.map((d) => d.key));
+  now += 6 * 60_000;
+  expect(l.peekDue()).toEqual([]);
+  expect(createLedger(f, () => now).peekDue()).toEqual([]); // a restart does not repeat it
   now = utc(2026, 12, 3, 14, 40);
-  expect(l.consumeSessions().map((d) => d.reason)).toEqual(["session T+10: US cash open (all markets) was due 2026-12-03T14:30Z"]);
+  const post = l.peekDue();
+  expect(post.map((d) => d.reason)).toEqual(["session T+10: US cash open (all markets) was due 2026-12-03T14:30Z"]);
+  l.markDone(post.map((d) => d.key));
   now = utc(2026, 12, 6, 0, 0);
-  l.consumeSessions();
-  expect(Object.keys(l.state.sessionsFired).every((k) => !k.includes("2026-12-03") && Number(k.split("|")[1]) > utc(2026, 12, 3, 20))).toBe(true);
+  l.peekDue();
+  expect(Object.keys(l.state.sessionsFired).every((k) => Number(k.split("|")[1]) > utc(2026, 12, 3, 20))).toBe(true);
+});
+
+test("a window that expires unhandled is simply gone: a post wake is not offered after T+60m", () => {
+  const f = join(mkdtempSync(join(tmpdir(), "sess-")), "spend.json");
+  let now = utc(2026, 12, 3, 14, 41);
+  const l = createLedger(f, () => now);
+  expect(l.peekDue().map((d) => d.reason).some((r) => r.includes("T+10: US cash open"))).toBe(true);
+  now = utc(2026, 12, 3, 15, 31); // 61 minutes after
+  expect(l.peekDue().map((d) => d.reason).some((r) => r.includes("US cash open"))).toBe(false);
 });
 
 test("nextSessions lists the coming windows with their markets for the Agent tab and the TUI", () => {

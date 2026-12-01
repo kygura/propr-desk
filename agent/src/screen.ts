@@ -3,6 +3,7 @@ import type { State } from "../../client/src/index.js";
 import { labelOf as label } from "../../backend/src/assets.js";
 import type { Mode } from "./budget.js";
 import { isBigMove } from "./context.js";
+import { classifyWake } from "./wake.js";
 
 const HOUR = 3_600_000;
 export const STOP_NEAR_PCT = 0.3;
@@ -32,7 +33,8 @@ export function levelsNear(s: Book, nearPct: number): { key: string; text: strin
  * HARD triggers go to the senior decider at once: a position that opened, changed or closed, a manual tick, a narrative flip, a move of 0.8% or more.
  * SOFT ones (a stop or order level near price, a stale entry, a smaller move, the quiet backstop) are debounced by their key and go to the manager.
  */
-export interface Trigger { tier: "hard" | "soft"; key: string; reason: string }
+export type TriggerKind = "fill-open-close" | "fill-change" | "event" | "session" | "flip" | "manual" | "bigmove" | "first" | "stop" | "level" | "stale" | "move" | "quiet";
+export interface Trigger { tier: "hard" | "soft"; kind: TriggerKind; key: string; reason: string }
 
 export interface TriggerIn {
   wake: string; mode: Mode; state?: Book; stale: { orderId: string; text: string }[];
@@ -47,22 +49,23 @@ export interface TriggerIn {
 export function triggers(i: TriggerIn): Trigger[] {
   if (i.mode === "exhausted") return [];
   const out: Trigger[] = [];
-  if (/^position /.test(i.wake)) out.push({ tier: "hard", key: `fill:${i.wake}`, reason: i.wake });
+  const wakes = classifyWake(i.wake);
+  for (const w of wakes) if (w.kind === "position-open-close" || w.kind === "position-change") out.push({ tier: "hard", kind: w.kind === "position-change" ? "fill-change" : "fill-open-close", key: `fill:${w.text}`, reason: w.text });
   if (i.mode === "restricted") return out;
+  for (const w of wakes) if (w.kind === "event" || w.kind === "session") out.push({ tier: "hard", kind: w.kind, key: `scheduled:${w.text}`, reason: w.text }); // a scheduled catalyst or session window: plan before, react after
+  if (i.flip) out.push({ tier: "hard", kind: "flip", key: i.flip, reason: i.flip });
+  if (wakes.some((w) => w.kind === "manual")) out.push({ tier: "hard", kind: "manual", key: "manual", reason: "manual tick" });
   const big = isBigMove(i.wake);
-  if (/^(event|session) T[-+]\d+:/.test(i.wake)) out.push({ tier: "hard", key: `scheduled:${i.wake}`, reason: i.wake }); // a scheduled catalyst or session window: plan before, react after
-  if (i.flip) out.push({ tier: "hard", key: i.flip, reason: i.flip });
-  if (i.wake === "manual") out.push({ tier: "hard", key: "manual", reason: "manual tick" });
-  if (big) out.push({ tier: "hard", key: `bigmove:${i.wake}`, reason: `big move: ${i.wake}` });
-  if (i.lastEscalationAt === null) out.push({ tier: "hard", key: "first", reason: "no escalation yet" });
+  if (big) out.push({ tier: "hard", kind: "bigmove", key: `bigmove:${i.wake}`, reason: `big move: ${i.wake}` });
+  if (i.lastEscalationAt === null) out.push({ tier: "hard", kind: "first", key: "first", reason: "no escalation yet" });
   if (i.state) {
-    for (const s of stopsNear(i.state)) out.push({ tier: "soft", key: `stop:${s.orderId}:${s.trigger}`, reason: s.text });
-    for (const l of levelsNear(i.state, i.nearPct)) out.push({ tier: "soft", key: l.key, reason: l.text });
+    for (const s of stopsNear(i.state)) out.push({ tier: "soft", kind: "stop", key: `stop:${s.orderId}:${s.trigger}`, reason: s.text });
+    for (const l of levelsNear(i.state, i.nearPct)) out.push({ tier: "soft", kind: "level", key: l.key, reason: l.text });
   }
-  for (const o of i.stale) out.push({ tier: "soft", key: `stale:${o.orderId}`, reason: o.text });
-  const move = !big && i.wake.match(/^(\S+) [+-]?\d+(?:\.\d+)?% in \d+m$/);
-  if (move) out.push({ tier: "soft", key: `move:${move[1]}`, reason: i.wake });
-  if (i.lastEscalationAt !== null && i.now - i.lastEscalationAt >= i.maxQuietHours * HOUR) out.push({ tier: "soft", key: "quiet", reason: `quiet for ${i.maxQuietHours}h` });
+  for (const o of i.stale) out.push({ tier: "soft", kind: "stale", key: `stale:${o.orderId}`, reason: o.text });
+  const move = !big && wakes.find((w) => w.kind === "move");
+  if (move) out.push({ tier: "soft", kind: "move", key: `move:${move.label}`, reason: move.text });
+  if (i.lastEscalationAt !== null && i.now - i.lastEscalationAt >= i.maxQuietHours * HOUR) out.push({ tier: "soft", kind: "quiet", key: "quiet", reason: `quiet for ${i.maxQuietHours}h` });
   return out;
 }
 
@@ -86,7 +89,7 @@ export function buildSnapshot(i: SnapshotIn): string {
   const ord = s.orders.slice(0, 12).map((o) => `ORD ${label(o.asset)} ${o.type} ${o.side} ${o.price ?? o.triggerPrice ?? "-"} qty ${o.quantity}${o.reduceOnly ? " reduce" : ""} id=${o.orderId.slice(-8)}`);
   const a = s.account;
   return cut([
-    `${new Date(i.now).toISOString().slice(0, 16).replace("T", " ")}Z wake: ${cut(i.wake, 100)} | mode ${i.aggressiveness} | last escalation ${i.sinceEscalationMin === null ? "never" : i.sinceEscalationMin + "m ago"}`,
+    `${new Date(i.now).toISOString().slice(0, 16).replace("T", " ")}Z wake: ${cut(i.wake, 100)} | aggressiveness ${i.aggressiveness} | last escalation ${i.sinceEscalationMin === null ? "never" : i.sinceEscalationMin + "m ago"}`,
     `bal ${a.balance} upnl ${a.totalUnrealizedPnl} avail ${a.availableBalance} margin ${a.totalInitialMargin} | mids ${Object.entries(s.mids).map(([k, v]) => `${label(k)} ${v}`).join(" ")}`,
     ...(pos.length ? pos : ["no positions"]), ...(ord.length ? ord : ["no working orders"]),
     ...i.candles.map((c) => cut(c, 200)), ...i.stale.slice(0, 3).map((x) => cut(x, 200)),

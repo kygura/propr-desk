@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { fetchDesk, fetchMids, wakeReason, type Snap, type WakeCfg } from "./wake";
+import { classifyWake, fetchDesk, fetchMids, wakeReason, type Snap, type WakeCfg } from "./wake";
 
 const cfg: WakeCfg = { movePct: 0.35, nearPct: 0.15, minGapSec: 180, tickSec: 1800 };
 const T0 = 1_000_000_000_000;
@@ -67,10 +67,39 @@ describe("pollers (mocked fetch)", () => {
       positions: [{ asset: "xyz:SP500", positionSide: "short", quantity: "66.4" }],
       orders: [{ asset: "xyz:SP500", price: "7424.9" }, { asset: "xyz:SP500", triggerPrice: "7506.5" }],
     }) } as any;
-    expect(await fetchDesk(desk)).toEqual({
+    expect(await fetchDesk(desk)).toEqual<any>({
       positions: { "xyz:SP500 short": "66.4" },
       full: [expect.objectContaining({ asset: "xyz:SP500", quantity: "66.4" })],
+      orders: [{ asset: "xyz:SP500", price: "7424.9" }, { asset: "xyz:SP500", triggerPrice: "7506.5" }],
       levels: [{ asset: "xyz:SP500", px: 7424.9 }, { asset: "xyz:SP500", px: 7506.5 }],
     });
+  });
+});
+
+describe("classifyWake: the one place a wake reason is read back", () => {
+  const kinds = (w: string) => classifyWake(w).map((x) => x.kind);
+  test("each kind the wake loop and the schedule produce", () => {
+    expect(kinds("scheduled")).toEqual(["scheduled"]);
+    expect(kinds("manual")).toEqual(["manual"]);
+    expect(kinds("startup")).toEqual(["startup"]);
+    expect(kinds("position opened: xyz:SP500 long - -> 1")).toEqual(["position-open-close"]);
+    expect(kinds("position closed: xyz:SP500 long 1 -> -")).toEqual(["position-open-close"]);
+    expect(kinds("position changed: xyz:SP500 long 1 -> 2")).toEqual(["position-change"]);
+    expect(kinds("SP500 7006 within 0.15% of order level 7015")).toEqual(["level"]);
+    expect(kinds("event T-90: NFP (indices) at 2026-12-04T13:30Z")).toEqual(["event"]);
+    expect(kinds("session T+10: US cash open (all markets) was due 2026-12-03T14:30Z")).toEqual(["session"]);
+    expect(kinds("whatever")).toEqual(["other"]);
+  });
+  test("a move carries its size and market; moments joined with | are classified one by one", () => {
+    expect(classifyWake("NASDAQ -1.10% in 12m")[0]).toMatchObject({ kind: "move", pct: -1.1, label: "NASDAQ" });
+    expect(kinds("event T-90: NFP (indices) at x | session T-90: US cash open (all markets) at y")).toEqual(["event", "session"]);
+  });
+  test("it reads exactly what wakeReason writes", () => {
+    const cfg2 = { movePct: 0.35, nearPct: 0.15, minGapSec: 180, tickSec: 1800 };
+    const w = wakeReason(cfg2, snap(T0), snap(T0 + min(7), 7000 * 0.99), []);
+    expect(classifyWake(w!)[0]).toMatchObject({ kind: "move", label: "SP500" });
+    expect(classifyWake(w!)[0]!.pct).toBeCloseTo(-1, 1);
+    const pos = wakeReason(cfg2, snap(T0), snap(T0 + min(7), 7000, 27000, { "xyz:SP500 long": "1" }), []);
+    expect(kinds(pos!)).toEqual(["position-open-close"]);
   });
 });

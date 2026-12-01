@@ -257,3 +257,30 @@ test("every heartbeat carries today's LLM budget, read fresh at send time", asyn
   expect(sent.map((b) => b.budget.spentUsd)).toEqual([1, 8.5]);
   expect(sent[1].budget).toMatchObject({ screens: 3, escalations: 1 });
 });
+
+test("state-file problems ride on every heartbeat as `degraded`", async () => {
+  const { noteIssue, clearIssues } = await import("./atomic.js");
+  clearIssues(); // earlier tests in this file corrupt files on purpose
+  const c = createControl(desk, false, opts());
+  await c.beat({}, true);
+  expect(sent[0].degraded).toBeUndefined();
+  noteIssue("state file corrupt: spend.json");
+  await c.beat({}, true);
+  expect(sent[1].degraded).toBe("state file corrupt: spend.json");
+  clearIssues();
+});
+
+test("a corrupt saved config is moved aside and the agent starts paused, not on invented settings", async () => {
+  const { readdirSync } = await import("node:fs");
+  const { clearIssues } = await import("./atomic.js");
+  const d = dir(), stateFile = join(d, "agent-config.json");
+  writeFileSync(stateFile, "{ nope");
+  down = true;
+  const quiet = console.error; console.error = () => {};
+  try {
+    const c = createControl(desk, false, opts({ stateFile }));
+    expect(await c.start()).toBe("paused");
+    expect(c.paused).toBe(true);
+  } finally { console.error = quiet; clearIssues(); }
+  expect(readdirSync(d).some((n) => n.startsWith("agent-config.json.corrupt-"))).toBe(true);
+});

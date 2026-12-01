@@ -33,7 +33,7 @@ test("HARD: position opened / changed / closed, manual tick, narrative flip, a m
 
 test("SOFT: a stop near price, an order level touched, a stale entry, a smaller move, the quiet backstop", () => {
   const s = triggers({ ...base, state: near });
-  expect(s).toEqual([{ tier: "soft", key: "stop:urn:prp-order:s1:6985", reason: expect.stringContaining("SP500 stop 6985") }]);
+  expect(s).toEqual([{ tier: "soft", kind: "stop", key: "stop:urn:prp-order:s1:6985", reason: expect.stringContaining("SP500 stop 6985") }]);
   const entry = { ...stop("7005"), orderId: "e1", type: "limit", side: "buy", reduceOnly: false, price: "7005", triggerPrice: undefined }; // 0.07% away
   expect(triggers({ ...base, state: state({ orders: [entry] }) })[0]).toMatchObject({ tier: "soft", key: "level:xyz:SP500:7005" });
   expect(triggers({ ...base, stale: [{ orderId: "e9", text: "STALE" }] })[0]).toMatchObject({ tier: "soft", key: "stale:e9" });
@@ -85,7 +85,7 @@ test("a typical snapshot has the pieces the screener needs", () => {
     now: NOW, wake: "scheduled", state: state({ positions: [pos], orders: [stop("6950")] }), candles: ["SP500 1h: last 7000.0 | trend up"], stale: [],
     thesis: "## Thesis\nBias long above 6950", lastDecision: "BIAS long 60% inval 6950", news: "14:00 Fed speaker", sinceEscalationMin: 95, aggressiveness: "high",
   });
-  for (const part of ["POS SP500 long 1 @6990", "stop 6950", "SP500 1h: last 7000.0", "Bias long above 6950", "BIAS long 60%", "14:00 Fed speaker", "last escalation 95m ago", "mode high"]) expect(s).toContain(part);
+  for (const part of ["POS SP500 long 1 @6990", "stop 6950", "SP500 1h: last 7000.0", "Bias long above 6950", "BIAS long 60%", "14:00 Fed speaker", "last escalation 95m ago", "aggressiveness high"]) expect(s).toContain(part);
   expect(estTokens(s)).toBeLessThan(600);
 });
 

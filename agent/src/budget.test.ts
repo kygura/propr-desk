@@ -81,3 +81,49 @@ test("a narrative flip is stored with the digest, survives a restart and a day c
   expect(l.state.pendingFlip).toBeNull();
   expect(createLedger(f, () => now).state.pendingFlip).toBeNull();
 });
+
+test("an unreadable spend file FAILS CLOSED: moved aside, budget exhausted until the next UTC midnight (also after a restart), and only a user tick recovers", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ledger-"));
+  const f = join(dir, "spend.json");
+  require("node:fs").writeFileSync(f, "{ half a file");
+  let now = Date.UTC(2026, 11, 2, 22, 0);
+  const quiet = console.error; console.error = () => {};
+  let l: ReturnType<typeof createLedger>;
+  try { l = createLedger(f, () => now); } finally { console.error = quiet; }
+  expect(require("node:fs").readdirSync(dir).some((n: string) => n.startsWith("spend.json.corrupt-"))).toBe(true);
+  expect(l.mode(10)).toBe("exhausted");
+  expect(l.info(10).mode).toBe("exhausted");
+  expect(l.state.usd).toBe(0); // the spend is unknown, not zero: it is the mode that fails closed
+  now += 60_000;
+  expect(createLedger(f, () => now).mode(10)).toBe("exhausted"); // a restart does not reopen it
+  now = Date.UTC(2026, 11, 3, 0, 1);
+  expect(createLedger(f, () => now).mode(10)).toBe("ok"); // the next UTC day does
+  now = Date.UTC(2026, 11, 2, 23, 0);
+  const again = createLedger(f, () => now);
+  expect(again.mode(10)).toBe("exhausted");
+  again.recover(); // a user's tick
+  expect(again.mode(10)).toBe("ok");
+  expect(createLedger(f, () => now).mode(10)).toBe("ok");
+});
+
+test("a file with the wrong shape is corrupt too; a missing file is just a new day", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ledger-"));
+  const f = join(dir, "spend.json");
+  require("node:fs").writeFileSync(f, JSON.stringify({ hello: "world" }));
+  const quiet = console.error; console.error = () => {};
+  try { expect(createLedger(f, () => Date.UTC(2026, 11, 2, 10)).mode(10)).toBe("exhausted"); } finally { console.error = quiet; }
+  expect(createLedger(join(dir, "none.json"), () => Date.UTC(2026, 11, 2, 10)).mode(10)).toBe("ok");
+});
+
+test("entry slots are taken and given back atomically; the day's count resets at midnight", () => {
+  let now = Date.UTC(2026, 11, 2, 23, 59);
+  const l = createLedger(null, () => now);
+  expect([l.reserveEntry(2), l.reserveEntry(2), l.reserveEntry(2)]).toEqual([true, true, false]);
+  l.releaseEntry();
+  expect(l.reserveEntry(2)).toBe(true);
+  l.releaseEntry(); l.releaseEntry(); l.releaseEntry(); // never below zero
+  expect(l.state.entriesToday).toBe(0);
+  l.reserveEntry(2);
+  now = Date.UTC(2026, 11, 3, 0, 1);
+  expect(l.state.entriesToday).toBe(0);
+});

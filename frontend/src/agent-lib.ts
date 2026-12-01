@@ -21,6 +21,7 @@ export function health(v: AgentView, now = Date.now()): Health {
   const { status, config, stale } = v;
   if (!status) return { state: "never", why: "never reported" };
   if (stale) return { state: "stale", why: "no heartbeat for over 5 minutes" };
+  if (status.degraded) return { state: "degraded", why: status.degraded };
   const last = status.lastTick;
   if (!config.paused && last) {
     if (last.stopReason?.startsWith("error")) return { state: "degraded", why: `last tick failed: ${last.stopReason}` };

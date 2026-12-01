@@ -12,14 +12,16 @@ export interface AssetInfo {
   maxLeverage: number;
   /** The tournament's cap on the notional of one position (USD). */
   capNotional: number;
+  /** What drives it: scheduled events and the news digest name these groups. */
+  group: "indices" | "gold" | "oil";
 }
 
 export const ASSETS: Record<AssetId, AssetInfo> = {
-  "xyz:SP500": { label: "SP500", szDecimals: 3, maxLeverage: 40, capNotional: 1_000_000 },
-  "xyz:XYZ100": { label: "NASDAQ", szDecimals: 4, maxLeverage: 40, capNotional: 1_000_000 },
-  "xyz:GOLD": { label: "GOLD", szDecimals: 4, maxLeverage: 20, capNotional: 770_000 },
-  "xyz:CL": { label: "WTI", szDecimals: 3, maxLeverage: 10, capNotional: 1_000_000 },
-  "xyz:BRENTOIL": { label: "BRENT", szDecimals: 2, maxLeverage: 10, capNotional: 680_000 },
+  "xyz:SP500": { label: "SP500", szDecimals: 3, maxLeverage: 40, capNotional: 1_000_000, group: "indices" },
+  "xyz:XYZ100": { label: "NASDAQ", szDecimals: 4, maxLeverage: 40, capNotional: 1_000_000, group: "indices" },
+  "xyz:GOLD": { label: "GOLD", szDecimals: 4, maxLeverage: 20, capNotional: 770_000, group: "gold" },
+  "xyz:CL": { label: "WTI", szDecimals: 3, maxLeverage: 10, capNotional: 1_000_000, group: "oil" },
+  "xyz:BRENTOIL": { label: "BRENT", szDecimals: 2, maxLeverage: 10, capNotional: 680_000, group: "oil" },
 };
 
 export const ASSET_LIST = ASSET_IDS.map((id) => ({ id, ...ASSETS[id] }));

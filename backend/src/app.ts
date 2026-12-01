@@ -4,9 +4,9 @@ import { deleteCookie, getSignedCookie, setSignedCookie } from "hono/cookie";
 import { csrf } from "hono/csrf";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
-import { agentConfigOrDefault, agentRoutes } from "./agent.js";
+import { agentConfigOrFail, agentRoutes } from "./agent.js";
 import { fetchCandles } from "./candles.js";
-import { entryGuardError } from "./guards.js";
+import { entryGuardError, looserStopError, tightestStop } from "./guards.js";
 import { ASSETS } from "./assets.js";
 import { queueNotify, type OrderEvent } from "./notify.js";
 import * as propr from "./propr.js";
@@ -169,16 +169,20 @@ app.post("/bracket", async (c) => {
   if (a.quantity * ref > maxNotional()) {
     return c.json({ error: `Notional ${Math.round(a.quantity * ref)} exceeds MAX_NOTIONAL ${maxNotional()}` }, 400);
   }
-  // Opening orders are limits that rest at a sensible level, with a stop that is not noise-sized and a reward worth the risk (shared with the agent).
-  const cfg = await agentConfigOrDefault();
-  let candles5m, candles4h;
-  try {
-    [candles5m, candles4h] = await Promise.all([fetchCandles(a.asset, "5m", 2), fetchCandles(a.asset, "4h", 200)]);
-  } catch (e) {
-    throw new propr.UpstreamError(502, `Cannot verify the entry: candles unavailable (${(e as Error).message})`);
+  // Strict (the default): opening orders are limits that rest, with a stop that is not noise-sized and a reward worth the risk (shared with the agent).
+  // Structural: the web / TUI user opted out of those, the account guards below stay.
+  const cfg = await agentConfigOrFail();
+  if (cfg.manualEntryRules === "strict") {
+    let candles5m, candles4h;
+    try {
+      const fast = { timeoutMs: 8_000, cacheMs: 60_000 }; // a Vercel function must not hang on Hyperliquid
+      [candles5m, candles4h] = await Promise.all([fetchCandles(a.asset, "5m", 2, fast), fetchCandles(a.asset, "4h", 200, fast)]);
+    } catch (e) {
+      throw new propr.UpstreamError(502, `Cannot verify the entry: candles unavailable (${(e as Error).message})`);
+    }
+    const entryErr = entryGuardError({ side: a.side, entry: a.entryPrice, mid, stop: a.stop, tp: a.takeProfit, cfg, now: Date.now(), candles5m, candles4h });
+    if (entryErr) return c.json({ error: entryErr }, 400);
   }
-  const entryErr = entryGuardError({ side: a.side, entry: a.entryPrice, mid, stop: a.stop, tp: a.takeProfit, cfg, now: Date.now(), candles5m, candles4h });
-  if (entryErr) return c.json({ error: entryErr }, 400);
   // The market's tournament cap and leverage rules need the account's own state; any failure to read it refuses the order.
   const [margin, positions, working, mids] = await Promise.all([
     propr.getMarginConfig(a.asset), propr.getPositions(), propr.getWorkingOrders(), propr.getMids().catch(() => ({}) as Record<string, number>),
@@ -219,6 +223,12 @@ app.post("/move-stop", async (c) => {
   if (bad) return c.json({ error: bad }, 400);
   const err = triggerError(a.positionSide, "stop_market", a.triggerPrice, await liveMid(a.asset));
   if (err) return c.json({ error: err }, 400);
+
+  // Stops only tighten: a new stop looser than the one protecting the position is refused before anything is placed.
+  const closing = a.positionSide === "long" ? "sell" : "buy"; // the order side that closes this position (the reported positionSide of a reduce-only leg is not reliable)
+  const before = (await propr.getWorkingOrders()).filter((o) => /stop/.test(o.type) && o.reduceOnly === true && o.asset === a.asset && o.side === closing);
+  const loose = looserStopError(a.positionSide, a.triggerPrice, tightestStop(a.positionSide, before.map((o) => Number(o.triggerPrice))));
+  if (loose) return c.json({ error: loose }, 400);
 
   const response = await propr.placeReduce({ ...a, type: "stop_market" }, a.clientId);
   let problem = orderProblems(response, 1);

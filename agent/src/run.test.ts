@@ -18,12 +18,13 @@ function fake(scripts: any[][]) {
   } } } } as unknown as Anthropic;
   return { anthropic, requests, consumed: () => consumed };
 }
+const ALL_TOOLS = ["get_state", "get_candles", "open_bracket", "reduce_position", "move_stop", "close_position", "cancel_order", "set_leverage", "update_thesis", "write_journal", "set_breakeven"];
 const tiers = (anthropic: Anthropic, tier: "senior" | "manager", extra: object = {}) => {
   const paid: [string, number][] = [], lines: string[] = [];
   const pay: Pay = (model, u) => (paid.push([model, u.input_tokens]), 0);
   const run = runTier(anthropic, {
     tier, cfg: { ...DEFAULT_CONFIG, deciderModel: "claude-opus-5-5", managerModel: "claude-sonnet-5-5" }, system: "SYS", header: "HEADER\n", pay, journal: (l) => void lines.push(l),
-    state: {} as any, tools: (seed) => [{ name: "base", seeded: !!seed }], seniorExtra: [{ name: "web_search" }], ...extra,
+    state: {} as any, tools: (seed) => ALL_TOOLS.map((name) => ({ name, seeded: !!seed })), seniorExtra: [{ name: "web_search" }], ...extra,
   });
   return { run, paid, lines };
 };
@@ -34,7 +35,7 @@ test("a HARD escalation goes straight to the senior model, with its effort, 4 tu
   const r = await t.run;
   expect(f.requests).toHaveLength(1);
   expect(f.requests[0]).toMatchObject({ model: "claude-opus-5-5", max_iterations: 4, output_config: { effort: "medium" } });
-  expect(f.requests[0].tools.map((x: any) => x.name)).toEqual(["base", "web_search"]);
+  expect(f.requests[0].tools.map((x: any) => x.name)).toEqual([...ALL_TOOLS, "web_search"]);
   expect(f.requests[0].messages[0].content).toBe("HEADER\nDecide now.");
   expect(r.final?.stop_reason).toBe("end_turn");
   expect(t.paid).toEqual([["claude-opus-5-5", 100]]);
@@ -45,7 +46,8 @@ test("a SOFT escalation runs the manager (Sonnet, medium, 3 turns, with escalate
   const r = await tiers(f.anthropic, "manager").run;
   expect(f.requests).toHaveLength(1);
   expect(f.requests[0]).toMatchObject({ model: "claude-sonnet-5-5", max_iterations: 3, output_config: { effort: "medium" } });
-  expect(f.requests[0].tools.map((x: any) => x.name)).toEqual(["base", "escalate_to_senior"]); // no live web for the manager
+  expect(f.requests[0].tools.map((x: any) => x.name)).toEqual(["get_state", "get_candles", "reduce_position", "move_stop", "close_position", "cancel_order", "write_journal", "set_breakeven", "escalate_to_senior"]); // no open_bracket, no update_thesis, no set_leverage, no live web
+  expect(f.requests[0].messages[0].content).toContain("cannot open positions or edit the thesis");
   expect(f.requests[0].messages[0].content).toContain("first-line manager");
   expect(r.handoff).toBeUndefined();
 });
@@ -61,8 +63,8 @@ test("escalate_to_senior ends the manager's run and starts the senior with the m
   expect(f.consumed()).toBe(2); // the manager's second message was never pulled
   expect(f.requests[1].messages[0].content).toContain("The manager handed this to you: price broke 7100, wants a flip");
   expect(f.requests[1].messages[0].content).toContain("call get_state first");
-  expect(f.requests[1].tools.map((x: any) => x.name)).toEqual(["base", "web_search"]); // the senior has no escalate tool
-  expect(f.requests[1].tools[0].seeded).toBe(false); // the seed state may be stale after the manager
+  expect(f.requests[1].tools.map((x: any) => x.name)).toEqual([...ALL_TOOLS, "web_search"]); // the senior has everything and no escalate tool
+  expect(f.requests[1].tools.filter((x: any) => "seeded" in x).every((x: any) => x.seeded === false)).toBe(true); // the seed state may be stale after the manager
   expect(t.lines).toEqual(["MANAGER escalated to senior: price broke 7100, wants a flip"]);
   expect(t.paid.map((p) => p[0])).toEqual(["claude-sonnet-5-5", "claude-opus-5-5"]); // both runs are paid at their own prices
   expect(r.iterations).toBe(2);
@@ -83,4 +85,13 @@ test("a fallback model is paid at the price of the model that really ran", async
   const paid: string[] = [];
   await runModel(f.anthropic, { model: "claude-opus-5-5", effort: "medium", maxTurns: 4, system: "s", user: "u", tools: [], pay: (m) => (paid.push(m), 0) });
   expect(paid).toEqual(["claude-sonnet-5-5"]);
+});
+
+test("the senior takes over only if the budget still allows it; otherwise the case stays with the manager", async () => {
+  const f = fake([[msg("claude-sonnet-5-5", [call("escalate_to_senior", { reason: "wants a flip" })], "tool_use")]]);
+  const t = tiers(f.anthropic, "manager", { canHandOff: () => false });
+  const r = await t.run;
+  expect(f.requests).toHaveLength(1); // no senior run
+  expect(t.lines).toEqual(["MANAGER wanted to escalate (wants a flip) but the budget no longer allows it"]);
+  expect(r.handoff).toBeUndefined();
 });

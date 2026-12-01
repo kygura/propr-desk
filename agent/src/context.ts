@@ -1,5 +1,7 @@
 import { labelOf } from "../../backend/src/assets.js";
 import type { Order, Position } from "../../client/src/index.js";
+import { classifyWake } from "./wake.js";
+import { atr } from "../../backend/src/guards.js";
 
 export { fetchCandles, type Candle } from "../../backend/src/candles.js";
 import type { Candle } from "../../backend/src/candles.js";
@@ -24,14 +26,10 @@ function stats(rows: Candle[]) {
   const win = rows.slice(-20);
   const mean = win.reduce((s, k) => s + k.c, 0) / win.length;
   const dev = ((last.c - mean) / mean) * 100;
-  const tr = rows.slice(-14).map((k, i, a) => {
-    const prev = i ? a[i - 1]!.c : rows[rows.length - a.length - 1]?.c ?? k.o;
-    return Math.max(k.h - k.l, Math.abs(k.h - prev), Math.abs(k.l - prev));
-  });
-  const atr = tr.reduce((s, x) => s + x, 0) / tr.length;
+  const atrV = atr(rows); // the same ATR14 the stop floor uses (guards.ts)
   return {
     last: last.c, day: range(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate())), h24: range(last.t - 24 * HOUR),
-    trend: dev > 0.1 ? "up" : dev < -0.1 ? "down" : "flat", dev, bars: win.length, atr, atrPct: (atr / last.c) * 100,
+    trend: dev > 0.1 ? "up" : dev < -0.1 ? "down" : "flat", dev, bars: win.length, atr: atrV, atrPct: atrV === null ? null : (atrV / last.c) * 100,
   };
 }
 const signedPct = (n: number) => `${n >= 0 ? "+" : ""}${n.toFixed(2)}%`;
@@ -41,7 +39,7 @@ export function summarizeCandles(asset: string, interval: string, rows: Candle[]
   const name = `${labelOf(asset)} ${interval}`;
   const t = stats(rows);
   if (!t) return `${name}: no candles`;
-  return `${name}: last ${px(t.last)} | UTC day ${t.day} | 24h ${t.h24} | trend ${t.trend} (${signedPct(t.dev)} vs ${t.bars}-bar mean) | ATR14 ${px(t.atr)} (${t.atrPct.toFixed(2)}%)`;
+  return `${name}: last ${px(t.last)} | UTC day ${t.day} | 24h ${t.h24} | trend ${t.trend} (${signedPct(t.dev)} vs ${t.bars}-bar mean)${t.atr === null ? "" : ` | ATR14 ${px(t.atr)} (${t.atrPct!.toFixed(2)}%)`}`;
 }
 
 /** One line per asset for every timeframe together (the screener's budget does not grow with the number of markets). `byInterval` is keyed by interval. */
@@ -49,15 +47,12 @@ export function summarizeAsset(asset: string, byInterval: Record<string, Candle[
   const ivs = Object.entries(byInterval).flatMap(([iv, rows]) => { const t = stats(rows); return t ? [[iv, t] as const] : []; });
   if (!ivs.length) return `${labelOf(asset)}: no candles`;
   const [, main] = ivs.find(([iv]) => iv === "1h") ?? ivs[0]!;
-  return `${labelOf(asset)} ${px(main.last)} | day ${main.day} | 24h ${main.h24} | ${ivs.map(([iv, t]) => `${iv} ${t.trend} ${signedPct(t.dev)} atr ${t.atrPct.toFixed(2)}%`).join(" | ")}`;
+  return `${labelOf(asset)} ${px(main.last)} | day ${main.day} | 24h ${main.h24} | ${ivs.map(([iv, t]) => `${iv} ${t.trend} ${signedPct(t.dev)}${t.atrPct === null ? "" : ` atr ${t.atrPct.toFixed(2)}%`}`).join(" | ")}`;
 }
 
 export const BIG_MOVE_PCT = 0.8;
-/** A wake reason that is a big price move: "SP500 +0.92% in 7m" with at least BIG_MOVE_PCT. */
-export const isBigMove = (wake: string) => {
-  const m = wake.match(/([+-]?\d+(?:\.\d+)?)% in \d+m/);
-  return !!m && !wake.includes("within") && Math.abs(Number(m[1])) >= BIG_MOVE_PCT;
-};
+/** A wake that is a big price move (BIG_MOVE_PCT or more in either direction). */
+export const isBigMove = (wake: string) => classifyWake(wake).some((w) => w.kind === "move" && Math.abs(w.pct!) >= BIG_MOVE_PCT);
 
 export const BIG_MOVE_GAP_MIN = 15; // a big move forces a news check at most this often
 

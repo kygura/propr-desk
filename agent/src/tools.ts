@@ -1,9 +1,11 @@
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
+import { writeAtomic } from "./atomic.js";
 import { z } from "zod";
 import { ASSET_IDS, ASSET_LIST, ASSETS, isAsset, targetFor, type AssetId } from "../../backend/src/assets.js";
 import { closedOnly, type Candle } from "../../backend/src/candles.js";
-import { entryGuardError, levelError, limitEntryError, SWING_BARS, swingLevels, thesisPrices, type LevelSource } from "../../backend/src/guards.js";
-import { beKey, breakevenError, type BreakevenStore } from "./breakeven.js";
+import { entryGuardError, looserStopError, levelError, limitEntryError, SWING_BARS, swingLevels, thesisPrices, type LevelSource } from "../../backend/src/guards.js";
+import { breakevenError, currentStop, planFromOrder, planFromPosition, type BreakevenStore } from "./breakeven.js";
+import { BLACKOUT_AFTER_MIN, BLACKOUT_BEFORE_MIN, eventForAsset, type EventRec } from "./events.js";
 import { candleLines, fetchCandles } from "./context.js";
 import { MAX_LEVERAGE } from "../../backend/src/limits.js";
 import { bracketError, capError, exposureUsd, leverageError, leverageGuardError, qtyError, triggerError } from "../../backend/src/schema.js";
@@ -20,8 +22,12 @@ export interface EntryRules {
   now?: () => number;
   blackout: () => { name: string } | null;
   entriesToday: () => number;
+  /** The known scheduled events: an "event" level must be anchored to one. */
+  events: () => EventRec[];
+  /** Take one of the day's entry slots, atomically with the check; false when none is left. Release it when the order was not placed. */
+  reserveEntry: () => boolean;
+  releaseEntry: () => void;
   lastStopoutAt: (asset: string) => number | null;
-  onEntry: () => void;
 }
 
 export interface Ctx {
@@ -59,13 +65,14 @@ const HALF = MAX_ENTRY_NOTIONAL / 2;
 async function checkEntryRules(r: EntryRules, thesisFile: string, a: { asset: string; side: "long" | "short"; stop: number; take_profit: number; entry_price?: number; level?: number; level_source?: LevelSource; aligned?: boolean }, mid: number, notional: number): Promise<void> {
   const c = r.cfg(), now = r.now?.() ?? Date.now(), id = a.asset as AssetId;
   const ev = r.blackout();
-  if (ev) throw new Error(`no new entries from 30 minutes before to 15 minutes after ${ev.name}`);
+  if (ev) throw new Error(`no new entries from ${BLACKOUT_BEFORE_MIN} minutes before to ${BLACKOUT_AFTER_MIN} minutes after ${ev.name}`);
   if (r.entriesToday() >= c.maxNewEntriesPerDay) throw new Error(`already ${r.entriesToday()} new entries today (max ${c.maxNewEntriesPerDay}): wait for tomorrow's UTC day`);
   const out = r.lastStopoutAt(id);
   if (out !== null && now - out < c.reentryCooldownMin * 60_000) throw new Error(`${ASSETS[id].label} stopped out ${Math.round((now - out) / 60_000)}m ago: no re-entry for ${c.reentryCooldownMin}m`);
   const lim = limitEntryError(a.side, a.entry_price, mid, c.minEntryOffsetPct);
   if (lim) throw new Error(lim);
   if (a.level === undefined || !a.level_source) throw new Error("level and level_source are required");
+  if (a.level_source === "event" && !eventForAsset(r.events(), id, now)) throw new Error(`level_source "event" needs a known scheduled event for ${ASSETS[id].group} within the next 72h or the last 2h: none is in the digest`);
   const get = r.candles ?? fetchCandles;
   let c5: Candle[], c4h: Candle[], c1d: Candle[];
   try {
@@ -154,7 +161,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, targ
       description: "OHLC candles from Hyperliquid, oldest first, as 'MM-DD HH:MM o h l c' lines (UTC, last 300).",
       inputSchema: z.object({
         asset,
-        interval: z.enum(["5m", "15m", "1h", "4h", "1d"]).default("1h"),
+        interval: z.enum(["5m", "1h", "4h", "1d"]).default("1h"),
         hours: z.number().int().min(1).max(2160).default(48).describe("lookback window in hours"),
       }),
       run: async ({ asset, interval = "1h", hours = 48 }) => {
@@ -210,13 +217,24 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, targ
         if (margin > MAX_MARGIN_FRAC * Number(s.account.balance)) {
           throw new Error(`margin would be ${Math.round(margin)}, over ${MAX_MARGIN_FRAC * 100}% of balance (at ${lev}x leverage)`);
         }
-        const out = await mutate(
-          `OPEN ${a.side} ${a.asset} qty=${a.quantity} entry=${a.entry_price ?? "MKT"} SL=${a.stop} TP=${a.take_profit}${a.breakeven_at ? ` BE@${a.breakeven_at}` : ""} | ${a.reason}`,
-          () => client.bracket({ asset: a.asset as AssetId, side: a.side, quantity: a.quantity, stop: a.stop, takeProfit: a.take_profit, entryPrice: a.entry_price, note: a.reason }),
-        );
-        const sent = !/^(PAUSED|DRY_RUN)/.test(out); // only an order that was really sent counts or is remembered
-        if (sent) rules?.onEntry();
-        if (a.breakeven_at !== undefined && sent) breakeven!.set(a.asset, a.side, a.breakeven_at);
+        if (rules && !rules.reserveEntry()) throw new Error(`no entry slot left today (max ${rules.cfg().maxNewEntriesPerDay} new entries per UTC day)`); // check and take it in one step: two parallel calls cannot both pass
+        let placed: MutationResult | undefined;
+        let out: string;
+        try {
+          out = await mutate(
+            `OPEN ${a.side} ${a.asset} qty=${a.quantity} entry=${a.entry_price ?? "MKT"} SL=${a.stop} TP=${a.take_profit}${a.breakeven_at ? ` BE@${a.breakeven_at}` : ""} | ${a.reason}`,
+            async () => (placed = await client.bracket({ asset: a.asset as AssetId, side: a.side, quantity: a.quantity, stop: a.stop, takeProfit: a.take_profit, entryPrice: a.entry_price, note: a.reason })),
+          );
+        } catch (e) {
+          rules?.releaseEntry();
+          throw e;
+        }
+        if (!placed) { rules?.releaseEntry(); return out; } // paused or dry: nothing was placed, the slot goes back
+        const entryId = placed.orderIds[0]; // the bracket is entry, stop, take profit, in that order
+        if (a.breakeven_at !== undefined) {
+          if (entryId) breakeven!.add(planFromOrder({ orderId: entryId, asset: a.asset, side: a.side, at: a.breakeven_at }, s.positions));
+          else journal(`BREAKEVEN not armed for ${a.asset}: the order response had no entry order id`);
+        }
         return out;
       },
     },
@@ -232,8 +250,8 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, targ
         if (!p) throw new Error(`${a.asset} has no open position: use breakeven_at on open_bracket`);
         const err = breakevenError(p.positionSide, Number(p.entryPrice), a.price, s.mids[a.asset]);
         if (err) throw new Error(err);
-        breakeven.set(a.asset, p.positionSide, a.price);
-        journal(`BREAKEVEN armed ${beKey(a.asset, p.positionSide)} at ${a.price} | ${a.reason}`);
+        breakeven.add(planFromPosition(p, a.price));
+        journal(`BREAKEVEN armed ${a.asset} ${p.positionSide} at ${a.price} | ${a.reason}`);
         return `ok: the stop moves to ${p.entryPrice} once the price crosses ${a.price}`;
       },
     },
@@ -294,8 +312,11 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, targ
         guardAsset(a.asset);
         const bad = qtyError(a.asset as AssetId, a.quantity);
         if (bad) throw new Error(bad);
-        const err = triggerError(a.position_side, "stop_market", a.trigger_price, mid(await client.state(), a.asset));
+        const st = await client.state();
+        const err = triggerError(a.position_side, "stop_market", a.trigger_price, mid(st, a.asset));
         if (err) throw new Error(err);
+        const loose = looserStopError(a.position_side, a.trigger_price, currentStop({ asset: a.asset, positionSide: a.position_side }, st.orders));
+        if (loose) throw new Error(loose);
         return mutate(
           `MOVE STOP ${a.asset} ${a.position_side} to ${a.trigger_price} | ${a.reason}`,
           () => client.moveStop({ positionId: a.position_id, asset: a.asset as AssetId, positionSide: a.position_side, quantity: a.quantity, triggerPrice: a.trigger_price, note: a.reason }),
@@ -327,7 +348,9 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, targ
         if (o && (o.reduceOnly === true || /stop|take_profit/.test(o.type)) && s.positions.some((p) => p.asset === o.asset)) {
           throw new Error(`${o.asset} has an open position: refusing to cancel its ${o.type} leg. Use move_stop to replace a stop, or close_position`);
         }
-        return mutate(`CANCEL ${a.order_id} | ${a.reason}`, () => client.cancel({ orderId: a.order_id, note: a.reason }));
+        const out = await mutate(`CANCEL ${a.order_id} | ${a.reason}`, () => client.cancel({ orderId: a.order_id, note: a.reason }));
+        if (!/^(PAUSED|DRY_RUN)/.test(out)) breakeven?.dropOrder(a.order_id); // a cancelled entry takes its breakeven plan with it
+        return out;
       },
     },
     {
@@ -335,7 +358,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, targ
       description: "Overwrite THESIS.md (your living bias + levels, under ~60 lines) when tape or news invalidates or sharpens it. Send the FULL new markdown, not a diff.",
       inputSchema: z.object({ thesis_markdown: z.string().min(1).max(8000), reason }),
       run: async ({ thesis_markdown, reason }: { thesis_markdown: string; reason: string }) => {
-        writeFileSync(thesisFile, thesis_markdown.trimEnd() + "\n"); // local file, not an order: allowed under DRY_RUN
+        writeAtomic(thesisFile, thesis_markdown.trimEnd() + "\n"); // local file, not an order: allowed under DRY_RUN
         journal(`THESIS UPDATE: ${reason}`);
         return "ok";
       },

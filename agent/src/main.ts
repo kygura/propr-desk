@@ -1,21 +1,23 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { betaZodTool } from "@anthropic-ai/sdk/helpers/beta/zod";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { stateIssues, writeAtomic } from "./atomic.js";
 import { join } from "node:path";
-import { clientFromEnv, type DeskClient, type Heartbeat, type Position } from "../../client/src/index.js";
+import { clientFromEnv, type DeskClient, type Heartbeat, type Order, type Position } from "../../client/src/index.js";
 import { TEXT_MAX } from "../../backend/src/limits.js";
 import { callCost, createLedger, PRICES, type LedgerHandle, type PricedModel, type Usage } from "./budget.js";
 import { INTERVALS, fetchCandles, isBigMove, newsDue, staleLine, staleSetups, summarizeAsset } from "./context.js";
 import { BEAT_MS, createControl, type Control } from "./control.js";
-import { systemPrompt } from "./prompt.js";
+import { settingsText, systemPrompt } from "./prompt.js";
 import { runTier } from "./run.js";
 import { deciderParams, NEWS_MODEL, newsParams, SCREENER_MODEL, screenerParams } from "./requests.js";
 import { assembleDigest, narrativeFlips, withoutEvents } from "./narrative.js";
 import { eventLine, parseEvents } from "./events.js";
-import { detectStopouts } from "./entries.js";
+import { detectStopouts, snapshotSeen } from "./entries.js";
+import { decide } from "./decide.js";
 import { nextSessions } from "./sessions.js";
 import { buildSnapshot, parseScreen, triggers } from "./screen.js";
-import { capReached, createSoftGate, exemptFromCap } from "./soft.js";
+import { capReached, createSoftGate } from "./soft.js";
 import { createBreakevenStore, runBreakevens, type BreakevenStore } from "./breakeven.js";
 import { ASSET_IDS } from "../../backend/src/assets.js";
 import { journalTo, makeTools, type EntryRules } from "./tools.js";
@@ -40,7 +42,7 @@ const tail = (n: number) => (existsSync(JOURNAL) ? readFileSync(JOURNAL, "utf8")
 
 /** THESIS.md is seeded once from the Thesis + Levels sections of the playbook. */
 function loadThesis(playbook: string): string {
-  if (!existsSync(THESIS)) writeFileSync(THESIS, (playbook.match(/## Thesis[\s\S]*?(?=\n## Live setups)/)?.[0] ?? "## Thesis\n(none yet)") + "\n");
+  if (!existsSync(THESIS)) writeAtomic(THESIS, (playbook.match(/## Thesis[\s\S]*?(?=\n## Live setups)/)?.[0] ?? "## Thesis\n(none yet)") + "\n");
   return readFileSync(THESIS, "utf8");
 }
 
@@ -90,22 +92,31 @@ let breakevens!: BreakevenStore; // set in main()
 const entryRules = (): EntryRules => ({
   cfg: () => ctl.cfg,
   blackout: () => ledger.blackout(),
+  events: () => ledger.state.events,
   entriesToday: () => ledger.state.entriesToday,
+  reserveEntry: () => ledger.reserveEntry(ctl.cfg.maxNewEntriesPerDay),
+  releaseEntry: () => ledger.releaseEntry(),
   lastStopoutAt: (asset) => ledger.state.stopouts[asset] ?? null,
-  onEntry: () => ledger.recordEntry(),
 });
 
+export interface TickResult {
+  /** The tick report for the desk, or null when nothing was decided. */
+  beat: Partial<Heartbeat> | null;
+  /** The wake was dealt with. False when the budget, the hourly cap or an exhausted state dropped it: its scheduled moments stay pending and are retried. */
+  handled: boolean;
+}
+
 /**
- * One wake-up. Cheap path: build a snapshot in code and ask the Haiku screener. HARD triggers (a fill, a manual tick, a narrative flip, a move of 0.8%+)
- * run the senior decider at once. SOFT ones (stop or level near price, stale entries, small moves, the quiet backstop) are debounced and, when they fire
- * or the screener asks, run the cheaper manager, which can hand over to the senior. At most `maxEscalationsPerHour` runs per hour except a position
- * opening or closing. Returns null when nothing was decided, so no tick is reported.
+ * One wake-up. Cheap path: build a snapshot in code and ask the Haiku screener. HARD triggers (a fill, a manual tick, a scheduled event or session window, a
+ * narrative flip, a move of 0.8%+) run the senior decider at once. SOFT ones (stop or level near price, stale entries, small moves, the quiet backstop) are debounced
+ * and, when they fire or the screener asks, run the cheaper manager, which can hand over to the senior. See `decide` for the hourly cap.
  */
-export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "scheduled"): Promise<Partial<Heartbeat> | null> {
+export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "scheduled"): Promise<TickResult> {
   const nowMs = Date.now(), cfg = ctl.cfg;
+  if (wake === "manual" && ledger.corrupt) { ledger.recover(); journal("spend file was unreadable: the user's tick restarted the budget at $0"); }
   const mode = ledger.mode(cfg.dailyBudgetUsd);
   if (mode !== lastMode) { lastMode = mode; journal(`BUDGET ${mode}: ${ledger.info(cfg.dailyBudgetUsd).spentUsd} of ${cfg.dailyBudgetUsd} USD spent today (UTC)`); }
-  if (mode === "exhausted") return null; // exchange-side stops protect positions until midnight UTC
+  if (mode === "exhausted") return { beat: null, handled: false }; // exchange-side stops protect positions until midnight UTC
 
   let spent = 0;
   const pay: Pay = (model, u, kind) => {
@@ -128,56 +139,55 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
   const last = ledger.state.lastEscalationAt;
   const trig = triggers({ wake, mode, state, stale, lastEscalationAt: last, now: nowMs, maxQuietHours: cfg.maxQuietHours, nearPct: cfg.nearPct, flip: ledger.state.pendingFlip });
   if (mode === "ok") ledger.clearFlip(); // one shot: whatever decides this wake-up, the flip has been seen
-  const hard = trig.filter((t) => t.tier === "hard");
-  const capHit = capReached(escalationTimes, nowMs, cfg.maxEscalationsPerHour);
-  const soft = gate.evaluate(trig.filter((t) => t.tier === "soft"), nowMs, cfg, mode === "ok" && !capHit && hard.length === 0);
-  const be = Object.entries(breakevens.all()).map(([k, v]) => `breakeven armed: ${k} at ${v.at} (stop to entry when crossed)`);
+  const hardNow = trig.some((t) => t.tier === "hard");
+  const gateAllowed = mode === "ok" && !capReached(escalationTimes, nowMs, cfg.maxEscalationsPerHour) && !hardNow;
+  const soft = gate.evaluate(trig.filter((t) => t.tier === "soft"), nowMs, cfg, gateAllowed);
+  const be = Object.values(breakevens.all()).map((p) => `breakeven armed: ${p.asset} ${p.side} at ${p.at} (stop to entry when crossed)`);
   const snapshotText = buildSnapshot({
     now: nowMs, wake, state, candles, stale: stale.map((s) => s.text), thesis: loadThesis(playbook), lastDecision: tail(1), news: ledger.state.news ? withoutEvents(ledger.state.news.text) : null, upcoming: [...ledger.upcoming(3).map((e) => `event: ${eventLine(e, nowMs)}`), ...nextSessions(nowMs, 2).map((s) => `session: ${s.at} ${s.name} (${s.markets})`)],
     sinceEscalationMin: last === null ? null : Math.floor((nowMs - last) / 60_000), aggressiveness: cfg.aggressiveness, watch: soft.waiting, breakevens: be,
   });
 
-  let tier: "senior" | "manager" | null = null, why = "";
-  if (hard.length) {
-    why = hard.map((h) => h.reason).join("; ");
-    if (capHit && !hard.some((h) => exemptFromCap(h.reason))) console.log(`${new Date(nowMs).toISOString()} wake="${wake}" hourly cap (${cfg.maxEscalationsPerHour}) reached: not escalating (${why})`);
-    else tier = "senior";
-  } else if (soft.fire.length) {
-    tier = "manager";
-    why = soft.fire.map((t) => t.reason).join("; ");
-  } else if (mode === "ok" && !capHit) {
+  const d = decide({ triggers: trig, mode, escalationTimes, now: nowMs, maxPerHour: cfg.maxEscalationsPerHour, gate: soft });
+  let { tier, why } = d;
+  if (d.dropped) console.log(`${new Date(nowMs).toISOString()} wake="${wake}" hourly cap (${cfg.maxEscalationsPerHour}) reached: not escalating (${why})`);
+  if (!tier && d.needsScreen) {
     const v = await screen(anthropic, snapshotText, pay);
     if (v?.escalate) { tier = "manager"; why = `screener: ${v.reason}`; }
     else console.log(`${new Date(nowMs).toISOString()} wake="${wake}" screener: hold${v?.reason ? ` (${v.reason})` : ""}`);
   }
-  if (!tier) return null;
+  if (!tier) return { beat: null, handled: !d.dropped };
   escalationTimes.push(nowMs);
-  ledger.escalated();
 
   const left = END.getTime() - nowMs;
-  const header = `Competition ends in ${Math.floor(left / 86_400_000)}d ${Math.floor((left % 86_400_000) / 3_600_000)}h. Escalated because: ${why}\n\n${snapshotText}\n\n` +
+  const header = `Competition ends in ${Math.floor(left / 86_400_000)}d ${Math.floor((left % 86_400_000) / 3_600_000)}h. Escalated because: ${why}\n\n${settingsText(cfg)}\n\n${snapshotText}\n\n` +
     `Full thesis (THESIS.md, may be stale):\n${loadThesis(playbook)}\n\nRecent journal:\n${tail(15)}\n`;
   const baseTools = (seed?: typeof state) => makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS, seed, target: () => ctl.cfg.targetLeverage, breakeven: breakevens, rules: entryRules() })
     .map((t) => betaZodTool({ name: t.name, description: t.description, inputSchema: t.inputSchema, run: t.run }));
   const run = await runTier(anthropic, {
-    tier, cfg, system: systemPrompt(cfg, playbook), header, pay, journal, state,
+    tier, cfg, system: systemPrompt(playbook), header, pay, journal, state,
     tools: baseTools,
+    canHandOff: () => ledger.mode(cfg.dailyBudgetUsd) === "ok",
     // only a big move gets the live web on the senior run; otherwise the news digest is enough
     seniorExtra: isBigMove(wake) ? [{ type: "web_search_20260209" as const, name: "web_search" as const, max_uses: 2 }] : [],
   });
+  ledger.escalated(); // only now: a run that threw above leaves lastEscalationAt and the count alone
   const { final, iterations, input, cacheWrite, cached, output, searches, thesisUpdates } = run;
   if (final?.stop_reason === "refusal") journal(`tick refused: ${JSON.stringify(final.stop_details)}`);
   else if (final?.stop_reason === "tool_use" || final?.stop_reason === "pause_turn") journal(`tick stopped at the turn cap`);
   console.log(`${new Date(nowMs).toISOString()} wake="${wake}" tier=${tier} escalated=${why} stop=${final?.stop_reason} turns=${iterations} in=${input + cacheWrite} cache_read=${cached} out=${output} searches=${searches} thesis_updates=${thesisUpdates} cost=$${spent.toFixed(4)}`);
   return {
-    at: new Date().toISOString(), // when the tick finished, so a resent report is recognisable
-    wake,
-    decision: final ? text(final).slice(0, TEXT_MAX.decision) : undefined,
-    stopReason: final?.stop_reason ?? null,
-    tokens: { in: input, out: output, cacheRead: cached, cacheWrite }, searches, thesisUpdates,
-    thesis: loadThesis(playbook).slice(0, TEXT_MAX.thesis),
-    journalTail: tail(40).slice(-TEXT_MAX.journalTail),
-    costUsd: Math.round(spent * 1e4) / 1e4,
+    handled: true,
+    beat: {
+      at: new Date().toISOString(), // when the tick finished, so a resent report is recognisable
+      wake,
+      decision: final ? text(final).slice(0, TEXT_MAX.decision) : undefined,
+      stopReason: final?.stop_reason ?? null,
+      tokens: { in: input, out: output, cacheRead: cached, cacheWrite }, searches, thesisUpdates,
+      thesis: loadThesis(playbook).slice(0, TEXT_MAX.thesis),
+      journalTail: tail(40).slice(-TEXT_MAX.journalTail),
+      costUsd: Math.round(spent * 1e4) / 1e4,
+    },
   };
 }
 
@@ -196,38 +206,41 @@ async function snapshot(desk: DeskClient): Promise<Snap> {
   }
 }
 
-async function breakevenPass(desk: DeskClient, positions: Position[], mids: Record<string, number>) {
+async function breakevenPass(desk: DeskClient, cached: { positions: Position[]; orders: Order[] }, mids: Record<string, number>) {
   const move = makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS }).find((t) => t.name === "move_stop")!;
   try {
-    await runBreakevens({ store: breakevens, moveStop: (a) => move.run(a), journal }, positions, mids);
+    await runBreakevens({ store: breakevens, moveStop: (a) => move.run(a), fresh: async () => { const s = await desk.state(); return { positions: s.positions, orders: s.orders }; }, journal }, cached, mids);
   } catch (e) {
     console.error("breakeven pass failed:", (e as Error).message);
   }
 }
 
 /** Cheap loop, no LLM: allMids every pollSeconds, desk state every STATE_MS. Resolves with the reason to tick. Paused = idle. */
-async function waitForWake(desk: DeskClient, last: Snap): Promise<string> {
-  let positions = last.positions, levels: Level[] = [], stateAt = 0, polledAt = Date.now(), full: Position[] = [];
+/** What woke the agent, and the scheduled moments (event / session keys) it covers: they are marked done only once the tick for them has completed. */
+interface Wake { wake: string; keys: string[] }
+
+async function waitForWake(desk: DeskClient, last: Snap): Promise<Wake> {
+  let positions = last.positions, levels: Level[] = [], stateAt = 0, polledAt = Date.now(), full: Position[] = [], orders: Order[] = [];
   for (;;) {
     await sleep(IDLE_MS);
-    if (ctl.manualWake()) return "manual"; // drops a request seen while paused
+    if (ctl.manualWake()) return { wake: "manual", keys: [] }; // drops a request seen while paused
     if (ctl.paused) continue; // heartbeats keep flowing; on resume the old baseline reports what moved meanwhile
-    const due = [...ledger.consumeDue(), ...ledger.consumeSessions()]; // scheduled catalysts and session windows, before (plan) and after (react)
-    if (due.length) return due.map((d) => d.reason).join(" | ");
+    const due = ledger.peekDue(); // scheduled catalysts and session windows, before (plan) and after (react); pending until their tick completes
+    if (due.length) return { wake: due.map((d) => d.reason).join(" | "), keys: due.map((d) => d.key) };
     if (Date.now() - polledAt < ctl.cfg.pollSeconds * 1000) continue;
     polledAt = Date.now();
     try {
       const at = polledAt, mids = await fetchMids();
       if (at - stateAt >= STATE_MS) {
-        const before = full;
-        ({ positions, levels, full } = await fetchDesk(desk));
+        ({ positions, levels, full, orders } = await fetchDesk(desk));
         stateAt = at;
-        for (const asset of detectStopouts(before, full)) ledger.recordStopout(asset); // a position that ended at a loss: no quick re-entry
+        for (const asset of detectStopouts(ledger.state.seen, full, mids)) ledger.recordStopout(asset); // a position that ended at its stop: no quick re-entry
+        ledger.setSeen(snapshotSeen(full, orders, mids));
       }
-      await breakevenPass(desk, full, mids); // code, not LLM: a crossed breakeven moves the stop to the entry
+      await breakevenPass(desk, { positions: full, orders }, mids); // code, not LLM: a crossed breakeven moves the stop to the entry
       const { tickSeconds: tickSec, movePct, nearPct, minGapSeconds: minGapSec } = ctl.cfg;
       const reason = wakeReason({ tickSec, movePct, nearPct, minGapSec }, last, { at, mids, positions }, levels);
-      if (reason) return reason;
+      if (reason) return { wake: reason, keys: [] };
     } catch (e) {
       console.error("poll failed:", (e as Error).message); // transient: keep polling, the scheduled tick still comes
     }
@@ -253,13 +266,16 @@ async function main() {
   ctl = createControl(desk, ENV_DRY, { stateFile: CONFIG_FILE, offline: ONCE, journal, budget: () => ledger.info(ctl.cfg.dailyBudgetUsd), sessions: () => nextSessions(Date.now(), 4), events: () => ledger.upcoming(5).map((e) => ({ at: new Date(e.t).toISOString().slice(0, 16) + "Z", name: e.name.slice(0, 100), markets: e.markets.slice(0, 100) })) });
   console.log(`config source: ${await ctl.start()}`); // desk down: saved config, else paused
   setInterval(() => void ctl.beat(), BEAT_MS / 3).unref(); // throttled to BEAT_MS; keeps the card live through long ticks
-  let wake: string | null = "startup";
+  let next: Wake | null = { wake: "startup", keys: [] };
   while (Date.now() < END.getTime()) {
-    if (wake && !ctl.paused) { // checked right before the tick: a pause that landed while waiting wins
+    if (next && !ctl.paused) { // checked right before the tick: a pause that landed while waiting wins
+      const { wake, keys } = next;
       try {
-        await ctl.beat((await tick(anthropic, desk, wake)) ?? undefined, true); // null = nothing decided: only a light beat
+        const r = await tick(anthropic, desk, wake);
+        await ctl.beat(r.beat ?? undefined, true); // null = nothing decided: only a light beat
+        if (r.handled) ledger.markDone(keys); // a dropped wake (budget, cap) leaves its moments pending: they come round again
       } catch (e) {
-        // Keep the loop alive; exchange-side SL/TP protect positions meanwhile.
+        // Keep the loop alive; exchange-side SL/TP protect positions meanwhile. The wake's scheduled moments stay pending too.
         const msg = `${(e as Error).name}: ${String((e as Error).message).slice(0, 200)}`;
         try { journal(`tick error: ${msg}`); } catch { /* unwritable state dir */ }
         console.error("tick error:", msg);
@@ -267,7 +283,7 @@ async function main() {
       }
     }
     if (ONCE) return;
-    wake = await waitForWake(desk, await snapshot(desk));
+    next = await waitForWake(desk, await snapshot(desk));
   }
 }
 

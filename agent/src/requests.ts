@@ -1,10 +1,10 @@
 import type Anthropic from "@anthropic-ai/sdk";
+import { DECIDER_MAX_TURNS, MANAGER_MAX_TURNS } from "./constants.js";
 import { NEWS_SYSTEM, SCREENER_SYSTEM } from "./prompt.js";
 
 export const SCREENER_MODEL = "claude-haiku-5-5" as const;
 export const NEWS_MODEL = "claude-haiku-5-5" as const;
-export const DECIDER_MAX_TURNS = 4;
-export const MANAGER_MAX_TURNS = 3;
+export { DECIDER_MAX_TURNS, MANAGER_MAX_TURNS };
 export const DECIDER_MAX_TOKENS = 8000;
 
 const stamp = (t: number) => new Date(t).toISOString().slice(0, 16).replace("T", " ");

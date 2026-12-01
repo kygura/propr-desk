@@ -3,6 +3,7 @@ import type { AgentConfig, AgentTick, AgentView } from "../../backend/src/schema
 import { AGGRESSIVENESS, CONFIG_BOUNDS, DECIDER_EFFORTS, DECIDER_MODELS } from "../../backend/src/limits";
 import { api, Unauthorized, type LeverageInfo } from "./api";
 import { ago, health, todayCost } from "./agent-lib";
+import { BLACKOUT_AFTER_MIN, BLACKOUT_BEFORE_MIN, POST_MIN, PRE_MIN } from "../../agent/src/events";
 import { Badge, Button, DataTable, EmptyBlock, ErrorBlock, NoteBlock, Panel, Stat, StatusDot, type Column } from "./ui/components";
 
 const KEYS = Object.keys(CONFIG_BOUNDS) as (keyof typeof CONFIG_BOUNDS)[];
@@ -113,10 +114,10 @@ export function AgentTab({ onUnauthorized, levs }: { onUnauthorized: () => void;
       <Panel title="Upcoming events and session windows">
         {status?.events?.length || status?.sessions?.length ? (
           <div className="p-[var(--panel-pad)] grid gap-4 md:grid-cols-2">
-            {([["Events (entries blocked T-30 to T+15)", status?.events], ["Session windows (hard wakes at T-90 and T+10)", status?.sessions]] as const).map(([title, rows]) => (
+            {([[`Events (entries blocked T-${BLACKOUT_BEFORE_MIN} to T+${BLACKOUT_AFTER_MIN})`, status?.events], [`Session windows (wakes at T-${PRE_MIN} and T+${POST_MIN})`, status?.sessions]] as const).map(([title, rows]) => (
               <div key={title} className="flex flex-col gap-1">
                 <span className="label">{title}</span>
-                {rows?.length ? rows.map((r) => <span key={r.at + r.name} className="text-sm tabular">{r.at.slice(5, 10)} {r.at.slice(11)} <b className="font-medium">{r.name}</b> <span className="text-text-secondary">{r.markets}</span></span>) : <span className="text-sm text-text-secondary">none known</span>}
+                {rows?.length ? rows.map((r, i) => <span key={`${i}|${r.at}|${r.name}`} className="text-sm tabular">{r.at.slice(5, 10)} {r.at.slice(11)} <b className="font-medium">{r.name}</b> <span className="text-text-secondary">{r.markets}</span></span>) : <span className="text-sm text-text-secondary">none known</span>}
               </div>
             ))}
           </div>
@@ -146,7 +147,7 @@ export function AgentTab({ onUnauthorized, levs }: { onUnauthorized: () => void;
 function Thresholds({ config, levs, save }: { config: AgentConfig; levs: LeverageInfo[]; save: (b: Partial<AgentConfig>) => Promise<boolean> }) {
   const from = (c: AgentConfig) => Object.fromEntries(KEYS.map((k) => [k, String(c[k])])) as Record<(typeof KEYS)[number], string>;
   const [f, setF] = useState(from(config));
-  const picks = (c: AgentConfig) => ({ aggressiveness: c.aggressiveness, deciderModel: c.deciderModel, deciderEffort: c.deciderEffort, managerModel: c.managerModel });
+  const picks = (c: AgentConfig) => ({ aggressiveness: c.aggressiveness, deciderModel: c.deciderModel, deciderEffort: c.deciderEffort, managerModel: c.managerModel, manualEntryRules: c.manualEntryRules });
   const [pick, setPick] = useState(picks(config));
   const [dirty, setDirty] = useState(false);
   useEffect(() => { if (!dirty) { setF(from(config)); setPick(picks(config)); } }, [config, dirty]);
@@ -158,7 +159,7 @@ function Thresholds({ config, levs, save }: { config: AgentConfig; levs: Leverag
   return (
     <form onSubmit={submit} className="p-[var(--panel-pad)] flex flex-col gap-4">
       <div className="field-grid">
-        {([["aggressiveness", "Aggressiveness (bar for trades)", AGGRESSIVENESS], ["deciderModel", "Decider model (hard triggers)", DECIDER_MODELS], ["managerModel", "Manager model (soft triggers)", DECIDER_MODELS], ["deciderEffort", "Decider effort", DECIDER_EFFORTS]] as const).map(([k, name, opts]) => (
+        {([["aggressiveness", "Aggressiveness (bar for trades)", AGGRESSIVENESS], ["deciderModel", "Decider model (hard triggers)", DECIDER_MODELS], ["managerModel", "Manager model (soft triggers)", DECIDER_MODELS], ["manualEntryRules", "Web / TUI order rules (agent is always strict)", ["strict", "structural"] as const], ["deciderEffort", "Decider effort", DECIDER_EFFORTS]] as const).map(([k, name, opts]) => (
           <label key={k} className="field"><span className="label">{name}</span>
             <select value={pick[k]} onChange={(e) => { setDirty(true); setPick({ ...pick, [k]: e.target.value }); }}>
               {opts.map((o) => <option key={o} value={o}>{o}</option>)}

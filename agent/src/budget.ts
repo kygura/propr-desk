@@ -1,7 +1,8 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { readState, writeAtomic } from "./atomic.js";
+import type { Seen } from "./entries.js";
 import type { BudgetInfo } from "../../backend/src/schema.js";
 import { dueSessions } from "./sessions.js";
-import { blackoutEvent, dueEvents, mergeEvents, type DueEvent, type EventRec, type ParsedEvent } from "./events.js";
+import { blackoutEvent, dueEvents, EVENT_WAKES_PER_DAY, mergeEvents, type EventRec, type ParsedEvent } from "./events.js";
 
 /** USD per million tokens. Cache writes are the 5-minute TTL (1.25x input), reads 0.1x. Haiku 5.5 doubles-and-more above a 100K prompt. */
 export const PRICES = {
@@ -39,49 +40,79 @@ export interface Ledger {
   entriesToday: number; // entry orders placed this UTC day
   stopouts: Record<string, number>; // asset -> when its last stop-out was seen
   sessionsFired: Record<string, number>; // "<window>|<utc ms>|pre" -> when it woke the agent (kept for two days)
+  seen: Seen[]; // positions as last seen (with their stops), to recognise how one ended
+  eventWakesToday: number; // event-driven hard wakes this UTC day (capped)
+  corruptUntil: number | null; // the spend file was unreadable: treated as spent until this time (the next UTC midnight) or a user tick
 }
 const utcDay = (t: number) => new Date(t).toISOString().slice(0, 10);
-const fresh = (t: number, keep?: Pick<Ledger, "lastEscalationAt" | "news" | "pendingFlip" | "events" | "stopouts" | "sessionsFired">): Ledger => ({ day: utcDay(t), usd: 0, calls: 0, screens: 0, escalations: 0, lastEscalationAt: keep?.lastEscalationAt ?? null, news: keep?.news ?? null, pendingFlip: keep?.pendingFlip ?? null, events: keep?.events ?? [], entriesToday: 0, stopouts: keep?.stopouts ?? {}, sessionsFired: keep?.sessionsFired ?? {} });
+const fresh = (t: number, keep?: Pick<Ledger, "lastEscalationAt" | "news" | "pendingFlip" | "events" | "stopouts" | "sessionsFired" | "corruptUntil" | "seen">): Ledger => ({ day: utcDay(t), usd: 0, calls: 0, screens: 0, escalations: 0, lastEscalationAt: keep?.lastEscalationAt ?? null, news: keep?.news ?? null, pendingFlip: keep?.pendingFlip ?? null, events: keep?.events ?? [], entriesToday: 0, stopouts: keep?.stopouts ?? {}, sessionsFired: keep?.sessionsFired ?? {}, eventWakesToday: 0, corruptUntil: keep?.corruptUntil ?? null, seen: keep?.seen ?? [] });
 
-/** Spend per UTC day, persisted in `file` (a bad or missing file starts empty). Midnight UTC resets the counters, not the escalation/news memory. */
+const RETRY_MS = 5 * 60_000;
+const eventKey = (e: { t: number; name: string }, phase: "pre" | "post") => `event|${e.t}|${phase}|${e.name}`;
+const nextMidnight = (t: number) => (Math.floor(t / 86_400_000) + 1) * 86_400_000;
+const looksLikeLedger = (raw: unknown) => (raw && typeof raw === "object" && typeof (raw as Ledger).day === "string" && Number.isFinite((raw as Ledger).usd) ? (raw as Ledger) : null);
+
+/**
+ * Spend per UTC day, persisted atomically in `file`. Midnight UTC resets the counters, not the escalation/news memory. A spend file that cannot be read
+ * is moved aside and the budget FAILS CLOSED: spent until the next UTC midnight (or a user tick, `recover()`), never silently reset to $0.
+ */
 export function createLedger(file: string | null, now: () => number = Date.now) {
-  let l: Ledger;
-  try { l = { ...fresh(now()), ...JSON.parse(readFileSync(file!, "utf8")) }; } catch { l = fresh(now()); }
+  const read = readState(file, looksLikeLedger, now);
+  let l: Ledger = { ...fresh(now()), ...(read.value ?? {}) };
+  if (read.corrupt) l.corruptUntil = nextMidnight(now());
   const roll = () => { if (l.day !== utcDay(now())) l = fresh(now(), l); };
-  const save = () => { try { if (file) writeFileSync(file, JSON.stringify(l)); } catch (e) { console.error("could not save spend:", (e as Error).message); } };
+  const triedAt = new Map<string, number>(); // key -> when a moment was last handed out (in memory)
+  const closed = () => l.corruptUntil !== null && now() < l.corruptUntil;
+  const save = () => { try { if (file) writeAtomic(file, JSON.stringify(l)); } catch (e) { console.error("could not save spend:", (e as Error).message); } };
+  if (read.corrupt) save(); // the fail-closed state must survive a restart too
   return {
     get state(): Readonly<Ledger> { roll(); return l; },
-    mode(cap: number): Mode { roll(); return budgetMode(l.usd, cap); },
+    mode(cap: number): Mode { roll(); return closed() ? "exhausted" : budgetMode(l.usd, cap); },
+    /** The user asked for a tick while the spend file was unreadable: start counting again from zero. */
+    recover() { if (l.corruptUntil !== null) { l.corruptUntil = null; l.usd = 0; save(); } },
+    get corrupt() { return closed(); },
     /** Record one call's cost. `kind` counts screener calls separately; every call counts as spend. */
     add(usd: number, kind?: "screen") { roll(); l.usd += usd; l.calls++; if (kind === "screen") l.screens++; save(); },
     escalated() { roll(); l.escalations++; l.lastEscalationAt = now(); save(); },
     setNews(text: string, flip: string | null = null) { roll(); l.news = { at: now(), text }; if (flip) l.pendingFlip = flip; save(); },
     /** Merge the digest's EVENT lines into the known catalysts. */
     addEvents(parsed: ParsedEvent[]) { roll(); l.events = mergeEvents(l.events, parsed, now()); save(); },
-    /** Events whose T-90 / T+10 has come: each is returned once and marked used. */
-    consumeDue(): DueEvent[] {
-      roll();
-      const due = dueEvents(l.events, now());
-      for (const d of due) d.event[d.phase] = true;
-      if (due.length) save();
-      return due;
-    },
-    /** Session windows whose T-pre / T+post moment has come: each is returned once and remembered. */
-    consumeSessions(): { key: string; reason: string }[] {
+    /**
+     * Scheduled moments that have come and not been handled: events at T-90 / T+10 (at most EVENT_WAKES_PER_DAY a UTC day) and session windows. Nothing is marked
+     * here: a moment stays pending until `markDone` says its tick completed. A moment that was handed out is not offered again for RETRY_MS (a dropped one is retried
+     * after that, until it expires at T or T+60m).
+     */
+    peekDue(): { key: string; reason: string }[] {
       roll();
       const t = now();
       for (const k of Object.keys(l.sessionsFired)) if (t - l.sessionsFired[k]! > 2 * 86_400_000) delete l.sessionsFired[k];
-      const due = dueSessions(t, new Set(Object.keys(l.sessionsFired)));
-      for (const d of due) l.sessionsFired[d.key] = t;
-      if (due.length) save();
+      const fresh = (key: string) => (t - (triedAt.get(key) ?? -Infinity) >= RETRY_MS ? key : null);
+      const events = l.eventWakesToday >= EVENT_WAKES_PER_DAY ? [] : dueEvents(l.events, t).flatMap((d) => { const key = fresh(eventKey(d.event, d.phase)); return key ? [{ key, reason: d.reason }] : []; });
+      const sessions = dueSessions(t, new Set(Object.keys(l.sessionsFired))).flatMap((d) => { const key = fresh(d.key); return key ? [{ key, reason: d.reason }] : []; });
+      const due = [...events, ...sessions];
+      for (const d of due) triedAt.set(d.key, t);
       return due;
+    },
+    /** The tick that handled these moments completed: they will not wake the agent again. */
+    markDone(keys: string[]) {
+      roll();
+      const t = now();
+      for (const key of keys) {
+        const ev = l.events.find((e) => key === eventKey(e, "pre") || key === eventKey(e, "post"));
+        if (ev) { ev[key === eventKey(ev, "pre") ? "pre" : "post"] = true; l.eventWakesToday++; } else l.sessionsFired[key] = t;
+        triedAt.delete(key);
+      }
+      if (keys.length) save();
     },
     upcoming(n = 5): EventRec[] { roll(); return l.events.filter((e) => e.t > now() - 15 * 60_000).slice(0, n); },
     blackout(): EventRec | null { roll(); return blackoutEvent(l.events, now()); },
-    recordEntry() { roll(); l.entriesToday++; save(); },
+    /** Take one of the day's entry slots in the same step as checking there is one (false = none left). */
+    reserveEntry(max: number): boolean { roll(); if (l.entriesToday >= max) return false; l.entriesToday++; save(); return true; },
+    releaseEntry() { roll(); l.entriesToday = Math.max(0, l.entriesToday - 1); save(); },
+    setSeen(seen: Seen[]) { roll(); l.seen = seen; save(); },
     recordStopout(asset: string) { roll(); l.stopouts[asset] = now(); save(); },
     clearFlip() { roll(); if (l.pendingFlip) { l.pendingFlip = null; save(); } },
-    info(cap: number): BudgetInfo { roll(); return { day: l.day, spentUsd: Math.round(l.usd * 1e4) / 1e4, capUsd: cap, mode: budgetMode(l.usd, cap), screens: l.screens, escalations: l.escalations }; },
+    info(cap: number): BudgetInfo { roll(); return { day: l.day, spentUsd: Math.round(l.usd * 1e4) / 1e4, capUsd: cap, mode: closed() ? "exhausted" : budgetMode(l.usd, cap), screens: l.screens, escalations: l.escalations }; },
   };
 }
 export type LedgerHandle = ReturnType<typeof createLedger>;

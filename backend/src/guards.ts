@@ -1,4 +1,8 @@
-// Entry rules shared by the agent's open_bracket and the server's POST /bracket, so no client can skip them. Pure functions over candles and numbers.
+// Order rules as pure functions over numbers and candles. What POST /bracket enforces with them, exactly:
+//   always: isolated margin, leverage within the market's maximum, stop inside the liquidation buffer, the market's notional cap (open + resting + new);
+//   with manualEntryRules "strict" (the default) also: opening orders are limits resting >= minEntryOffsetPct from the mid, reward:risk >= minRR,
+//   stop >= minStopAtr x the 4h ATR, and no limit within EXTREME_PCT of the last hour's extreme. POST /move-stop only ever tightens a stop.
+// The agent's open_bracket enforces all of these, always, plus what needs its own state: level anchoring, the event blackout, the daily and re-entry limits.
 import { closedOnly, type Candle } from "./candles.js";
 
 type Side = "long" | "short";
@@ -103,4 +107,17 @@ export function entryGuardError(a: {
   return rrError(entry, a.stop, a.tp, a.cfg.minRR)
     ?? atrStopError(entry, a.stop, atr(closedOnly(a.candles4h, "4h", a.now)), a.cfg.minStopAtr)
     ?? extremeError(a.side, entry, a.candles5m.filter((k) => k.t >= a.now - 3_600_000));
+}
+
+/** Stops only tighten: a new stop looser than the one already protecting the position (a long's below it, a short's above it) is refused. */
+export function looserStopError(side: Side, next: number, current: number | null): string | null {
+  if (current === null) return null;
+  const looser = side === "long" ? next < current : next > current;
+  return looser ? `a ${side} stop only moves toward the price: ${next} is looser than the current stop ${current}` : null;
+}
+
+/** The stop that protects a position now: the highest of a long's stops, the lowest of a short's. Null with none. */
+export function tightestStop(side: Side, triggers: number[]): number | null {
+  const t = triggers.filter((n) => n > 0);
+  return t.length ? (side === "long" ? Math.max(...t) : Math.min(...t)) : null;
 }

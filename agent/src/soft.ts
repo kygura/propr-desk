@@ -33,7 +33,7 @@ export function createSoftGate() {
         const ripe = several || n >= cfg.softPersist || NO_PERSIST.has(k);
         const cooled = now - (firedAt.get(k) ?? -Infinity) >= cfg.softCooldownMin * MIN;
         if (allow && ripe && cooled) fire.push(t);
-        else waiting.push(`${t.reason} (${ripe ? "cooling down" : `${n}/${cfg.softPersist} wakes`})`);
+        else waiting.push(`${t.reason} (${!ripe ? `${n}/${cfg.softPersist} wakes` : !cooled ? "cooling down" : "held back: budget or hourly cap"})`);
       }
       for (const t of fire) firedAt.set(t.key, now);
       return { fire, waiting };
@@ -45,8 +45,8 @@ export function createSoftGate() {
 export function escalationsLastHour(times: number[], now: number): number {
   return times.filter((t) => now - t < 60 * MIN).length;
 }
-/** The hourly cap binds everything except a position that opened or closed (the account state changed) and a scheduled event moment (at most two per event). */
-export const exemptFromCap = (reason: string) => /^(position (opened|closed)|event T[-+]\d+:)/.test(reason);
+/** The hourly cap binds everything except a position that opened or closed (the account state changed), a scheduled event or session moment, and a manual tick. */
+export const exemptFromCap = (triggers: Pick<Trigger, "kind">[]) => triggers.some((t) => t.kind === "fill-open-close" || t.kind === "event" || t.kind === "session" || t.kind === "manual");
 export function capReached(times: number[], now: number, max: number): boolean {
   return escalationsLastHour(times, now) >= max;
 }

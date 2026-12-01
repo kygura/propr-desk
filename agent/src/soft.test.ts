@@ -5,8 +5,8 @@ import type { Trigger } from "./screen";
 const MIN = 60_000;
 const T0 = 1_000_000_000_000;
 const cfg = { softPersist: 3, softCooldownMin: 120 };
-const stop = (price: number): Trigger => ({ tier: "soft", key: `stop:o1:${price}`, reason: `SP500 stop ${price} near` });
-const level: Trigger = { tier: "soft", key: "level:xyz:SP500:7005", reason: "SP500 near 7005" };
+const stop = (price: number): Trigger => ({ tier: "soft", kind: "stop", key: `stop:o1:${price}`, reason: `SP500 stop ${price} near` });
+const level: Trigger = { tier: "soft", kind: "level", key: "level:xyz:SP500:7005", reason: "SP500 near 7005" };
 
 test("a soft key fires only after softPersist consecutive wakes, and the facts wait in the meantime", () => {
   const g = createSoftGate();
@@ -52,9 +52,17 @@ test("a moved stop is a new key: its own count, its own cooldown", () => {
 
 test("the quiet backstop skips persistence but not the cooldown", () => {
   const g = createSoftGate();
-  const quiet: Trigger = { tier: "soft", key: "quiet", reason: "quiet for 6h" };
+  const quiet: Trigger = { tier: "soft", kind: "quiet", key: "quiet", reason: "quiet for 6h" };
   expect(g.evaluate([quiet], T0, cfg).fire).toHaveLength(1);
   expect(g.evaluate([quiet], T0 + 30 * MIN, cfg).fire).toEqual([]);
+});
+
+test("the waiting label says why: wakes so far, cooling down, or held back by the budget / hourly cap", () => {
+  const g = createSoftGate();
+  expect(g.evaluate([stop(6985)], T0, cfg).waiting[0]).toContain("(1/3 wakes)");
+  expect(g.evaluate([stop(6985), level], T0 + MIN, cfg, false).waiting).toEqual([expect.stringContaining("held back: budget or hourly cap"), expect.stringContaining("held back: budget or hourly cap")]);
+  g.evaluate([stop(6985), level], T0 + 2 * MIN, cfg); // both fire (two keys)
+  expect(g.evaluate([stop(6985), level], T0 + 3 * MIN, cfg).waiting.every((w) => w.includes("cooling down"))).toBe(true);
 });
 
 test("allow=false (80% budget, hourly cap, a hard wake) fires nothing and spends no cooldown", () => {
@@ -73,7 +81,8 @@ test("hourly cap: counts the last hour only, position open / close are exempt", 
   expect(capReached(times, T0, 4)).toBe(false);
   expect(capReached(times, T0, 3)).toBe(true);
   expect(capReached([], T0, 1)).toBe(false);
-  expect(exemptFromCap("position opened: xyz:SP500 long - -> 1")).toBe(true);
-  expect(exemptFromCap("position closed: xyz:SP500 long 1 -> -")).toBe(true);
-  for (const r of ["position changed: xyz:SP500 long 1 -> 2", "manual tick", "narrative flip: gold", "big move: SP500 +1% in 5m"]) expect(exemptFromCap(r)).toBe(false);
+  const t = (kind: Trigger["kind"]): Trigger[] => [{ tier: "hard", kind, key: kind, reason: kind }];
+  for (const k of ["fill-open-close", "event", "session", "manual"] as const) expect(exemptFromCap(t(k))).toBe(true);
+  for (const k of ["fill-change", "flip", "bigmove", "first", "stop", "quiet"] as const) expect(exemptFromCap(t(k))).toBe(false);
+  expect(exemptFromCap([...t("flip"), ...t("session")])).toBe(true); // one exempt reason is enough
 });

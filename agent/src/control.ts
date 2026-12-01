@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { readState, stateIssues, writeAtomic } from "./atomic.js";
 import { hostname } from "node:os";
 import { z } from "zod";
 import { CONFIG_BOUNDS } from "../../backend/src/limits.js";
@@ -73,12 +73,12 @@ export function createControl(desk: Pick<DeskClient, "agentHeartbeat">, envDry: 
   function persist() {
     const json = JSON.stringify(cfg);
     if (!opts.stateFile || json === saved) return;
-    try { writeFileSync(opts.stateFile, json); saved = json; } catch (e) { console.error("could not save config:", (e as Error).message); }
+    try { writeAtomic(opts.stateFile, json); saved = json; } catch (e) { console.error("could not save config:", (e as Error).message); }
   }
 
   async function send(extra?: Partial<Heartbeat>): Promise<boolean> {
     lastBeat = Date.now();
-    const body = { at: new Date().toISOString(), host: host(), version: pkg.version, ...(opts.budget && { budget: opts.budget() }), ...(opts.events && { events: opts.events() }), ...(opts.sessions && { sessions: opts.sessions() }), ...(extra ?? pending) } as Heartbeat;
+    const body = { at: new Date().toISOString(), host: host(), version: pkg.version, ...(opts.budget && { budget: opts.budget() }), ...(opts.events && { events: opts.events() }), ...(opts.sessions && { sessions: opts.sessions() }), ...(stateIssues() && { degraded: stateIssues() }), ...(extra ?? pending) } as Heartbeat;
     try {
       const reply = replySchema.safeParse(await desk.agentHeartbeat(body));
       if (!reply.success) throw new Error("unexpected heartbeat reply");
@@ -109,12 +109,7 @@ export function createControl(desk: Pick<DeskClient, "agentHeartbeat">, envDry: 
   }
 
   function loadSaved(): AgentConfig | null {
-    try {
-      const parsed = wireConfig.safeParse(JSON.parse(readFileSync(opts.stateFile!, "utf8")));
-      return parsed.success ? parsed.data : null;
-    } catch {
-      return null;
-    }
+    return readState(opts.stateFile!, (raw) => { const p = wireConfig.safeParse(raw); return p.success ? p.data : null; }).value;
   }
 
   /** First config before the first tick. Desk down: the saved config, else paused (never trade on guessed settings). */

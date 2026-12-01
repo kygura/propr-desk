@@ -15,7 +15,9 @@ export const ESCALATE_TOOL = () => betaZodTool({
   run: async () => "handed off",
 });
 
-export const MANAGER_NOTE = "You are the first-line manager (a cheaper model, at most 3 turns). Handle routine management yourself: stops, partials, cancelling or re-placing stale entries, small tweaks. For a new position, a flip, a large change of risk, or when you are unsure, call escalate_to_senior with the reason and stop.\n";
+/** What the manager may do: look, manage what exists (tighter stops, cancel, reduce, close, breakeven) and journal. Opening positions and rewriting the thesis are the senior's. */
+export const MANAGER_TOOLS = new Set(["get_state", "get_candles", "move_stop", "cancel_order", "reduce_position", "close_position", "set_breakeven", "write_journal"]);
+export const MANAGER_NOTE = `You are the first-line manager (a cheaper model, at most ${MANAGER_MAX_TURNS} turns). You can look, tighten stops, cancel orders, reduce or close, arm a breakeven and journal; you cannot open positions or edit the thesis. For a new position, a flip, a large change of risk, or when you are unsure, call escalate_to_senior with the reason and stop.\n`;
 
 export interface RunStats { iterations: number; input: number; cacheWrite: number; cached: number; output: number; searches: number; thesisUpdates: number; final?: Anthropic.Beta.BetaMessage; handoff?: string }
 export type Pay = (model: PricedModel, usage: Usage, kind?: string) => number;
@@ -49,6 +51,8 @@ export interface TierIn {
   /** The base tools; `seed` is a desk state the first get_state may reuse (only while nothing has acted yet). */
   tools: (seed?: State) => any[];
   seniorExtra?: any[];
+  /** Asked before the senior takes over a manager's case: false (the budget has tightened meanwhile) keeps it with the manager. */
+  canHandOff?: () => boolean;
 }
 
 /** HARD escalations go straight to the senior (decider model). SOFT ones start with the manager, which may hand over; the senior then gets its reason. */
@@ -59,9 +63,10 @@ export async function runTier(anthropic: Anthropic, i: TierIn): Promise<RunStats
   if (i.tier === "senior") return senior(`${i.header}Decide now.`, i.state);
   const m = await runModel(anthropic, {
     model: i.cfg.managerModel, effort: "medium", maxTurns: MANAGER_MAX_TURNS, system: i.system, user: `${i.header}${MANAGER_NOTE}Decide now.`,
-    tools: [...i.tools(i.state), ESCALATE_TOOL()], pay: i.pay, handoff: true,
+    tools: [...i.tools(i.state).filter((t) => MANAGER_TOOLS.has(t.name)), ESCALATE_TOOL()], pay: i.pay, handoff: true,
   });
   if (!m.handoff) return m;
+  if (i.canHandOff && !i.canHandOff()) { i.journal(`MANAGER wanted to escalate (${m.handoff}) but the budget no longer allows it`); return { ...m, handoff: undefined }; }
   i.journal(`MANAGER escalated to senior: ${m.handoff}`);
   const s = await senior(`${i.header}The manager handed this to you: ${m.handoff}\nIt may already have acted: call get_state first.\nDecide now.`);
   return {
