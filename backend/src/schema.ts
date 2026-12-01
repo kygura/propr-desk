@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { CONFIG_BOUNDS, leverageError, liquidationPrice, MAX_LEVERAGE, TEXT_MAX } from "./limits.js";
+import { CONFIG_BOUNDS, leverageError, liquidationPrice, MAX_LEVERAGE, STOP_LIQ_SHARE, TEXT_MAX } from "./limits.js";
 import { DECIMALS } from "./propr.js";
 
 export const asset = z.enum(["xyz:SP500", "xyz:XYZ100"]);
@@ -26,12 +26,13 @@ export const closeSchema = z.object(position);
 export const cancelSchema = z.object({ orderId: id, note });
 export const leverageSchema = z.object({ asset, leverage: z.number().int().min(1).max(MAX_LEVERAGE), note });
 
-/** The stop must trigger before the estimated liquidation price, or the exchange liquidates the position first. */
+/** The stop must trigger well before the estimated liquidation price (within STOP_LIQ_SHARE of the distance), or the exchange liquidates first. `entry` is the mid for a market entry. */
 export function liquidationStopError(side: "long" | "short", entry: number, stop: number, leverage: number): string | null {
   const liq = liquidationPrice(side, entry, leverage);
-  return (side === "long" ? stop > liq : stop < liq)
+  const limit = entry + (liq - entry) * STOP_LIQ_SHARE;
+  return (side === "long" ? stop > limit : stop < limit)
     ? null
-    : `stop ${stop} is beyond the estimated liquidation price ${liq.toFixed(2)} at ${leverage}x; use a tighter stop or less leverage`;
+    : `stop ${stop} is too close to the estimated liquidation price ${liq.toFixed(2)} at ${leverage}x (stop must be ${side === "long" ? "above" : "below"} ${limit.toFixed(2)}); use a tighter stop or less leverage`;
 }
 
 /** Stop and take-profit must sit on opposite sides of the reference price, the right way round. */

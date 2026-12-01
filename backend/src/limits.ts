@@ -13,6 +13,8 @@ export const CONFIG_BOUNDS = {
 export const MAX_LEVERAGE = 40;
 /** Isolated margin: the share of the initial-margin distance (entry/leverage) assumed lost to maintenance margin. Conservative for Hyperliquid, whose maintenance margin is 1/(2 x asset max leverage). */
 export const LIQ_BUFFER = 0.5;
+/** A stop must sit within this share of the entry-to-liquidation distance, leaving room for slippage and a fill away from the mid. */
+export const STOP_LIQ_SHARE = 0.8;
 /** Whole numbers from 1 to MAX_LEVERAGE. */
 export function leverageError(leverage: number): string | null {
   return Number.isInteger(leverage) && leverage >= 1 && leverage <= MAX_LEVERAGE ? null : `leverage must be a whole number from 1 to ${MAX_LEVERAGE}`;

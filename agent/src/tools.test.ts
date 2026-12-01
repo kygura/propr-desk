@@ -81,24 +81,57 @@ describe("leverage", () => {
     const ok = await tool(fakeClient(state(), levs(40)), false, "open_bracket")({ ...long, quantity: 12 });
     expect(JSON.parse(ok).ok).toBe(true);
   });
-  test("leverage is read once per tool set and refreshed after set_leverage", async () => {
+  test("open_bracket re-reads leverage right before its guard; get_state reuses one read per tick", async () => {
     const client = fakeClient();
     const t = makeTools({ client, dry: () => false, paused: () => false, journal: () => {}, thesisFile });
     const run = (n: string, i: object) => t.find((x) => x.name === n)!.run(i);
-    await run("open_bracket", long);
-    await run("open_bracket", long);
+    await run("get_state", {});
+    await run("get_state", {});
     expect(levReads).toBe(1);
-    await run("set_leverage", { asset: "xyz:SP500", leverage: 20, reason: "t" });
     await run("open_bracket", long);
-    expect(levReads).toBe(2);
+    await run("open_bracket", long);
+    expect(levReads).toBe(3);
   });
-  test("a stop beyond the estimated liquidation is rejected, a closer one passes", async () => {
-    // 40x: liquidation ~0.5/40 = 1.25% from entry, i.e. 6912.5 for a long at 7000
-    await expect(tool(fakeClient(), false, "open_bracket")({ ...long, stop: 6900 })).rejects.toThrow("beyond the estimated liquidation price 6912.50");
-    await tool(fakeClient(), false, "open_bracket")({ ...long, stop: 6920 });
-    await expect(tool(fakeClient(), false, "open_bracket")({ ...long, side: "short", stop: 7100, take_profit: 6800 })).rejects.toThrow("beyond the estimated liquidation price 7087.50");
-    await tool(fakeClient(), false, "open_bracket")({ ...long, side: "short", stop: 7080, take_profit: 6800 });
+  test("a leverage raised mid-tick tightens the guard at once", async () => {
+    let lev = levs(10);
+    const client = { ...fakeClient(), leverage: async () => lev } as DeskClient;
+    const t = makeTools({ client, dry: () => false, paused: () => false, journal: () => {}, thesisFile });
+    const run = (i: object) => t.find((x) => x.name === "open_bracket")!.run(i);
+    await run({ ...long, stop: 6800 }); // 10x: liquidation 6650, so 6800 is fine
+    lev = levs(40); // the desk is raised to 40x before the next call
+    await expect(run({ ...long, stop: 6800 })).rejects.toThrow("too close");
+  });
+  test("only isolated margin is accepted", async () => {
+    const cross = levs().map((l) => ({ ...l, marginMode: "cross" }));
+    await expect(tool(fakeClient(state(), cross), false, "open_bracket")(long)).rejects.toThrow("only holds for isolated");
+    expect(sent).toEqual([]);
+  });
+  test("an asset whose leverage could not be read is refused", async () => {
+    const broken = [{ asset: "xyz:SP500", error: "Propr 500" }, levs()[1]!];
+    await expect(tool(fakeClient(state(), broken as any), false, "open_bracket")(long)).rejects.toThrow("no leverage known for xyz:SP500: Propr 500");
+  });
+  test("get_state says when leverage is unavailable, for one asset or both", async () => {
+    const one = await tool(fakeClient(state(), [{ asset: "xyz:SP500", error: "Propr 500" }, levs()[1]!] as any), false, "get_state")({});
+    expect(one).toContain("LEV xyz:SP500 unavailable: Propr 500");
+    expect(one).toContain("LEV xyz:XYZ100 25x isolated max=40");
+    const client = { ...fakeClient(), leverage: async () => { throw new Error("desk down"); } } as DeskClient;
+    const all = await tool(client, false, "get_state")({});
+    expect(all).toContain("LEV xyz:SP500 unavailable: desk down");
+    expect(all).toContain("LEV xyz:XYZ100 unavailable: desk down");
+  });
+  test("a stop beyond 80% of the liquidation distance is rejected, a closer one passes", async () => {
+    // 40x: liquidation 1.25% from entry (87.5), the stop must stay within 70: long above 6930, short below 7070
+    await expect(tool(fakeClient(), false, "open_bracket")({ ...long, stop: 6920 })).rejects.toThrow("too close to the estimated liquidation price 6912.50");
+    await tool(fakeClient(), false, "open_bracket")({ ...long, stop: 6935 });
+    await expect(tool(fakeClient(), false, "open_bracket")({ ...long, side: "short", stop: 7080, take_profit: 6800 })).rejects.toThrow("too close to the estimated liquidation price 7087.50");
+    await tool(fakeClient(), false, "open_bracket")({ ...long, side: "short", stop: 7065, take_profit: 6800 });
     expect(sent).toHaveLength(2);
+  });
+  test("a market entry is checked against the current mid", async () => {
+    // mid 7000, no entry_price: same limits as an entry at 7000
+    await expect(tool(fakeClient(), false, "open_bracket")({ ...long, stop: 6925 })).rejects.toThrow("too close");
+    // a limit entry at 7100 moves the limit with it: 7100 - 70.. = 7010 is the floor
+    await expect(tool(fakeClient(), false, "open_bracket")({ ...long, entry_price: 7100, stop: 7000, take_profit: 7300 })).rejects.toThrow("too close");
   });
   test("lower leverage widens the room for the stop", async () => {
     await tool(fakeClient(state(), levs(10)), false, "open_bracket")({ ...long, stop: 6900 });

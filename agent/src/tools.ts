@@ -2,7 +2,7 @@ import { appendFileSync, writeFileSync } from "node:fs";
 import { z } from "zod";
 import { MAX_LEVERAGE } from "../../backend/src/limits.js";
 import { bracketError, leverageError, liquidationStopError, qtyError, triggerError } from "../../backend/src/schema.js";
-import type { DeskClient, LeverageInfo, MutationResult, State } from "../../client/src/index.js";
+import { leverageOk, type DeskClient, type LeverageEntry, type MutationResult, type State } from "../../client/src/index.js";
 
 export const ASSETS = ["xyz:SP500", "xyz:XYZ100"] as const;
 export const MAX_MARGIN_FRAC = 0.8; // total initial margin incl. the new order must stay under this share of balance
@@ -58,9 +58,9 @@ const summary = (r: MutationResult) =>
   JSON.stringify({ ok: r.ok, orderIds: r.orderIds, cancelled: r.cancelled, failed: r.failed, warning: r.warning });
 
 export function makeTools({ client, dry, paused, journal, thesisFile }: Ctx): ToolSpec[] {
-  // The real leverage per asset, read from the desk once per tick (makeTools runs per tick) and again after set_leverage.
-  let levs: Promise<Map<string, LeverageInfo>> | undefined;
-  const leverages = () => (levs ??= client.leverage().then((r) => new Map(r.map((l) => [l.asset, l])), (e) => { levs = undefined; throw e; }));
+  // get_state shows leverage from a per-tick cache (makeTools runs per tick); open_bracket never trusts it and re-reads right before its guard.
+  let levs: Promise<LeverageEntry[]> | undefined;
+  const leverages = () => (levs ??= client.leverage().catch((e) => { levs = undefined; throw e; }));
 
   /** Every mutating tool funnels through here: pause and DRY_RUN log the intent and never touch the API. */
   async function mutate(desc: string, send: () => Promise<MutationResult>): Promise<string> {
@@ -83,7 +83,11 @@ export function makeTools({ client, dry, paused, journal, thesisFile }: Ctx): To
       description: "Account balance, margin, live mid prices, open positions (with positionId) and working orders (with orderId).",
       inputSchema: z.object({}),
       run: async () => {
-        const levels = await leverages().then((m) => [...m.values()].map((l) => `LEV ${l.asset} ${l.leverage}x ${l.marginMode} max=${l.max}`), () => []);
+        const why = (e: unknown) => String((e as Error)?.message ?? e).slice(0, 120);
+        const levels = await leverages().then(
+          (r) => r.map((l) => (leverageOk(l) ? `LEV ${l.asset} ${l.leverage}x ${l.marginMode} max=${l.max}` : `LEV ${l.asset} unavailable: ${l.error}`)),
+          (e) => ASSETS.map((a) => `LEV ${a} unavailable: ${why(e)}`),
+        );
         return [fmt(await client.state()), ...levels].join("\n");
       },
     },
@@ -130,8 +134,10 @@ export function makeTools({ client, dry, paused, journal, thesisFile }: Ctx): To
         if (err) throw new Error(err);
         const notional = a.quantity * px;
         if (notional > MAX_ENTRY_NOTIONAL) throw new Error(`notional ${Math.round(notional)} exceeds cap ${MAX_ENTRY_NOTIONAL}`);
-        const lev = (await leverages()).get(a.asset)?.leverage;
-        if (!lev) throw new Error(`no leverage known for ${a.asset}`);
+        const cfg = (await client.leverage()).find((l) => l.asset === a.asset);
+        if (!cfg || !leverageOk(cfg)) throw new Error(`no leverage known for ${a.asset}${cfg && !leverageOk(cfg) ? `: ${cfg.error}` : ""}`);
+        if (cfg.marginMode !== "isolated") throw new Error(`${a.asset} margin mode is ${cfg.marginMode}: the liquidation guard only holds for isolated margin`);
+        const lev = cfg.leverage;
         const margin = Number(s.account.totalInitialMargin) + notional / lev;
         if (margin > MAX_MARGIN_FRAC * Number(s.account.balance)) {
           throw new Error(`margin would be ${Math.round(margin)}, over ${MAX_MARGIN_FRAC * 100}% of balance (at ${lev}x leverage)`);

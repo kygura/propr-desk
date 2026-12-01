@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ulid } from "../../backend/src/ulid";
 import { AgentTab } from "./Agent";
-import { api, Unauthorized, type LeverageInfo, type MutationResult, type Order, type Position, type State } from "./api";
+import { api, leverageOk, Unauthorized, type LeverageEntry, type LeverageInfo, type MutationResult, type Order, type Position, type State } from "./api";
 import { leverageError, liquidationPrice } from "../../backend/src/limits";
-import { groupOrders, type OrderCard } from "./orders";
+import { groupOrders, isStopLeg, type OrderCard } from "./orders";
 import { closeQty, DECIMALS, stopOnWrongSide } from "./qty";
 import { Badge, Button, DataTable, EasedNumber, EmptyBlock, ErrorBlock, NoteBlock, Panel, Segmented, Stat, type Column } from "./ui/components";
 
@@ -30,7 +30,7 @@ export function App() {
 
   const refresh = useCallback(async () => {
     try {
-      const [s, l] = await Promise.all([api<State>("/state"), api<LeverageInfo[]>("/leverage").catch(() => null)]);
+      const [s, l] = await Promise.all([api<State>("/state"), api<LeverageEntry[]>("/leverage").then((r) => r.filter(leverageOk)).catch(() => null)]);
       setState(s);
       if (l) setLevs(l);
       setAuthed(true);
@@ -397,7 +397,7 @@ function TicketCard({ card, run }: { card: OrderCard; run: Run }) {
         {orders.map((o) => {
           const label = `Cancel ${LEG[o.type]?.cancel ?? o.type} ${level(o.price ?? o.triggerPrice)}`;
           // A stop may be a live position's only protection, so it asks first.
-          const go = () => (o.type !== "stop_market" || confirm(`${label}? ${labelOf(o.asset)} may be left without a stop.`)) && run("Cancel", "/cancel", { orderId: o.orderId });
+          const go = () => (!isStopLeg(o) || confirm(`${label}? ${labelOf(o.asset)} may be left without a stop.`)) && run("Cancel", "/cancel", { orderId: o.orderId });
           return <Button key={o.orderId} tier="ghost" onClick={go}>{label}</Button>;
         })}
       </div>

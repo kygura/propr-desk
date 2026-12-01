@@ -14,6 +14,9 @@ export function direction(o: Order, entry?: Order): Dir | undefined {
   return entry ? direction(entry) : undefined;
 }
 
+/** Stops (stop_market, stop_limit, trailing_stop...) are a position's protection: cancelling one needs a confirm. Take-profits and entries are not. */
+export const isStopLeg = (o: Pick<Order, "type">) => /stop|trailing/.test(o.type);
+
 const RANK: Record<string, number> = { market: 0, limit: 0, stop_market: 1, take_profit_market: 2 };
 const priceOf = (o: Order) => Number(o.price ?? o.triggerPrice ?? NaN);
 

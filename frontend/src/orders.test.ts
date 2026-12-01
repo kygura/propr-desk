@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { Order } from "./api";
-import { direction, groupOrders } from "./orders";
+import { direction, groupOrders, isStopLeg } from "./orders";
 
 const o = (p: Partial<Order> & { orderId: string }): Order =>
   ({ type: "limit", side: "buy", positionSide: "long", status: "open", asset: "xyz:SP500", quantity: "1", ...p });
@@ -46,4 +46,9 @@ test("ungrouped legs of unknown direction get their own card; ties sort by price
   expect(cards.length).toBe(2);
   expect(cards[0]!.direction).toBeUndefined();
   expect(cards[1]!.orders.map((x) => x.orderId)).toEqual(["c", "a", "b"]);
+});
+
+test("every stop-type leg asks before cancelling; entries and take-profits do not", () => {
+  for (const type of ["stop_market", "stop_limit", "trailing_stop", "trailing_stop_market"]) expect(isStopLeg({ type })).toBe(true);
+  for (const type of ["limit", "market", "take_profit_market", "take_profit_limit"]) expect(isStopLeg({ type })).toBe(false);
 });

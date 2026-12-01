@@ -451,15 +451,17 @@ describe("leverage", () => {
     for (const bad of [0, -3, 12.5, MAX_LEVERAGE + 1, NaN]) expect(leverageError(bad)).not.toBeNull();
   });
 
-  test("liquidation guard: long stop must sit above, short stop below, the estimated liquidation", () => {
-    // 40x: liquidation = entry -/+ entry/40 x 0.5 = 1.25%
-    expect(liquidationStopError("long", 7000, 6920, 40)).toBeNull();
-    expect(liquidationStopError("long", 7000, 6912.5, 40)).not.toBeNull(); // exactly on it is too late
+  test("liquidation guard: the stop must stay within 80% of the distance to the estimated liquidation", () => {
+    // 40x: liquidation = entry -/+ entry/40 x 0.5 = 1.25% (87.5), so the stop limit is 70 from entry
+    expect(liquidationStopError("long", 7000, 6935, 40)).toBeNull();
+    expect(liquidationStopError("long", 7000, 6930, 40)).not.toBeNull(); // exactly on the limit is too late
     expect(liquidationStopError("long", 7000, 6900, 40)).toContain("6912.50");
-    expect(liquidationStopError("short", 7000, 7080, 40)).toBeNull();
+    expect(liquidationStopError("short", 7000, 7065, 40)).toBeNull();
+    expect(liquidationStopError("short", 7000, 7070, 40)).not.toBeNull();
     expect(liquidationStopError("short", 7000, 7100, 40)).toContain("7087.50");
-    expect(liquidationStopError("long", 7000, 6700, 10)).toBeNull(); // 5% liquidation room at 10x: 6650
-    expect(liquidationStopError("long", 7000, 6600, 10)).not.toBeNull();
+    // 10x: liquidation 5% (350), limit 280
+    expect(liquidationStopError("long", 7000, 6725, 10)).toBeNull();
+    expect(liquidationStopError("long", 7000, 6700, 10)).not.toBeNull();
   });
 
   test("GET lists leverage, margin mode and max per asset without leaking the configId", async () => {
@@ -493,6 +495,27 @@ describe("leverage", () => {
     const res = await put(cookie, { asset: "xyz:SP500", leverage: 20 });
     expect(res.status).toBe(409);
     expect((await res.json() as any).error).toContain("open position");
+    expect(margin("PUT")).toEqual([]);
+    expect((await put(cookie, { asset: "xyz:XYZ100", leverage: 20 })).status).toBe(200);
+  });
+
+  test("GET: one asset failing does not hide the other", async () => {
+    const f = globalThis.fetch;
+    globalThis.fetch = (async (url: any, init: any) => String(url).endsWith("/margin-config/xyz:SP500") ? new Response("boom", { status: 500 }) : f(url, init)) as typeof fetch;
+    const res = await app.request("/api/leverage", { headers: { cookie: await login() } });
+    expect(res.status).toBe(200);
+    const [sp, nq] = (await res.json()) as any[];
+    expect(sp.asset).toBe("xyz:SP500");
+    expect(sp.error).toContain("500");
+    expect(nq).toEqual({ asset: "xyz:XYZ100", leverage: 25, marginMode: "isolated", max: MAX_LEVERAGE });
+  });
+
+  test("PUT is refused with 409 while the asset has a working order", async () => {
+    working = [{ orderId: "o1", asset: "xyz:SP500", type: "limit", status: "open" }];
+    const cookie = await login();
+    const res = await put(cookie, { asset: "xyz:SP500", leverage: 20 });
+    expect(res.status).toBe(409);
+    expect((await res.json() as any).error).toContain("working orders");
     expect(margin("PUT")).toEqual([]);
     expect((await put(cookie, { asset: "xyz:XYZ100", leverage: 20 })).status).toBe(200);
   });

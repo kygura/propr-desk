@@ -259,17 +259,22 @@ app.post("/cancel", async (c) => {
 const ASSETS = asset.options;
 
 app.get("/leverage", async (c) =>
-  c.json(await Promise.all(ASSETS.map(async (a) => {
-    const { configId: _, ...cfg } = await propr.getMarginConfig(a);
+  c.json((await Promise.allSettled(ASSETS.map((a) => propr.getMarginConfig(a)))).map((r, i) => {
+    if (r.status === "rejected") return { asset: ASSETS[i]!, error: String(r.reason?.message ?? r.reason).slice(0, 200) };
+    const { configId: _, ...cfg } = r.value;
     return { ...cfg, max: MAX_LEVERAGE };
-  }))),
+  })),
 );
 
-// Propr's docs do not say what a leverage change does to a live position, so one is never touched: reject while the asset has any.
+// Propr's docs do not say what a leverage change does to a live position, and a resting entry would fill at the new leverage:
+// reject while the asset has a position or any working order.
 app.put("/leverage", async (c) => {
   const a = await parse(leverageSchema, c);
   if ((await propr.getPositions()).some((p) => p.asset === a.asset)) {
     return c.json({ error: `${a.asset} has an open position: close it before changing leverage` }, 409);
+  }
+  if ((await propr.getWorkingOrders()).some((o) => o.asset === a.asset)) {
+    return c.json({ error: `${a.asset} has working orders: cancel them before changing leverage` }, 409);
   }
   const before = await propr.getMarginConfig(a.asset);
   const response = await propr.setMarginConfig(before.configId, a.asset, a.leverage);

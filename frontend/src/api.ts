@@ -1,6 +1,9 @@
 export interface Position { positionId: string; asset: string; positionSide: "long" | "short"; quantity: string; entryPrice: string; liquidationPrice?: string; unrealizedPnl: string }
 export interface Order { orderId: string; type: string; side: string; positionSide: string; status: string; asset: string; quantity: string; price?: string; triggerPrice?: string; reduceOnly?: boolean; orderGroupId?: string | null }
 export interface LeverageInfo { asset: string; leverage: number; max: number; marginMode: string }
+/** One asset's entry from GET /leverage: its failure does not hide the other asset. */
+export type LeverageEntry = LeverageInfo | { asset: string; error: string };
+export const leverageOk = (e: LeverageEntry): e is LeverageInfo => !("error" in e);
 export interface State {
   account: { balance: string; totalUnrealizedPnl: string; availableBalance: string; totalInitialMargin: string };
   positions: Position[];

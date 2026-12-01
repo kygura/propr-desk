@@ -1,7 +1,7 @@
 import { Box, Text, useApp, useInput, useWindowSize } from "ink";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { leverageError } from "../../backend/src/schema.js";
-import type { AgentView, DeskClient, LeverageInfo, MutationResult, Order, Position, State } from "../../client/src/index.js";
+import { leverageOk, type AgentView, type DeskClient, type LeverageInfo, MutationResult, Order, Position, State } from "../../client/src/index.js";
 import { ago, health, todayCost } from "../../frontend/src/agent-lib.js";
 import { closeQty, DECIMALS } from "../../frontend/src/qty.js";
 import { ASSETS, emptyTicket, FIELDS, labelOf, money, num, preview, signed, stopError, windowed, type Field, type Label, type Ticket } from "./lib.js";
@@ -94,7 +94,7 @@ export function App({ client }: { client: DeskClient }) {
     refreshing.current = true;
     setBusy((n) => n + 1);
     try {
-      const [s, l] = await Promise.all([client.state(), client.leverage().catch(() => null)]);
+      const [s, l] = await Promise.all([client.state(), client.leverage().then((r) => r.filter(leverageOk)).catch(() => null)]);
       if (l) setLevs(l);
       const moved: Record<string, 1 | -1> = {};
       for (const [a, m] of Object.entries(s.mids)) {

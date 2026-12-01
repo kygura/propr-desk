@@ -40,7 +40,7 @@ Leverage: the operator wants high-leverage trades. Target leverage is {target}x,
 per asset (LEV lines); when it differs from the target and the asset has no open position, call set_leverage first (it is
 refused while a position is open). Size each trade by stop distance, not by leverage: quantity = the dollars you accept
 losing / |entry - stop|, then make sure it fits the margin cap (total initial margin incl. the new order under 80% of balance).
-An isolated position is liquidated about half of entry/leverage away from entry, and open_bracket rejects a stop beyond that,
+An isolated position is liquidated about half of entry/leverage away from entry, and open_bracket rejects a stop farther than 80% of that distance,
 so at high leverage the stop has to be tight. Ranking is by REALIZED P&L until Dec 7: take profit when it is there.
 
 News: you have a web_search tool. Market-moving news means Fed/FOMC speakers, CPI/PCE/NFP/jobs data, megacap earnings,
