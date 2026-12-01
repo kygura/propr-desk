@@ -1,3 +1,4 @@
+import { ASSETS, type AssetId } from "./assets.js";
 // Plain constants (no zod) so the web bundle can use them without pulling in the validation library.
 
 /** Tunables the desk controls; the UI, the validation and the agent all read these numbers. */
@@ -14,7 +15,7 @@ export const CONFIG_BOUNDS = {
   maxQuietHours: { min: 1, max: 48, def: 6 }, // the decider runs at least this often, whatever the screener says
   targetLeverage: { min: 1, max: 40, def: 40 }, // the leverage the agent aims for; the competition cap is 40x
 } as const;
-/** Highest leverage the desk accepts for either asset. Propr's public /leverage-limits/effective says 10x but the competition account runs 40x, so this is ours; Propr stays the authority. */
+/** The highest leverage of any market (each asset has its own, lower or equal, cap in assets.ts). Propr's public /leverage-limits/effective says 10x but the competition account runs 40x, so this is ours; Propr stays the authority. */
 export const MAX_LEVERAGE = 40;
 /** Isolated margin: the share of the initial-margin distance (entry/leverage) assumed lost to maintenance margin. Conservative for Hyperliquid, whose maintenance margin is 1/(2 x asset max leverage). */
 export const LIQ_BUFFER = 0.5;
@@ -26,9 +27,10 @@ export function parseProprLimit(json: unknown, asset: string): number | null {
   const v = j?.overrides?.[asset] ?? j?.defaults?.index;
   return typeof v === "number" && v > 0 ? v : null;
 }
-/** Whole numbers from 1 to MAX_LEVERAGE. */
-export function leverageError(leverage: number): string | null {
-  return Number.isInteger(leverage) && leverage >= 1 && leverage <= MAX_LEVERAGE ? null : `leverage must be a whole number from 1 to ${MAX_LEVERAGE}`;
+/** Whole numbers from 1 to the asset's tournament cap (MAX_LEVERAGE when no asset is given). */
+export function leverageError(leverage: number, asset?: AssetId): string | null {
+  const max = asset ? ASSETS[asset].maxLeverage : MAX_LEVERAGE;
+  return Number.isInteger(leverage) && leverage >= 1 && leverage <= max ? null : `leverage must be a whole number from 1 to ${max}${asset ? ` for ${ASSETS[asset].label}` : ""}`;
 }
 /** Estimated liquidation price of an isolated position: entry -/+ entry/leverage x (1 - LIQ_BUFFER). */
 export function liquidationPrice(side: "long" | "short", entry: number, leverage: number): number {

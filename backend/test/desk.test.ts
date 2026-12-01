@@ -8,6 +8,7 @@ process.env.APP_PASSWORD = PASSWORD;
 process.env.SESSION_SECRET = "s".repeat(32);
 
 import { app, bracketError, bracketSchema, qtyError, triggerError } from "../src/app";
+import { ASSET_IDS, ASSET_LIST, ASSETS, targetFor } from "../src/assets";
 import { MAX_LEVERAGE, parseProprLimit } from "../src/limits";
 import { leverageError, liquidationStopError } from "../src/schema";
 import { notify, queueNotify } from "../src/notify";
@@ -44,7 +45,7 @@ beforeEach(() => {
     const u = String(url);
     const call = { url: u, method: init.method ?? "GET", headers: init.headers ?? {}, body: init.body ? JSON.parse(init.body) : undefined };
     calls.push(call);
-    if (u.includes("hyperliquid")) return Response.json({ "xyz:SP500": "7000", "xyz:XYZ100": "27000" });
+    if (u.includes("hyperliquid")) return Response.json({ "xyz:SP500": "7000", "xyz:XYZ100": "27000", "xyz:GOLD": "4000", "xyz:CL": "60", "xyz:BRENTOIL": "64" });
     if (u.includes("api.propr.xyz")) {
       if (call.method === "POST" && u.endsWith("/orders")) return place(call.body);
       if (call.method === "POST" && u.endsWith("/cancel")) return Response.json({}, { status: 201 });
@@ -53,7 +54,7 @@ beforeEach(() => {
       if (u.includes("/margin-config/")) {
         if (call.method === "PUT") return Response.json({ configId: u.split("/").pop(), ...call.body, leverage: String(call.body.leverage) });
         const a = u.split("/margin-config/")[1]!;
-        return Response.json({ configId: `urn:prp-margin-config:${a.split(":")[1]}`, asset: a, marginMode: "isolated", leverage: a === "xyz:SP500" ? "40" : "25" });
+        return Response.json({ configId: `urn:prp-margin-config:${a.split(":")[1]}`, asset: a, marginMode: "isolated", leverage: a === "xyz:SP500" ? "40" : a === "xyz:XYZ100" ? "25" : "1" });
       }
       if (u.endsWith("/positions?status=open")) return Response.json({ data: positions });
       return Response.json({ balance: "1000", totalUnrealizedPnl: "0", availableBalance: "900", totalInitialMargin: "100" });
@@ -470,8 +471,11 @@ describe("leverage", () => {
   test("GET lists leverage, margin mode and max per asset without leaking the configId", async () => {
     const res = await app.request("/api/leverage", { headers: { cookie: await login() } });
     expect(await res.json()).toEqual([
-      { asset: "xyz:SP500", leverage: 40, marginMode: "isolated", max: MAX_LEVERAGE, proprLimit: 10 }, // advisory: 40 is above it and still reported as is
-      { asset: "xyz:XYZ100", leverage: 25, marginMode: "isolated", max: MAX_LEVERAGE, proprLimit: 5 }, // no override: the index default
+      { asset: "xyz:SP500", leverage: 40, marginMode: "isolated", max: 40, proprLimit: 10 }, // advisory: 40 is above it and still reported as is
+      { asset: "xyz:XYZ100", leverage: 25, marginMode: "isolated", max: 40, proprLimit: 5 }, // no override: the index default
+      { asset: "xyz:GOLD", leverage: 1, marginMode: "isolated", max: 20, proprLimit: 5 },
+      { asset: "xyz:CL", leverage: 1, marginMode: "isolated", max: 10, proprLimit: 5 },
+      { asset: "xyz:BRENTOIL", leverage: 1, marginMode: "isolated", max: 10, proprLimit: 5 },
     ]);
   });
 
@@ -489,7 +493,7 @@ describe("leverage", () => {
       globalThis.fetch = (async (url: any, init: any) => String(url).endsWith("/leverage-limits/effective") ? bad() : f(url, init)) as typeof fetch;
       const res = await app.request("/api/leverage", { headers: { cookie: await login() } });
       expect(res.status).toBe(200);
-      expect((await res.json() as any[]).map((e) => e.proprLimit)).toEqual([null, null]);
+      expect((await res.json() as any[]).map((e) => e.proprLimit)).toEqual([null, null, null, null, null]);
     }
   });
 
@@ -563,5 +567,87 @@ describe("leverage", () => {
   test("PUT needs a session", async () => {
     expect((await put("", { asset: "xyz:SP500", leverage: 20 })).status).toBe(401);
     expect(calls.length).toBe(0);
+  });
+});
+
+describe("tournament assets (one registry)", () => {
+  const margin = (m: string) => calls.filter((c) => c.method === m && c.url.includes("/margin-config/"));
+  const putLev = (cookie: string, body: unknown) =>
+    app.request("/api/leverage", { method: "PUT", headers: { ...JSON_H, cookie }, body: JSON.stringify(body) });
+
+  test("the registry holds the five markets with their tournament limits", () => {
+    expect(ASSET_LIST.map((a) => [a.id, a.label, a.szDecimals, a.maxLeverage, a.capNotional])).toEqual([
+      ["xyz:SP500", "SP500", 3, 40, 1_000_000], ["xyz:XYZ100", "NASDAQ", 4, 40, 1_000_000], ["xyz:GOLD", "GOLD", 4, 20, 770_000],
+      ["xyz:CL", "WTI", 3, 10, 1_000_000], ["xyz:BRENTOIL", "BRENT", 2, 10, 680_000],
+    ]);
+    expect(Math.max(...ASSET_LIST.map((a) => a.maxLeverage))).toBe(MAX_LEVERAGE);
+  });
+
+  test("quantity decimals are checked per asset", () => {
+    expect(qtyError("xyz:BRENTOIL", 1.01)).toBeNull();
+    expect(qtyError("xyz:BRENTOIL", 1.005)).toContain("at most 2 decimals");
+    expect(qtyError("xyz:CL", 1.005)).toBeNull();
+    expect(qtyError("xyz:CL", 1.0005)).toContain("at most 3 decimals");
+    expect(qtyError("xyz:GOLD", 0.0001)).toBeNull();
+    expect(qtyError("xyz:GOLD", 0.00001)).toContain("at most 4 decimals");
+    expect(qtyError("xyz:SP500", 1.0001)).not.toBeNull();
+  });
+
+  test("a bracket on each market goes through with that market's id, size and mid", async () => {
+    const cookie = await login();
+    const mids: Record<string, number> = { "xyz:SP500": 7000, "xyz:XYZ100": 27000, "xyz:GOLD": 4000, "xyz:CL": 60, "xyz:BRENTOIL": 64 };
+    for (const id of ASSET_IDS) {
+      calls = []; place = okPlace;
+      const m = mids[id]!;
+      const res = await post("/bracket", cookie, { asset: id, side: "long", quantity: 1, stop: m * 0.99, takeProfit: m * 1.02 });
+      expect(res.status).toBe(200);
+      expect(orderPosts()[0]!.body.orders.map((o: any) => o.asset)).toEqual([id, id, id]);
+    }
+  });
+
+  test("a market entry is checked against that market's own mid, a bad quantity tick is rejected", async () => {
+    const cookie = await login();
+    expect((await post("/bracket", cookie, { asset: "xyz:CL", side: "short", quantity: 1, stop: 59, takeProfit: 55 })).status).toBe(400); // mid 60: short stop must be above
+    expect((await post("/bracket", cookie, { asset: "xyz:BRENTOIL", side: "long", quantity: 1.005, stop: 60, takeProfit: 70 })).status).toBe(400);
+    expect(orderPosts()).toEqual([]);
+  });
+
+  test("notional is capped per market (GOLD $770k) and by MAX_NOTIONAL", async () => {
+    const cookie = await login();
+    const over = await post("/bracket", cookie, { asset: "xyz:GOLD", side: "long", quantity: 200, stop: 3900, takeProfit: 4200 }); // 800k
+    expect(over.status).toBe(400);
+    expect((await over.json() as any).error).toContain("GOLD tournament cap 770000");
+    expect((await post("/bracket", cookie, { asset: "xyz:GOLD", side: "long", quantity: 190, stop: 3900, takeProfit: 4200 })).status).toBe(200); // 760k
+    expect((await post("/bracket", cookie, { asset: "xyz:BRENTOIL", side: "long", quantity: 10_700, stop: 60, takeProfit: 70 })).status).toBe(400); // 684.8k > BRENT's 680k
+    expect((await post("/bracket", cookie, { asset: "xyz:BRENTOIL", side: "long", quantity: 10_600, stop: 60, takeProfit: 70 })).status).toBe(200); // 678.4k
+  });
+
+  test("the global MAX_NOTIONAL still applies on top of a market's cap", async () => {
+    process.env.MAX_NOTIONAL = "100000";
+    const res = await post("/bracket", await login(), { asset: "xyz:SP500", side: "long", quantity: 20, stop: 6900, takeProfit: 7200 }); // 140k
+    expect(res.status).toBe(400);
+    expect((await res.json() as any).error).toContain("MAX_NOTIONAL");
+  });
+
+  test("leverage max is per market: GOLD 20x, WTI and BRENT 10x, indices 40x", async () => {
+    const cookie = await login();
+    const status = async (asset: string, leverage: number) => (await putLev(cookie, { asset, leverage })).status;
+    expect([await status("xyz:SP500", 40), await status("xyz:XYZ100", 40), await status("xyz:GOLD", 20), await status("xyz:CL", 10), await status("xyz:BRENTOIL", 10)]).toEqual([200, 200, 200, 200, 200]);
+    const before = margin("PUT").length;
+    expect([await status("xyz:GOLD", 21), await status("xyz:CL", 11), await status("xyz:BRENTOIL", 11), await status("xyz:SP500", 41)]).toEqual([400, 400, 400, 400]);
+    expect(margin("PUT").length).toBe(before); // nothing above a market's cap reaches Propr
+    const err = await (await putLev(cookie, { asset: "xyz:CL", leverage: 11 })).json() as any;
+    expect(err.error).toContain("1 to 10 for WTI");
+  });
+
+  test("the agent's target is capped per market", () => {
+    expect(ASSET_IDS.map((id) => targetFor(id, 40))).toEqual([40, 40, 20, 10, 10]);
+    expect(ASSET_IDS.map((id) => targetFor(id, 15))).toEqual([15, 15, 15, 10, 10]);
+    expect(ASSETS["xyz:GOLD"].label).toBe("GOLD");
+  });
+
+  test("state carries a mid for every market", async () => {
+    const res = await app.request("/api/state", { headers: { cookie: await login() } });
+    expect(Object.keys((await res.json() as any).mids)).toEqual([...ASSET_IDS]);
   });
 });

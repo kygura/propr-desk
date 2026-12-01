@@ -5,7 +5,7 @@ import { csrf } from "hono/csrf";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 import { agentRoutes } from "./agent.js";
-import { MAX_LEVERAGE } from "./limits.js";
+import { ASSETS } from "./assets.js";
 import { queueNotify, type OrderEvent } from "./notify.js";
 import * as propr from "./propr.js";
 import { asset, bracketError, bracketSchema, cancelSchema, closeSchema, leverageSchema, moveStopSchema, qtyError, reduceSchema, triggerError } from "./schema.js";
@@ -162,6 +162,9 @@ app.post("/bracket", async (c) => {
   if (a.quantity * ref > maxNotional()) {
     return c.json({ error: `Notional ${Math.round(a.quantity * ref)} exceeds MAX_NOTIONAL ${maxNotional()}` }, 400);
   }
+  if (a.quantity * ref > ASSETS[a.asset].capNotional) {
+    return c.json({ error: `Notional ${Math.round(a.quantity * ref)} exceeds the ${ASSETS[a.asset].label} tournament cap ${ASSETS[a.asset].capNotional}` }, 400);
+  }
   const response = await propr.placeBracket(a, a.clientId);
   const entry = a.entryPrice ? `limit ${a.entryPrice}` : `market (~${ref})`;
   return finish(c, {
@@ -256,15 +259,14 @@ app.post("/cancel", async (c) => {
   }, response, null);
 });
 
-const ASSETS = asset.options;
 
 // proprLimit is Propr's own advisory cap: shown next to ours, never enforced (the account runs above it).
 app.get("/leverage", async (c) =>
-  c.json(await Promise.all(ASSETS.map(async (a) => {
+  c.json(await Promise.all(asset.options.map(async (a) => {
     const [cfg, proprLimit] = await Promise.all([propr.getMarginConfig(a).then((v) => v, (e) => e as Error), propr.getProprLimit(a)]);
     if (cfg instanceof Error) return { asset: a, error: String(cfg.message).slice(0, 200) };
     const { configId: _, ...rest } = cfg;
-    return { ...rest, max: MAX_LEVERAGE, proprLimit };
+    return { ...rest, max: ASSETS[a].maxLeverage, proprLimit };
   }))),
 );
 

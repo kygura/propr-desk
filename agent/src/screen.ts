@@ -1,10 +1,10 @@
 import { z } from "zod";
 import type { State } from "../../client/src/index.js";
+import { labelOf as label } from "../../backend/src/assets.js";
 import type { Mode } from "./budget.js";
 
 const HOUR = 3_600_000;
 export const STOP_NEAR_PCT = 0.3;
-const label = (a: string) => a.split(":")[1] ?? a;
 
 /** A protective stop within STOP_NEAR_PCT of the price on an asset with an open position. */
 export function stopNear(s: Pick<State, "positions" | "orders" | "mids">): string | null {
@@ -51,8 +51,8 @@ export const estTokens = (s: string) => Math.ceil(s.length / 3);
 export function buildSnapshot(i: SnapshotIn): string {
   const { state: s } = i;
   const stopOf = (asset: string) => s.orders.find((o) => o.asset === asset && o.reduceOnly === true && /stop/.test(o.type))?.triggerPrice;
-  const pos = s.positions.slice(0, 4).map((p) => `POS ${label(p.asset)} ${p.positionSide} ${p.quantity} @${p.entryPrice} uPnL ${p.unrealizedPnl} liq ${p.liquidationPrice ?? "-"} stop ${stopOf(p.asset) ?? "NONE"}`);
-  const ord = s.orders.slice(0, 8).map((o) => `ORD ${label(o.asset)} ${o.type} ${o.side} ${o.price ?? o.triggerPrice ?? "-"} qty ${o.quantity}${o.reduceOnly ? " reduce" : ""} id=${o.orderId.slice(-8)}`);
+  const pos = s.positions.slice(0, 5).map((p) => `POS ${label(p.asset)} ${p.positionSide} ${p.quantity} @${p.entryPrice} uPnL ${p.unrealizedPnl} liq ${p.liquidationPrice ?? "-"} stop ${stopOf(p.asset) ?? "NONE"}`);
+  const ord = s.orders.slice(0, 12).map((o) => `ORD ${label(o.asset)} ${o.type} ${o.side} ${o.price ?? o.triggerPrice ?? "-"} qty ${o.quantity}${o.reduceOnly ? " reduce" : ""} id=${o.orderId.slice(-8)}`);
   const a = s.account;
   return cut([
     `${new Date(i.now).toISOString().slice(0, 16).replace("T", " ")}Z wake: ${cut(i.wake, 100)} | mode ${i.aggressiveness} | last escalation ${i.sinceEscalationMin === null ? "never" : i.sinceEscalationMin + "m ago"}`,

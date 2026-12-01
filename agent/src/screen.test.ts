@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
 import type { State } from "../../client/src/index";
+import { summarizeAsset, summarizeCandles, type Candle } from "./context";
+import { ASSET_IDS } from "../../backend/src/assets";
 import { buildSnapshot, estTokens, forcedEscalation, parseScreen, stopNear } from "./screen";
 
 const NOW = Date.UTC(2026, 11, 2, 12);
@@ -53,8 +55,8 @@ test("an exhausted budget escalates nothing, whatever happens", () => {
 test("the snapshot stays under 2k tokens even when every section is at its limit", () => {
   const long = (n: number) => "x".repeat(n);
   const big = state({
-    positions: Array.from({ length: 6 }, (_, i) => ({ ...pos, positionId: `p${i}`, asset: i % 2 ? "xyz:XYZ100" : "xyz:SP500" })),
-    orders: Array.from({ length: 20 }, (_, i) => ({ ...stop("6985"), orderId: `urn:prp-order:${long(30)}${i}`, asset: i % 2 ? "xyz:XYZ100" : "xyz:SP500" })),
+    positions: Array.from({ length: 6 }, (_, i) => ({ ...pos, positionId: `p${i}`, asset: ASSET_IDS[i % 5]! })),
+    orders: Array.from({ length: 20 }, (_, i) => ({ ...stop("6985"), orderId: `urn:prp-order:${long(30)}${i}`, asset: ASSET_IDS[i % 5]! })),
   });
   const s = buildSnapshot({
     now: NOW, wake: long(500), state: big, candles: Array.from({ length: 6 }, () => long(400)), stale: Array.from({ length: 6 }, () => long(400)),
@@ -76,4 +78,27 @@ test("the screener verdict is read from JSON, tolerant of text around it, and un
   expect(parseScreen('{"escalate": true, "reason": "price at 7000"}')).toEqual({ escalate: true, reason: "price at 7000" });
   expect(parseScreen('Sure:\n```json\n{"escalate": false}\n```')).toEqual({ escalate: false, reason: "" });
   for (const bad of ["", "escalate", '{"escalate": "yes"}', "{not json}"]) expect(parseScreen(bad)).toBeNull();
+});
+
+const bars = (n: number, base: number): Candle[] => Array.from({ length: n }, (_, i) => ({ t: Date.UTC(2026, 11, 2, 12) - (n - i) * 900_000, o: base + i, h: base + i + 2, l: base + i - 2, c: base + i + 1 }));
+const byIv = (base: number) => ({ "15m": bars(192, base), "1h": bars(96, base), "4h": bars(84, base) });
+
+test("five markets cost the screener no more tokens than two did: one candle line per market", () => {
+  const before = ["xyz:SP500", "xyz:XYZ100"].flatMap((a) => Object.entries(byIv(7000)).map(([iv, rows]) => summarizeCandles(a, iv, rows)));
+  const after = ASSET_IDS.map((a) => summarizeAsset(a, byIv(7000)));
+  expect(after).toHaveLength(5);
+  expect(estTokens(after.join("\n"))).toBeLessThan(estTokens(before.join("\n")));
+  for (const l of after) { expect(l).toContain("15m"); expect(l).toContain("4h"); }
+  expect(after[2]).toStartWith("GOLD ");
+});
+
+test("a typical five-market snapshot is well under 2k tokens, and shows every market", () => {
+  const s = buildSnapshot({
+    now: NOW, wake: "scheduled",
+    state: state({ mids: { "xyz:SP500": 7000, "xyz:XYZ100": 27000, "xyz:GOLD": 4000, "xyz:CL": 60, "xyz:BRENTOIL": 64 }, positions: [pos], orders: [stop("6950")] }),
+    candles: ASSET_IDS.map((a) => summarizeAsset(a, byIv(7000))), stale: [], thesis: "Bias long above 6950", lastDecision: "BIAS long 60%",
+    news: "14:00 Fed speaker\n15:30 EIA inventories", sinceEscalationMin: 95, aggressiveness: "high",
+  });
+  for (const m of ["SP500", "NASDAQ", "GOLD", "WTI", "BRENT"]) expect(s).toContain(m);
+  expect(estTokens(s)).toBeLessThan(1200);
 });

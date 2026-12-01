@@ -15,12 +15,15 @@ const state = (over: Partial<State["account"]> = {}): State => ({
   account: { balance: "50000", totalUnrealizedPnl: "0", availableBalance: "40000", totalInitialMargin: "10000", ...over },
   positions: [],
   orders: [],
-  mids: { "xyz:SP500": 7000, "xyz:XYZ100": 27000 },
+  mids: { "xyz:SP500": 7000, "xyz:XYZ100": 27000, "xyz:GOLD": 4000, "xyz:CL": 60, "xyz:BRENTOIL": 64 },
 });
 
 const levs = (sp = 40, nq = 25) => [
   { asset: "xyz:SP500", leverage: sp, max: 40, marginMode: "isolated" },
   { asset: "xyz:XYZ100", leverage: nq, max: 40, marginMode: "isolated" },
+  { asset: "xyz:GOLD", leverage: 20, max: 20, marginMode: "isolated" },
+  { asset: "xyz:CL", leverage: 10, max: 10, marginMode: "isolated" },
+  { asset: "xyz:BRENTOIL", leverage: 10, max: 10, marginMode: "isolated" },
 ];
 let levReads: number;
 function fakeClient(s: State = state(), lev = levs()): DeskClient {
@@ -172,6 +175,39 @@ describe("cancel_order protection guard", () => {
     await tool(withOrders([{ ...stop, asset: "xyz:XYZ100" }], [pos]), false, "cancel_order")({ order_id: "s1", reason: "t" });
     await tool(withOrders([], [pos]), false, "cancel_order")({ order_id: "gone", reason: "t" });
     expect(sent).toHaveLength(4);
+  });
+});
+
+describe("five markets", () => {
+  const gold = { asset: "xyz:GOLD", side: "long", quantity: 1, stop: 3950, take_profit: 4200, reason: "t" }; // mid 4000
+  test("a bracket on every market is accepted and mapped to its own asset", async () => {
+    const t = tool(fakeClient(), false, "open_bracket");
+    await t(gold);
+    await t({ asset: "xyz:CL", side: "short", quantity: 5, stop: 60.5, take_profit: 55, reason: "t" });
+    await t({ asset: "xyz:BRENTOIL", side: "long", quantity: 5, stop: 63.5, take_profit: 70, reason: "t" });
+    expect(sent.map((s) => s.args.asset)).toEqual(["xyz:GOLD", "xyz:CL", "xyz:BRENTOIL"]);
+  });
+  test("the liquidation guard uses each market's own leverage: GOLD 20x allows 2% stops, WTI 10x allows 4%", async () => {
+    const t = tool(fakeClient(), false, "open_bracket");
+    await expect(t({ ...gold, stop: 3910 })).rejects.toThrow("too close to the estimated liquidation price 3900.00"); // 2.25% away; 20x liquidates at 2.5% (limit 2%)
+    await t({ ...gold, stop: 3925 });
+    await expect(t({ asset: "xyz:CL", side: "long", quantity: 1, stop: 57, take_profit: 65, reason: "t" })).rejects.toThrow("at 10x"); // 5% away
+    await t({ asset: "xyz:CL", side: "long", quantity: 1, stop: 58, take_profit: 65, reason: "t" }); // 3.3%
+  });
+  test("quantity ticks follow the registry (BRENT 2 decimals) and the asset enum is the registry", async () => {
+    await expect(tool(fakeClient(), false, "open_bracket")({ asset: "xyz:BRENTOIL", side: "long", quantity: 1.005, stop: 63.5, take_profit: 70, reason: "t" })).rejects.toThrow("at most 2 decimals");
+    await expect(tool(fakeClient(), false, "open_bracket")({ ...gold, asset: "xyz:NATGAS" })).rejects.toThrow("asset must be one of");
+  });
+  test("entry notional is capped at the smaller of our cap and the market's", async () => {
+    await expect(tool(fakeClient(), false, "open_bracket")({ ...gold, quantity: 160, stop: 3950 })).rejects.toThrow("exceeds cap 600000"); // 640k
+  });
+  test("set_leverage is bounded by the market's maximum", async () => {
+    const run = tool(fakeClient(), false, "set_leverage");
+    await expect(run({ asset: "xyz:CL", leverage: 11, reason: "t" })).rejects.toThrow("1 to 10 for WTI");
+    await expect(run({ asset: "xyz:GOLD", leverage: 21, reason: "t" })).rejects.toThrow("1 to 20 for GOLD");
+    await run({ asset: "xyz:GOLD", leverage: 20, reason: "t" });
+    await run({ asset: "xyz:SP500", leverage: 40, reason: "t" });
+    expect(sent.map((s) => [s.args.asset, s.args.leverage])).toEqual([["xyz:GOLD", 20], ["xyz:SP500", 40]]);
   });
 });
 

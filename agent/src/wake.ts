@@ -1,3 +1,4 @@
+import { ASSET_IDS, labelOf } from "../../backend/src/assets.js";
 import type { DeskClient } from "../../client/src/index.js";
 
 export type Mids = Record<string, number>;
@@ -7,8 +8,8 @@ export interface Snap { at: number; mids: Mids; positions: Positions }
 export interface Level { asset: string; px: number }
 export interface WakeCfg { movePct: number; nearPct: number; minGapSec: number; tickSec: number }
 
-const MOVERS = ["xyz:SP500", "xyz:XYZ100"];
-const short = (a: string) => a.split(":")[1] ?? a;
+const MOVERS = ASSET_IDS;
+const short = labelOf;
 const pct = (a: number, b: number) => ((a - b) / b) * 100;
 
 /** Pure: why should we run a tick now? null = keep sleeping. `levels` are working-order prices / triggers. */

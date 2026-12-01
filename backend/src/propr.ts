@@ -1,10 +1,9 @@
 import { deriveUlid, ulid } from "./ulid.js";
 
+import { ASSET_IDS, type AssetId } from "./assets.js";
 import { parseProprLimit } from "./limits.js";
 const BASE = "https://api.propr.xyz/v1";
-export type Asset = "xyz:SP500" | "xyz:XYZ100";
-/** Allowed size decimals per asset (Propr playbook). */
-export const DECIMALS: Record<Asset, number> = { "xyz:SP500": 3, "xyz:XYZ100": 4 };
+export type Asset = AssetId;
 export const STATE_UNKNOWN = "Order state unknown - check working orders before retrying";
 
 /** Readable upstream failure; `status` is the upstream HTTP status. */
@@ -66,7 +65,7 @@ export async function getMids(): Promise<Record<string, number>> {
   });
   if (!res.ok) throw new UpstreamError(res.status, `Hyperliquid mids ${res.status}`);
   const d = (await res.json()) as Record<string, string>;
-  return { "xyz:SP500": Number(d["xyz:SP500"]), "xyz:XYZ100": Number(d["xyz:XYZ100"]) };
+  return Object.fromEntries(ASSET_IDS.map((a) => [a, Number(d[a])])) as Record<Asset, number>;
 }
 
 export async function getAccount() {

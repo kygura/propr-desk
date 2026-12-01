@@ -5,12 +5,13 @@ import { join } from "node:path";
 import { clientFromEnv, type DeskClient, type Heartbeat } from "../../client/src/index.js";
 import { TEXT_MAX } from "../../backend/src/limits.js";
 import { callCost, createLedger, PRICES, type LedgerHandle, type PricedModel, type Usage } from "./budget.js";
-import { INTERVALS, fetchCandles, isBigMove, newsDue, staleLine, staleSetups, summarizeCandles } from "./context.js";
+import { INTERVALS, fetchCandles, isBigMove, newsDue, staleLine, staleSetups, summarizeAsset } from "./context.js";
 import { BEAT_MS, createControl, type Control } from "./control.js";
 import { systemPrompt } from "./prompt.js";
 import { deciderParams, NEWS_MODEL, newsParams, DECIDER_MAX_TURNS, SCREENER_MODEL, screenerParams } from "./requests.js";
 import { buildSnapshot, forcedEscalation, parseScreen } from "./screen.js";
-import { ASSETS, journalTo, makeTools } from "./tools.js";
+import { ASSET_IDS } from "../../backend/src/assets.js";
+import { journalTo, makeTools } from "./tools.js";
 import { fetchDesk, fetchMids, wakeReason, type Level, type Snap } from "./wake.js";
 
 // THESIS.md and journal.md live here: set AGENT_STATE_DIR to a persistent volume on hosts with an ephemeral disk.
@@ -93,8 +94,8 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
   const playbook = readFileSync(PLAYBOOK, "utf8");
   const [state, candles] = await Promise.all([
     desk.state(),
-    Promise.all(ASSETS.flatMap((a) => INTERVALS.map((iv) =>
-      fetchCandles(a, iv, CANDLE_HOURS[iv]).then((rows) => summarizeCandles(a, iv, rows), (e) => `${a} ${iv}: candles unavailable (${(e as Error).message})`)))),
+    Promise.all(ASSET_IDS.map(async (a) => summarizeAsset(a, Object.fromEntries(await Promise.all(INTERVALS.map(
+      (iv) => fetchCandles(a, iv, CANDLE_HOURS[iv]).then((rows) => [iv, rows] as const, () => [iv, []] as const)))))))
   ]);
   const stale = staleSetups(state.orders, state.mids, state.positions, nowMs, cfg, flaggedStale).map(staleLine);
   if (mode === "ok") await refreshNews(anthropic, wake, nowMs, pay);

@@ -1,8 +1,8 @@
 import { z } from "zod";
 import { AGGRESSIVENESS, CONFIG_BOUNDS, DECIDER_EFFORTS, DECIDER_MODELS, leverageError, liquidationPrice, MAX_LEVERAGE, STOP_LIQ_SHARE, TEXT_MAX } from "./limits.js";
-import { DECIMALS } from "./propr.js";
+import { ASSET_IDS, ASSETS } from "./assets.js";
 
-export const asset = z.enum(["xyz:SP500", "xyz:XYZ100"]);
+export const asset = z.enum(ASSET_IDS);
 const side = z.enum(["long", "short"]);
 const px = z.number().positive();
 const note = z.string().max(500).optional();
@@ -24,7 +24,11 @@ export const reduceSchema = z
 export const moveStopSchema = z.object({ ...position, triggerPrice: px });
 export const closeSchema = z.object(position);
 export const cancelSchema = z.object({ orderId: id, note });
-export const leverageSchema = z.object({ asset, leverage: z.number().int().min(1).max(MAX_LEVERAGE), note });
+export const leverageSchema = z.object({ asset, leverage: z.number().int().min(1).max(MAX_LEVERAGE), note })
+  .superRefine((v, ctx) => {
+    const bad = leverageError(v.leverage, v.asset);
+    if (bad) ctx.addIssue({ code: "custom", message: bad, path: ["leverage"] });
+  });
 
 /** The stop must trigger well before the estimated liquidation price (within STOP_LIQ_SHARE of the distance), or the exchange liquidates first. `entry` is the mid for a market entry. */
 export function liquidationStopError(side: "long" | "short", entry: number, stop: number, leverage: number): string | null {
@@ -55,8 +59,8 @@ export function triggerError(positionSide: "long" | "short", type: string, trigg
 
 /** Quantity must be a whole number of the asset's size ticks; reject rather than round. */
 export function qtyError(a: z.infer<typeof asset>, qty: number): string | null {
-  const d = 10 ** DECIMALS[a];
-  return Math.abs(qty * d - Math.round(qty * d)) < 1e-6 ? null : `quantity: ${a} allows at most ${DECIMALS[a]} decimals`;
+  const dec = ASSETS[a].szDecimals, d = 10 ** dec;
+  return Math.abs(qty * d - Math.round(qty * d)) < 1e-6 ? null : `quantity: ${a} allows at most ${dec} decimals`;
 }
 
 export { AGGRESSIVENESS, CONFIG_BOUNDS, DECIDER_EFFORTS, DECIDER_MODELS, leverageError, MAX_HEARTBEAT_BYTES, MAX_TICKS, STALE_MS, TEXT_MAX } from "./limits.js";

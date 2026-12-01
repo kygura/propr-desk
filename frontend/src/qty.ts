@@ -1,5 +1,7 @@
-/** Size decimals per asset; mirrors the server's limits. */
-export const DECIMALS: Record<string, number> = { "xyz:SP500": 3, "xyz:XYZ100": 4 };
+import { ASSETS, isAsset } from "../../backend/src/assets";
+
+/** Size decimals of an asset, from the registry (the server enforces the same). */
+export const decimalsOf = (asset: string): number => (isAsset(asset) ? ASSETS[asset].szDecimals : 3);
 
 /** `fraction` of `qty`, rounded down to whole ticks (integer math avoids float drift). */
 export function closeQty(qty: number, decimals: number, fraction: number): number {

@@ -1,11 +1,11 @@
 import { appendFileSync, writeFileSync } from "node:fs";
 import { z } from "zod";
+import { ASSET_IDS, ASSET_LIST, ASSETS, isAsset, type AssetId } from "../../backend/src/assets.js";
 import { candleLines, fetchCandles } from "./context.js";
 import { MAX_LEVERAGE } from "../../backend/src/limits.js";
 import { bracketError, leverageError, liquidationStopError, qtyError, triggerError } from "../../backend/src/schema.js";
 import { leverageOk, type DeskClient, type LeverageEntry, type MutationResult, type State } from "../../client/src/index.js";
 
-export const ASSETS = ["xyz:SP500", "xyz:XYZ100"] as const;
 export const MAX_MARGIN_FRAC = 0.8; // total initial margin incl. the new order must stay under this share of balance
 const SEED_MS = 30_000;
 export const MAX_ENTRY_NOTIONAL = 600_000; // per new entry
@@ -35,10 +35,10 @@ export function journalTo(file: string, dry: () => boolean) {
 }
 
 function guardAsset(asset: string): void {
-  if (!(ASSETS as readonly string[]).includes(asset)) throw new Error(`asset must be one of ${ASSETS.join(", ")}`);
+  if (!isAsset(asset)) throw new Error(`asset must be one of ${ASSET_IDS.join(", ")}`);
 }
 
-const asset = z.enum(ASSETS).describe("xyz:SP500 or xyz:XYZ100");
+const asset = z.enum(ASSET_IDS).describe(ASSET_LIST.map((a) => `${a.id} (${a.label})`).join(", "));
 const side = z.enum(["long", "short"]);
 const reason = z.string().min(1).max(400).describe("one line explaining why, written to the journal and the order notification");
 const price = (what: string) => z.number().positive().describe(what);
@@ -93,7 +93,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed }: Ct
         const why = (e: unknown) => String((e as Error)?.message ?? e).slice(0, 120);
         const levels = await leverages().then(
           (r) => r.map((l) => (leverageOk(l) ? `LEV ${l.asset} ${l.leverage}x ${l.marginMode} max=${l.max}${l.proprLimit == null ? "" : ` propr_limit=${l.proprLimit}x (advisory only: the account really runs ${l.leverage}x)`}` : `LEV ${l.asset} unavailable: ${l.error}`)),
-          (e) => ASSETS.map((a) => `LEV ${a} unavailable: ${why(e)}`),
+          (e) => ASSET_IDS.map((a) => `LEV ${a} unavailable: ${why(e)}`),
         );
         return [fmt(takeSeed() ?? (await client.state())), ...levels].join("\n");
       },
@@ -113,7 +113,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed }: Ct
     },
     {
       name: "open_bracket",
-      description: "Open a NEW position with attached stop-loss and take-profit (all three orders in one group). SP500 quantity allows 3 decimals, XYZ100 4.",
+      description: `Open a NEW position with attached stop-loss and take-profit (all three orders in one group). Quantity decimals: ${ASSET_LIST.map((a) => `${a.label} ${a.szDecimals}`).join(", ")}.`,
       inputSchema: z.object({
         asset, side,
         quantity: price("contracts (index units)"),
@@ -124,14 +124,15 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed }: Ct
       }),
       run: async (a: { asset: string; side: "long" | "short"; quantity: number; stop: number; take_profit: number; entry_price?: number; reason: string }) => {
         guardAsset(a.asset);
-        const bad = qtyError(a.asset as (typeof ASSETS)[number], a.quantity);
+        const bad = qtyError(a.asset as AssetId, a.quantity);
         if (bad) throw new Error(bad);
         const s = await client.state();
         const px = a.entry_price ?? mid(s, a.asset);
         const err = bracketError(a.side, px, a.stop, a.take_profit);
         if (err) throw new Error(err);
         const notional = a.quantity * px;
-        if (notional > MAX_ENTRY_NOTIONAL) throw new Error(`notional ${Math.round(notional)} exceeds cap ${MAX_ENTRY_NOTIONAL}`);
+        const cap = Math.min(MAX_ENTRY_NOTIONAL, ASSETS[a.asset as AssetId].capNotional); // our per-entry cap, or the tournament's cap for this market
+        if (notional > cap) throw new Error(`notional ${Math.round(notional)} exceeds cap ${cap}`);
         const cfg = (await client.leverage()).find((l) => l.asset === a.asset);
         if (!cfg || !leverageOk(cfg)) throw new Error(`no leverage known for ${a.asset}${cfg && !leverageOk(cfg) ? `: ${cfg.error}` : ""}`);
         if (cfg.marginMode !== "isolated") throw new Error(`${a.asset} margin mode is ${cfg.marginMode}: the liquidation guard only holds for isolated margin`);
@@ -144,7 +145,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed }: Ct
         if (liq) throw new Error(liq);
         return mutate(
           `OPEN ${a.side} ${a.asset} qty=${a.quantity} entry=${a.entry_price ?? "MKT"} SL=${a.stop} TP=${a.take_profit} | ${a.reason}`,
-          () => client.bracket({ asset: a.asset as (typeof ASSETS)[number], side: a.side, quantity: a.quantity, stop: a.stop, takeProfit: a.take_profit, entryPrice: a.entry_price, note: a.reason }),
+          () => client.bracket({ asset: a.asset as AssetId, side: a.side, quantity: a.quantity, stop: a.stop, takeProfit: a.take_profit, entryPrice: a.entry_price, note: a.reason }),
         );
       },
     },
@@ -154,12 +155,12 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed }: Ct
       inputSchema: z.object({ asset, leverage: z.number().int().min(1).max(MAX_LEVERAGE), reason }),
       run: async (a: { asset: string; leverage: number; reason: string }) => {
         guardAsset(a.asset);
-        const bad = leverageError(a.leverage);
+        const bad = leverageError(a.leverage, a.asset as AssetId);
         if (bad) throw new Error(bad);
         return mutate(
           `SET LEVERAGE ${a.asset} ${a.leverage}x | ${a.reason}`,
           async () => {
-            const r = await client.setLeverage({ asset: a.asset as (typeof ASSETS)[number], leverage: a.leverage, note: a.reason });
+            const r = await client.setLeverage({ asset: a.asset as AssetId, leverage: a.leverage, note: a.reason });
             levs = undefined;
             return r;
           },
@@ -179,7 +180,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed }: Ct
       }),
       run: async (a: { position_id: string; asset: string; position_side: "long" | "short"; quantity: number; order_type: "market" | "stop_market" | "take_profit_market"; trigger_price?: number; reason: string }) => {
         guardAsset(a.asset);
-        const bad = qtyError(a.asset as (typeof ASSETS)[number], a.quantity);
+        const bad = qtyError(a.asset as AssetId, a.quantity);
         if (bad) throw new Error(bad);
         if (a.order_type !== "market") {
           if (!a.trigger_price) throw new Error("trigger_price required");
@@ -188,7 +189,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed }: Ct
         }
         return mutate(
           `REDUCE ${a.order_type} ${a.asset} ${a.position_side} qty=${a.quantity} trig=${a.trigger_price ?? "-"} | ${a.reason}`,
-          () => client.reduce({ positionId: a.position_id, asset: a.asset as (typeof ASSETS)[number], positionSide: a.position_side, quantity: a.quantity, type: a.order_type, triggerPrice: a.trigger_price, note: a.reason }),
+          () => client.reduce({ positionId: a.position_id, asset: a.asset as AssetId, positionSide: a.position_side, quantity: a.quantity, type: a.order_type, triggerPrice: a.trigger_price, note: a.reason }),
         );
       },
     },
@@ -203,13 +204,13 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed }: Ct
       }),
       run: async (a: { position_id: string; asset: string; position_side: "long" | "short"; quantity: number; trigger_price: number; reason: string }) => {
         guardAsset(a.asset);
-        const bad = qtyError(a.asset as (typeof ASSETS)[number], a.quantity);
+        const bad = qtyError(a.asset as AssetId, a.quantity);
         if (bad) throw new Error(bad);
         const err = triggerError(a.position_side, "stop_market", a.trigger_price, mid(await client.state(), a.asset));
         if (err) throw new Error(err);
         return mutate(
           `MOVE STOP ${a.asset} ${a.position_side} to ${a.trigger_price} | ${a.reason}`,
-          () => client.moveStop({ positionId: a.position_id, asset: a.asset as (typeof ASSETS)[number], positionSide: a.position_side, quantity: a.quantity, triggerPrice: a.trigger_price, note: a.reason }),
+          () => client.moveStop({ positionId: a.position_id, asset: a.asset as AssetId, positionSide: a.position_side, quantity: a.quantity, triggerPrice: a.trigger_price, note: a.reason }),
         );
       },
     },
@@ -219,11 +220,11 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed }: Ct
       inputSchema: z.object({ position_id: z.string(), asset, position_side: side, quantity: price("the full position size"), reason }),
       run: async (a: { position_id: string; asset: string; position_side: "long" | "short"; quantity: number; reason: string }) => {
         guardAsset(a.asset);
-        const bad = qtyError(a.asset as (typeof ASSETS)[number], a.quantity);
+        const bad = qtyError(a.asset as AssetId, a.quantity);
         if (bad) throw new Error(bad);
         return mutate(
           `CLOSE ${a.asset} ${a.position_side} qty=${a.quantity} | ${a.reason}`,
-          () => client.close({ positionId: a.position_id, asset: a.asset as (typeof ASSETS)[number], positionSide: a.position_side, quantity: a.quantity, note: a.reason }),
+          () => client.close({ positionId: a.position_id, asset: a.asset as AssetId, positionSide: a.position_side, quantity: a.quantity, note: a.reason }),
         );
       },
     },

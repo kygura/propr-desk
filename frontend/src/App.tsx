@@ -2,14 +2,13 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ulid } from "../../backend/src/ulid";
 import { AgentTab } from "./Agent";
 import { api, leverageOk, Unauthorized, type LeverageEntry, type LeverageInfo, type MutationResult, type Order, type Position, type State } from "./api";
+import { ASSET_BY_LABEL, ASSET_LIST, ASSETS, labelOf, type AssetId } from "../../backend/src/assets";
 import { leverageError, liquidationPrice } from "../../backend/src/limits";
 import { groupOrders, isStopLeg, type OrderCard } from "./orders";
-import { closeQty, DECIMALS, stopOnWrongSide } from "./qty";
+import { closeQty, decimalsOf, stopOnWrongSide } from "./qty";
 import { Badge, Button, DataTable, EasedNumber, EmptyBlock, ErrorBlock, NoteBlock, Panel, Segmented, Stat, type Column } from "./ui/components";
 
-const ASSETS = { SP500: "xyz:SP500", NASDAQ: "xyz:XYZ100" } as const;
-type Label = keyof typeof ASSETS;
-const labelOf = (asset: string) => (asset === ASSETS.NASDAQ ? "NASDAQ" : "SP500");
+type Label = string;
 
 const pendingIds = new Map<string, string>();
 const num = (s: string) => (s.trim() === "" ? NaN : Number(s));
@@ -106,18 +105,19 @@ export function App() {
                 <span className={`text-xl font-semibold tabular ${pnlClass(a.totalUnrealizedPnl)}`}>{signed(upnl)}</span>
                 <span className="text-sm text-text-secondary tabular">{bal > 0 ? `${upnl < 0 ? "\u2212" : "+"}${(Math.abs(upnl) / bal * 100).toFixed(2)}% of balance` : "-"}</span>
               </div>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+              <div className="grid grid-cols-2 gap-4">
                 <Stat label="Balance">$<EasedNumber value={bal} format={money} /></Stat>
                 <Stat label="Available">$<EasedNumber value={Number(a.availableBalance)} format={money} /></Stat>
-                <Stat label="SP500">
-                  <EasedNumber value={state.mids["xyz:SP500"] ?? NaN} format={money} />
-                  <LeverageControl asset="xyz:SP500" info={levs.find((l) => l.asset === "xyz:SP500")} locked={state.positions.some((p) => p.asset === "xyz:SP500")} run={run} />
-                </Stat>
-                <Stat label="NASDAQ">
-                  <EasedNumber value={state.mids["xyz:XYZ100"] ?? NaN} format={money} />
-                  <LeverageControl asset="xyz:XYZ100" info={levs.find((l) => l.asset === "xyz:XYZ100")} locked={state.positions.some((p) => p.asset === "xyz:XYZ100")} run={run} />
-                </Stat>
               </div>
+            </div>
+            {/* One cell per market: mid, leverage and its editor. Two columns on a phone, five on a wide screen. */}
+            <div className="px-[var(--panel-pad)] pb-[var(--panel-pad)] grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4 border-t border-border-subtle pt-3">
+              {ASSET_LIST.map((m) => (
+                <Stat key={m.id} label={m.label}>
+                  <EasedNumber value={state.mids[m.id] ?? NaN} format={money} />
+                  <LeverageControl asset={m.id} info={levs.find((l) => l.asset === m.id)} locked={state.positions.some((p) => p.asset === m.id)} run={run} />
+                </Stat>
+              ))}
             </div>
           </Panel>
 
@@ -203,7 +203,7 @@ function ProprLimit({ info, leverage = info.leverage }: { info: LeverageInfo; le
 }
 
 /** Leverage of one asset with a small edit form; a position that is open locks it (the server refuses the change too). */
-function LeverageControl({ asset, info, locked, run }: { asset: string; info: LeverageInfo | undefined; locked: boolean; run: Run }) {
+function LeverageControl({ asset, info, locked, run }: { asset: AssetId; info: LeverageInfo | undefined; locked: boolean; run: Run }) {
   const [v, setV] = useState<string | null>(null);
   if (!info) return <span className="block text-sm text-text-secondary">lev -</span>;
   if (v === null) {
@@ -218,7 +218,7 @@ function LeverageControl({ asset, info, locked, run }: { asset: string; info: Le
     );
   }
   const n = num(v);
-  const bad = leverageError(n);
+  const bad = leverageError(n, asset);
   return (
     <form className="flex items-center gap-1.5 pt-1" onSubmit={async (e) => {
       e.preventDefault();
@@ -240,7 +240,7 @@ function Ticket({ mids, levs, run }: { mids: Record<string, number>; levs: Lever
   const [busy, setBusy] = useState(false);
   const set = (k: keyof typeof f) => (e: { target: { value: string } }) => setF({ ...f, [k]: e.target.value });
 
-  const asset = ASSETS[label];
+  const asset = ASSET_BY_LABEL[label]!;
   const qty = num(f.quantity), stop = num(f.stop), tp = num(f.tp);
   const ref = f.entry.trim() ? num(f.entry) : (mids[asset] ?? NaN);
   const risk = Math.abs(ref - stop) * qty;
@@ -252,7 +252,8 @@ function Ticket({ mids, levs, run }: { mids: Record<string, number>; levs: Lever
   const lev = levInfo?.leverage;
   const liq = lev && ref > 0 ? liquidationPrice(side, ref, lev) : NaN;
   const stopBeyondLiq = ready && sidesOk && Number.isFinite(liq) && (side === "long" ? stop <= liq : stop >= liq);
-  const warn = stopBeyondLiq ? `Stop is beyond the estimated liquidation price ${money(liq)}: the position would liquidate first.` : ready && !sidesOk ? (side === "long" ? "Long: stop must be below entry, TP above." : "Short: stop must be above entry, TP below.") : "";
+  const overCap = ready && qty * ref > ASSETS[asset].capNotional;
+  const warn = overCap ? `Notional ${usd(qty * ref)} is over the ${label} tournament cap ${usd(ASSETS[asset].capNotional)}.` : stopBeyondLiq ? `Stop is beyond the estimated liquidation price ${money(liq)}: the position would liquidate first.` : ready && !sidesOk ? (side === "long" ? "Long: stop must be below entry, TP above." : "Short: stop must be above entry, TP below.") : "";
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -271,7 +272,7 @@ function Ticket({ mids, levs, run }: { mids: Record<string, number>; levs: Lever
     <Panel title="Order ticket">
       <form onSubmit={submit} className="p-[var(--panel-pad)] flex flex-col gap-4">
         <div className="flex flex-wrap gap-3">
-          <Segmented label="Asset" options={(Object.keys(ASSETS) as Label[]).map((l) => ({ value: l, label: l }))} value={label} onChange={setLabel} />
+          <Segmented label="Asset" options={ASSET_LIST.map((m) => ({ value: m.label, label: m.label }))} value={label} onChange={setLabel} />
           <Segmented label="Side" options={[{ value: "long", label: "Long", tone: "green" }, { value: "short", label: "Short", tone: "red" }]} value={side} onChange={setSide} />
         </div>
         <div className="grid grid-cols-2 gap-3">
@@ -292,7 +293,7 @@ function Ticket({ mids, levs, run }: { mids: Record<string, number>; levs: Lever
         </div>
         {warn && <p className="text-sm text-red-text">{warn}</p>}
         {levInfo && <ProprLimit info={levInfo} />}
-        <Button tier="neutral" type="submit" className={`w-full h-[var(--control-lg)] ${side === "long" ? "enabled:bg-green enabled:hover:bg-green/85" : "enabled:bg-red enabled:hover:bg-red/85"} enabled:text-body`} disabled={!ready || !sidesOk || busy}>
+        <Button tier="neutral" type="submit" className={`w-full h-[var(--control-lg)] ${side === "long" ? "enabled:bg-green enabled:hover:bg-green/85" : "enabled:bg-red enabled:hover:bg-red/85"} enabled:text-body`} disabled={!ready || !sidesOk || overCap || busy}>
           {busy ? "Sending…" : `${side === "long" ? "Buy" : "Sell"} ${label} ${f.entry.trim() ? "limit" : "market"} + stop + TP`}
         </Button>
       </form>
@@ -348,7 +349,7 @@ function PositionActions({ p, mid, run }: { p: Position; mid: number | undefined
   const [busy, setBusy] = useState(false);
   const base = { positionId: p.positionId, asset: p.asset, positionSide: p.positionSide };
   const qty = Number(p.quantity);
-  const half = closeQty(qty, DECIMALS[p.asset]!, 0.5);
+  const half = closeQty(qty, decimalsOf(p.asset), 0.5);
   const trigger = num(stop);
   const wrongSide = trigger > 0 && stopOnWrongSide(p.positionSide, trigger, mid);
   const wrap = async (fn: () => Promise<unknown>) => { setBusy(true); await fn(); setBusy(false); };

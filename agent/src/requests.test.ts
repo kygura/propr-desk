@@ -3,7 +3,7 @@ import { z } from "zod";
 import { DEFAULT_CONFIG } from "../../backend/src/schema";
 import type { DeskClient } from "../../client/src/index";
 import { callCost } from "./budget";
-import { systemPrompt, SYSTEM } from "./prompt";
+import { marketsText, systemPrompt, SYSTEM, targetsText, NEWS_SYSTEM } from "./prompt";
 import { deciderParams, DECIDER_MAX_TURNS, newsParams, screenerParams } from "./requests";
 import { estTokens } from "./screen";
 import { makeTools } from "./tools";
@@ -87,4 +87,17 @@ test("the news digest uses Haiku with the web search version it supports and at 
   expect(p.model).toBe("claude-haiku-5-5");
   expect(p.tools).toEqual([{ type: "web_search_20250305", name: "web_search", max_uses: 2 }]);
   expect(p.system).toContain("AT MOST 8");
+});
+
+test("the prompt names all five markets with their caps, and the per-market leverage targets", () => {
+  const p = systemPrompt(DEFAULT_CONFIG, playbook);
+  for (const m of ["SP500", "NASDAQ", "GOLD", "WTI", "BRENT", "xyz:BRENTOIL", "$770,000", "$680,000"]) expect(p).toContain(m);
+  expect(targetsText(40)).toBe("SP500 40x, NASDAQ 40x, GOLD 20x, WTI 10x, BRENT 10x");
+  expect(targetsText(15)).toBe("SP500 15x, NASDAQ 15x, GOLD 15x, WTI 10x, BRENT 10x");
+  expect(marketsText()).toContain("BRENT (xyz:BRENTOIL, max 10x");
+  expect(p).toContain(targetsText(DEFAULT_CONFIG.targetLeverage));
+});
+
+test("the news digest prompt covers gold and oil drivers", () => {
+  for (const k of ["real yields", "US dollar", "OPEC+", "EIA/API", "geopolitics"]) expect(NEWS_SYSTEM).toContain(k);
 });

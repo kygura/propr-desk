@@ -17,7 +17,16 @@ describe("wakeReason", () => {
   test("move threshold on SP500, either direction, with the reason text", () => {
     expect(wakeReason(cfg, last, snap(T0 + min(7), 7000 * (1 - 0.0041)), [])).toBe("SP500 -0.41% in 7m");
     expect(wakeReason(cfg, last, snap(T0 + min(7), 7000 * 1.0034), [])).toBeNull();
-    expect(wakeReason(cfg, last, snap(T0 + min(7), 7000, 27000 * 1.004), [])).toBe("XYZ100 +0.40% in 7m");
+    expect(wakeReason(cfg, last, snap(T0 + min(7), 7000, 27000 * 1.004), [])).toBe("NASDAQ +0.40% in 7m");
+  });
+  test("every market can wake the agent, with its display name", () => {
+    const all = (o: Record<string, number>) => ({ at: T0 + min(7), mids: { "xyz:SP500": 7000, "xyz:XYZ100": 27000, "xyz:GOLD": 4000, "xyz:CL": 60, "xyz:BRENTOIL": 64, ...o }, positions: {} });
+    const base = { ...all({}), at: T0 };
+    expect(wakeReason(cfg, base, all({}), [])).toBeNull();
+    expect(wakeReason(cfg, base, all({ "xyz:GOLD": 4000 * 1.01 }), [])).toBe("GOLD +1.00% in 7m");
+    expect(wakeReason(cfg, base, all({ "xyz:CL": 60 * 0.98 }), [])).toBe("WTI -2.00% in 7m");
+    expect(wakeReason(cfg, base, all({ "xyz:BRENTOIL": 64 * 1.005 }), [])).toBe("BRENT +0.50% in 7m");
+    expect(wakeReason(cfg, base, all({ "xyz:GOLD": 4004 }), [{ asset: "xyz:GOLD", px: 4008 }])).toContain("GOLD 4004 within");
   });
   test("price entering the zone around an order price or trigger wakes", () => {
     const levels = [{ asset: "xyz:SP500", px: 7015 }, { asset: "xyz:XYZ100", px: 28000 }];

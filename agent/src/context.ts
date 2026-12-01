@@ -1,9 +1,9 @@
+import { labelOf } from "../../backend/src/assets.js";
 import type { Order, Position } from "../../client/src/index.js";
 
 export interface Candle { t: number; o: number; h: number; l: number; c: number }
 export const INTERVALS = ["15m", "1h", "4h"] as const;
 const HOUR = 3_600_000;
-const label = (asset: string) => asset.split(":")[1] ?? asset;
 
 /** Hyperliquid candles, oldest first (at most the last 300). */
 export async function fetchCandles(asset: string, interval: string, hours: number): Promise<Candle[]> {
@@ -25,26 +25,44 @@ export const candleLines = (rows: Candle[]) =>
 
 const px = (n: number) => (Math.abs(n) >= 1000 ? n.toFixed(1) : n.toFixed(2));
 
-/** One compact line: last close, UTC-session and 24h high/low, trend vs the 20-bar mean, 14-bar ATR. */
-export function summarizeCandles(asset: string, interval: string, rows: Candle[]): string {
-  const name = `${label(asset)} ${interval}`;
+/** Last close, UTC-day and 24h ranges, trend vs the 20-bar mean, 14-bar ATR. Null without candles. */
+function stats(rows: Candle[]) {
   const last = rows.at(-1);
-  if (!last) return `${name}: no candles`;
+  if (!last) return null;
   const range = (from: number) => {
     const r = rows.filter((k) => k.t >= from);
     return `${px(Math.min(...r.map((k) => k.l)))}-${px(Math.max(...r.map((k) => k.h)))}`;
   };
-  const dayStart = Date.UTC(new Date(last.t).getUTCFullYear(), new Date(last.t).getUTCMonth(), new Date(last.t).getUTCDate());
+  const d = new Date(last.t);
   const win = rows.slice(-20);
   const mean = win.reduce((s, k) => s + k.c, 0) / win.length;
   const dev = ((last.c - mean) / mean) * 100;
-  const trend = dev > 0.1 ? "up" : dev < -0.1 ? "down" : "flat";
   const tr = rows.slice(-14).map((k, i, a) => {
     const prev = i ? a[i - 1]!.c : rows[rows.length - a.length - 1]?.c ?? k.o;
     return Math.max(k.h - k.l, Math.abs(k.h - prev), Math.abs(k.l - prev));
   });
   const atr = tr.reduce((s, x) => s + x, 0) / tr.length;
-  return `${name}: last ${px(last.c)} | UTC day ${range(dayStart)} | 24h ${range(last.t - 24 * HOUR)} | trend ${trend} (${dev >= 0 ? "+" : ""}${dev.toFixed(2)}% vs ${win.length}-bar mean) | ATR14 ${px(atr)} (${((atr / last.c) * 100).toFixed(2)}%)`;
+  return {
+    last: last.c, day: range(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate())), h24: range(last.t - 24 * HOUR),
+    trend: dev > 0.1 ? "up" : dev < -0.1 ? "down" : "flat", dev, bars: win.length, atr, atrPct: (atr / last.c) * 100,
+  };
+}
+const signedPct = (n: number) => `${n >= 0 ? "+" : ""}${n.toFixed(2)}%`;
+
+/** One compact line: last close, UTC-session and 24h high/low, trend vs the 20-bar mean, 14-bar ATR. */
+export function summarizeCandles(asset: string, interval: string, rows: Candle[]): string {
+  const name = `${labelOf(asset)} ${interval}`;
+  const t = stats(rows);
+  if (!t) return `${name}: no candles`;
+  return `${name}: last ${px(t.last)} | UTC day ${t.day} | 24h ${t.h24} | trend ${t.trend} (${signedPct(t.dev)} vs ${t.bars}-bar mean) | ATR14 ${px(t.atr)} (${t.atrPct.toFixed(2)}%)`;
+}
+
+/** One line per asset for every timeframe together (the screener's budget does not grow with the number of markets). `byInterval` is keyed by interval. */
+export function summarizeAsset(asset: string, byInterval: Record<string, Candle[]>): string {
+  const ivs = Object.entries(byInterval).flatMap(([iv, rows]) => { const t = stats(rows); return t ? [[iv, t] as const] : []; });
+  if (!ivs.length) return `${labelOf(asset)}: no candles`;
+  const [, main] = ivs.find(([iv]) => iv === "1h") ?? ivs[0]!;
+  return `${labelOf(asset)} ${px(main.last)} | day ${main.day} | 24h ${main.h24} | ${ivs.map(([iv, t]) => `${iv} ${t.trend} ${signedPct(t.dev)} atr ${t.atrPct.toFixed(2)}%`).join(" | ")}`;
 }
 
 export const BIG_MOVE_PCT = 0.8;
@@ -108,4 +126,4 @@ export function staleSetups(
 }
 
 export const staleLine = (s: StaleSetup) =>
-  `STALE ENTRY ${label(s.asset)} ${s.side} limit ${s.price} id=${s.orderId} (${s.ageHours === null ? "age unknown" : `${s.ageHours.toFixed(1)}h old`}, ${s.distancePct.toFixed(2)}% from mid): ${s.reasons.join(", ")}`;
+  `STALE ENTRY ${labelOf(s.asset)} ${s.side} limit ${s.price} id=${s.orderId} (${s.ageHours === null ? "age unknown" : `${s.ageHours.toFixed(1)}h old`}, ${s.distancePct.toFixed(2)}% from mid): ${s.reasons.join(", ")}`;

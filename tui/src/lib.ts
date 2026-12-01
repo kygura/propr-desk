@@ -1,10 +1,14 @@
+import { ASSET_LIST, idOf } from "../../backend/src/assets.js";
 import { bracketError, bracketSchema, qtyError } from "../../backend/src/schema.js";
 import type { BracketArgs, Position } from "../../client/src/index.js";
 import { stopOnWrongSide } from "../../frontend/src/qty.js";
 
-export const ASSETS = { SP500: "xyz:SP500", NASDAQ: "xyz:XYZ100" } as const;
-export type Label = keyof typeof ASSETS;
-export const labelOf = (asset: string): string => (asset === ASSETS.NASDAQ ? "NASDAQ" : asset === ASSETS.SP500 ? "SP500" : asset);
+export { idOf, labelOf } from "../../backend/src/assets.js";
+/** The display labels in registry order. */
+export type Label = string;
+export const LABELS = ASSET_LIST.map((a) => a.label);
+/** The label after `label`, wrapping around: what the "a" key cycles through. */
+export const nextLabel = (label: Label): Label => LABELS[(LABELS.indexOf(label) + 1) % LABELS.length]!;
 
 export const num = (s: string): number => (s.trim() === "" ? NaN : Number(s));
 export const money = (n: number, dp = 2): string =>
@@ -25,7 +29,7 @@ export interface Preview {
 
 /** Live numbers for the ticket, validated with the backend's own schema and checks. */
 export function preview(t: Ticket, mid: number | undefined): Preview {
-  const asset = ASSETS[t.label];
+  const asset = idOf(t.label);
   const quantity = num(t.quantity), stop = num(t.stop), takeProfit = num(t.tp);
   const ref = t.entry.trim() ? num(t.entry) : (mid ?? NaN);
   const risk = Math.abs(ref - stop) * quantity;

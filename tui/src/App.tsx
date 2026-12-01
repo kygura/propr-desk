@@ -1,11 +1,12 @@
 import { Box, Text, useApp, useInput, useWindowSize } from "ink";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { AGGRESSIVENESS, CONFIG_BOUNDS, DECIDER_EFFORTS, DECIDER_MODELS } from "../../backend/src/limits.js";
+import type { AssetId } from "../../backend/src/assets.js";
 import { leverageError } from "../../backend/src/schema.js";
 import { leverageOk, type AgentView, type DeskClient, type LeverageInfo, MutationResult, Order, Position, State } from "../../client/src/index.js";
 import { ago, health, todayCost } from "../../frontend/src/agent-lib.js";
-import { closeQty, DECIMALS } from "../../frontend/src/qty.js";
-import { ASSETS, emptyTicket, FIELDS, labelOf, money, num, preview, signed, stopError, windowed, type Field, type Label, type Ticket } from "./lib.js";
+import { closeQty, decimalsOf } from "../../frontend/src/qty.js";
+import { emptyTicket, FIELDS, idOf, labelOf, LABELS, money, nextLabel, num, preview, signed, stopError, windowed, type Field, type Label, type Ticket } from "./lib.js";
 
 const REFRESH_MS = 5_000;
 const FLASH_MS = 700;
@@ -176,7 +177,7 @@ export function App({ client }: { client: DeskClient }) {
     refreshAgent();
   }
 
-  const base = (p: Position) => ({ positionId: p.positionId, asset: p.asset as "xyz:SP500", positionSide: p.positionSide });
+  const base = (p: Position) => ({ positionId: p.positionId, asset: p.asset as AssetId, positionSide: p.positionSide });
 
   useInput((input, key) => {
     if (help) return setHelp(false);
@@ -208,17 +209,17 @@ export function App({ client }: { client: DeskClient }) {
       if (key.escape) return setMode({ k: "nav" });
       if (key.return) {
         const n = num(mode.text);
-        const bad = leverageError(n);
+        const bad = leverageError(n, mode.target ? undefined : idOf(mode.label));
         if (bad) return say(bad, true);
         const { target, label } = mode;
-        const asset = ASSETS[label];
+        const asset = idOf(label);
         if (!target && positions.some((p) => p.asset === asset)) return say(`${label} has an open position: close it first`, true);
         setMode({ k: "nav" });
         if (target) return void agentAct("Target leverage", () => client.agentConfig({ targetLeverage: n }));
         return setMode({ k: "confirm", prompt: `Set ${label} leverage to ${n}x isolated? (y/n)`, run: () => client.setLeverage({ asset, leverage: n }) });
       }
       if (key.backspace || key.delete) return setMode({ ...mode, text: mode.text.slice(0, -1) });
-      if (input === "a" && !mode.target) return setMode({ ...mode, label: mode.label === "SP500" ? "NASDAQ" : "SP500" });
+      if (input === "a" && !mode.target) return setMode({ ...mode, label: nextLabel(mode.label) });
       if (/^[0-9]+$/.test(input)) setMode({ ...mode, text: mode.text + input });
       return;
     }
@@ -241,7 +242,7 @@ export function App({ client }: { client: DeskClient }) {
 
     if (mode.k === "ticket") {
       const { t, field } = mode;
-      const mid = state?.mids[ASSETS[t.label]];
+      const mid = state?.mids[idOf(t.label)];
       const move = (d: number) => setMode({ ...mode, field: FIELDS[(FIELDS.indexOf(field) + d + FIELDS.length) % FIELDS.length]! });
       if (key.escape) return setMode({ k: "nav" });
       if (key.return) {
@@ -258,7 +259,7 @@ export function App({ client }: { client: DeskClient }) {
       if (key.backspace || key.delete) return setMode({ ...mode, t: { ...t, [field]: t[field].slice(0, -1) } });
       if (!input || key.ctrl || key.meta) return;
       if (field === "note") return setMode({ ...mode, t: { ...t, note: (t.note + input).slice(0, 500) } });
-      if (input === "a") return setMode({ ...mode, t: { ...t, label: t.label === "SP500" ? "NASDAQ" : "SP500" } });
+      if (input === "a") return setMode({ ...mode, t: { ...t, label: nextLabel(t.label) } });
       if (input === "l") return setMode({ ...mode, t: { ...t, side: "long" } });
       if (input === "s") return setMode({ ...mode, t: { ...t, side: "short" } });
       if (/^[0-9.]+$/.test(input)) setMode({ ...mode, t: { ...t, [field]: t[field] + input } });
@@ -299,7 +300,7 @@ export function App({ client }: { client: DeskClient }) {
         const [key] = SETTINGS[input];
         return setMode({ k: "set", key, text: String(c[key]) });
       }
-      if (input === "v") return setMode({ k: "lev", target: true, label: "SP500", text: String(c.targetLeverage) });
+      if (input === "v") return setMode({ k: "lev", target: true, label: LABELS[0]!, text: String(c.targetLeverage) });
       return;
     }
     if (key.tab) return setPanel(panel === "positions" ? "orders" : "positions");
@@ -307,8 +308,8 @@ export function App({ client }: { client: DeskClient }) {
     if (input === "k" || key.upArrow) return step(-1);
     if (input === "n") return setMode({ k: "ticket", t: emptyTicket(), field: "quantity" });
     if (input === "v") {
-      const label: Label = panel === "positions" && positions[pSel]?.asset === ASSETS.NASDAQ ? "NASDAQ" : "SP500";
-      return setMode({ k: "lev", target: false, label, text: String(levs.find((l) => l.asset === ASSETS[label])?.leverage ?? "") });
+      const label: Label = (panel === "positions" && LABELS.find((l) => idOf(l) === positions[pSel]?.asset)) || LABELS[0]!;
+      return setMode({ k: "lev", target: false, label, text: String(levs.find((l) => l.asset === idOf(label))?.leverage ?? "") });
     }
 
     if (input === "x") {
@@ -325,7 +326,7 @@ export function App({ client }: { client: DeskClient }) {
       const name = `${labelOf(p.asset)} ${p.positionSide}`;
       if (input === "m") return setMode({ k: "stop", p, text: "" });
       if (input === "C") return setMode({ k: "confirm", prompt: `Close all ${name} (${p.quantity})? (y/n)`, run: () => client.close({ ...base(p), quantity: qty }) });
-      const half = closeQty(qty, DECIMALS[p.asset] ?? 3, 0.5);
+      const half = closeQty(qty, decimalsOf(p.asset), 0.5);
       if (half <= 0) return say(`${name} is too small to halve`, true);
       void act(`Close 50% ${name}`, () => client.reduce({ ...base(p), quantity: half, type: "market" }));
     }
@@ -354,15 +355,16 @@ export function App({ client }: { client: DeskClient }) {
           <Text><Text dimColor>Avail </Text><Text bold>{money(Number(a?.availableBalance))}</Text></Text>
           <Text><Text dimColor>Margin </Text>{money(Number(a?.totalInitialMargin), 0)}</Text>
         </Box>
-        <Box columnGap={2}>
-          {(Object.entries(ASSETS) as [string, string][]).map(([label, asset]) => {
+        <Box columnGap={2} flexWrap="wrap">
+          {LABELS.map((label) => {
+            const asset = idOf(label);
             const d = dirs[asset];
             const color = d === 1 ? "green" : d === -1 ? "red" : undefined;
             return (
               <Text key={asset}>
                 <Text dimColor>{label} </Text>
                 <Text bold inverse={!!flash[asset]} color={color}>{money(mids[asset] ?? NaN, 1)}{d === 1 ? " ▲" : d === -1 ? " ▼" : ""}</Text>
-                <Text dimColor> {levs.find((l) => l.asset === asset)?.leverage ?? "-"}x{levs.find((l) => l.asset === asset)?.proprLimit != null && ` (Propr limit ${levs.find((l) => l.asset === asset)!.proprLimit}x)`}</Text>
+                <Text dimColor> {levs.find((l) => l.asset === asset)?.leverage ?? "-"}x{levs.find((l) => l.asset === asset)?.proprLimit != null && ` (Propr ${levs.find((l) => l.asset === asset)!.proprLimit}x)`}</Text>
               </Text>
             );
           })}
@@ -370,7 +372,7 @@ export function App({ client }: { client: DeskClient }) {
         </Box>
       </Box>
 
-      {mode.k === "ticket" && <TicketForm t={mode.t} field={mode.field} mid={mids[ASSETS[mode.t.label]]} />}
+      {mode.k === "ticket" && <TicketForm t={mode.t} field={mode.field} mid={mids[idOf(mode.t.label)]} />}
       {mode.k === "set" && (
         <Box borderStyle="round" borderColor="yellow" paddingX={1} height={3}>
           <Text bold>{Object.values(SETTINGS).find(([k]) => k === mode.key)![1]} </Text><Text inverse>{mode.text || " "}</Text>
@@ -447,8 +449,7 @@ function TicketForm({ t, field, mid }: { t: Ticket; field: Field; mid: number | 
     <Box borderStyle="round" borderColor={long ? "green" : "red"} paddingX={1} flexDirection="column" height={8}>
       <Box columnGap={2}>
         <Text bold>NEW BRACKET</Text>
-        <Text inverse={t.label === "SP500"}> SP500 </Text>
-        <Text inverse={t.label === "NASDAQ"}> NASDAQ </Text>
+        {LABELS.map((l) => <Text key={l} inverse={t.label === l}> {l} </Text>)}
         <Text bold color="green" inverse={long}> LONG </Text>
         <Text bold color="red" inverse={!long}> SHORT </Text>
       </Box>
@@ -479,8 +480,8 @@ function StopForm({ p, text, mid }: { p: Position; text: string; mid: number | u
 }
 
 function LeverageForm({ mode, levs }: { mode: Extract<Mode, { k: "lev" }>; levs: LeverageInfo[] }) {
-  const info = levs.find((l) => l.asset === ASSETS[mode.label]);
-  const bad = mode.text ? leverageError(num(mode.text)) : null;
+  const info = levs.find((l) => l.asset === idOf(mode.label));
+  const bad = mode.text ? leverageError(num(mode.text), mode.target ? undefined : (idOf(mode.label) as AssetId)) : null;
   return (
     <Box borderStyle="round" borderColor="yellow" paddingX={1} height={3}>
       <Text bold>{mode.target ? "AGENT TARGET LEVERAGE " : `LEVERAGE ${mode.label} `}</Text>
@@ -542,7 +543,7 @@ function Help() {
       <Text bold>In the agent view</Text>
       {[["p", "pause / resume (y to confirm resume)"], ["d", "dry-run on / off (y to confirm going live)"], ["t", "tick now (not while paused)"], ["v", "agent target leverage"], ["n / s / e", "news interval (min) / stale entry age (h) / max entry distance (%)"], ["b / h", "daily LLM budget ($) / max quiet hours before a forced decision"], ["m / f", "cycle decider model / effort"], ["a", "cycle aggressiveness low / normal / high (the bar for taking trades)"]].map(([k, d]) => row(k!, d!))}
       <Text bold>In the ticket</Text>
-      {[["a", "toggle SP500 / NASDAQ"], ["l / s", "long / short"], ["tab ↑↓", "next / previous field"], ["enter", "send"], ["esc", "cancel"]].map(([k, d]) => row(k!, d!))}
+      {[["a", "cycle the market"], ["l / s", "long / short"], ["tab ↑↓", "next / previous field"], ["enter", "send"], ["esc", "cancel"]].map(([k, d]) => row(k!, d!))}
       <Text dimColor>a/l/s are hotkeys in number fields and plain letters in the note. Any key closes this help.</Text>
     </Box>
   );
