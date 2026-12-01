@@ -7,7 +7,7 @@
     "noUncheckedIndexedAccess": true,
     "skipLibCheck": true,
     "noEmit": true,
-    "types": ["bun"]
+    "types": ["bun", "node"]
   },
   "include": ["backend", "api", "client", "frontend/src/qty.test.ts"]
 }
