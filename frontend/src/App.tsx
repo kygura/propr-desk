@@ -3,6 +3,7 @@ import { ulid } from "../../backend/src/ulid";
 import { AgentTab } from "./Agent";
 import { api, Unauthorized, type MutationResult, type Order, type Position, type State } from "./api";
 import { closeQty, DECIMALS, stopOnWrongSide } from "./qty";
+import { Badge, Button, DataTable, EasedNumber, EmptyBlock, ErrorBlock, NoteBlock, Panel, Segmented, Stat, type Column } from "./ui/components";
 
 const ASSETS = { SP500: "xyz:SP500", NASDAQ: "xyz:XYZ100" } as const;
 type Label = keyof typeof ASSETS;
@@ -11,7 +12,10 @@ const labelOf = (asset: string) => (asset === ASSETS.NASDAQ ? "NASDAQ" : "SP500"
 const pendingIds = new Map<string, string>();
 const num = (s: string) => (s.trim() === "" ? NaN : Number(s));
 const money = (n: number) => (Number.isFinite(n) ? n.toLocaleString("en-US", { maximumFractionDigits: 2 }) : "-");
-const pnlClass = (s: string) => (Number(s) > 0 ? "pos" : Number(s) < 0 ? "neg" : "");
+const pnlClass = (s: string) => (Number(s) > 0 ? "text-green-text" : Number(s) < 0 ? "text-red-text" : "");
+const usd = (n: number) => (Number.isFinite(n) ? `$${money(n)}` : "-");
+const signed = (n: number) => (Number.isFinite(n) ? `${n < 0 ? "\u2212" : "+"}${usd(Math.abs(n))}` : "-");
+const level = (s: string | undefined) => (s === undefined ? "-" : Number(s).toLocaleString("en-US", { maximumFractionDigits: 6 }));
 
 export function App() {
   const [authed, setAuthed] = useState<boolean | null>(null);
@@ -62,44 +66,89 @@ export function App() {
     }
   };
 
-  if (authed === null) return <main><p className="muted">Loading…</p></main>;
+  if (authed === null) return <Centered><p className="text-text-secondary">Loading…</p></Centered>;
   if (!authed) return <Login onDone={refresh} />;
-  if (!state) return <main><p className="muted">Loading…</p>{error && <p className="neg">{error}</p>}</main>;
+  if (!state) return <Centered><p className="text-text-secondary">Loading…</p>{error && <ErrorBlock message={error} />}</Centered>;
 
   const a = state.account;
+  const bal = Number(a.balance);
+  const upnl = Number(a.totalUnrealizedPnl);
+  const TABS = [{ id: "trade", label: "Trade", glyph: "\u224b" }, { id: "agent", label: "Agent", glyph: "\u25c9" }] as const;
   return (
-    <main>
-      <header>
-        <div className="stats">
-          <Stat k="Balance" v={money(Number(a.balance))} />
-          <Stat k="uPnL" v={money(Number(a.totalUnrealizedPnl))} cls={pnlClass(a.totalUnrealizedPnl)} />
-          <Stat k="Available" v={money(Number(a.availableBalance))} />
-          <Stat k="SP500" v={money(state.mids["xyz:SP500"] ?? NaN)} />
-          <Stat k="NASDAQ" v={money(state.mids["xyz:XYZ100"] ?? NaN)} />
+    <div className="min-h-dvh flex flex-col">
+      <header className="app-topbar sticky top-0 z-40 h-[var(--topbar-h)] flex items-center justify-between gap-2 px-3 border-b border-border bg-topbar">
+        <div className="app-wordmark flex items-center gap-1.5 text-sm uppercase font-semibold tracking-wider font-display">
+          propr-desk
+          <span className="app-wordmark-dot inline-block w-1.5 h-1.5 bg-accent" />
         </div>
-        <div className="seg" role="tablist">
-          {(["trade", "agent"] as const).map((t) => (
-            <button key={t} role="tab" aria-selected={tab === t} className={tab === t ? "on" : ""} onClick={() => setTab(t)}>{t === "trade" ? "Trade" : "Agent"}</button>
+        <nav aria-label="Sections" className="app-nav hidden md:flex items-center gap-3">
+          {TABS.map((t) => (
+            <button key={t.id} type="button" aria-current={tab === t.id ? "page" : undefined} onClick={() => setTab(t.id)}
+              className={`app-nav-link text-xs font-control [text-transform:var(--control-case)] tracking-[var(--control-tracking)] font-[number:var(--control-weight)] pb-1 ${tab === t.id ? "tab-active" : "text-text-secondary hover:text-text-primary"}`}>
+              {t.label}
+            </button>
           ))}
-        </div>
-        <button className="ghost" onClick={async () => { await api("/logout", {}); setAuthed(false); }}>Log out</button>
+        </nav>
+        <Button tier="ghost" className="whitespace-nowrap" onClick={async () => { await api("/logout", {}); setAuthed(false); }}>Log out</Button>
       </header>
 
-      {error && <p className="neg">Refresh failed: {error}</p>}
-      {tab === "agent" ? <AgentTab onUnauthorized={unauthorized} /> : (
-        <>
-          <Ticket mids={state.mids} run={run} />
-          {result && <p className={`result ${result.includes("failed") ? "neg" : "pos"}`} role="status">{result}</p>}
-          <Positions positions={state.positions} mids={state.mids} run={run} />
-          <Orders orders={state.orders} run={run} />
-        </>
-      )}
-    </main>
+      <main className="flex-1 pb-[calc(56px+env(safe-area-inset-bottom))] md:pb-0">
+        <div className="max-w-[1440px] mx-auto px-3 md:px-[var(--gutter)] py-3 flex flex-col gap-[var(--gutter)]">
+          <Panel>
+            <div className="p-[var(--panel-pad)] grid gap-4 lg:grid-cols-[minmax(0,16rem)_minmax(0,1fr)] lg:items-end">
+              <div className="flex flex-col gap-1">
+                <span className="label">Unrealized P&amp;L</span>
+                <span className={`text-xl font-semibold tabular ${pnlClass(a.totalUnrealizedPnl)}`}>{signed(upnl)}</span>
+                <span className="text-sm text-text-secondary tabular">{bal > 0 ? `${upnl < 0 ? "\u2212" : "+"}${(Math.abs(upnl) / bal * 100).toFixed(2)}% of balance` : "-"}</span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+                <Stat label="Balance">$<EasedNumber value={bal} format={money} /></Stat>
+                <Stat label="Available">$<EasedNumber value={Number(a.availableBalance)} format={money} /></Stat>
+                <Stat label="SP500"><EasedNumber value={state.mids["xyz:SP500"] ?? NaN} format={money} /></Stat>
+                <Stat label="NASDAQ"><EasedNumber value={state.mids["xyz:XYZ100"] ?? NaN} format={money} /></Stat>
+              </div>
+            </div>
+          </Panel>
+
+          {error && <ErrorBlock message={`Refresh failed: ${error}`} />}
+          {tab === "agent" ? <AgentTab onUnauthorized={unauthorized} /> : (
+            <div className="grid gap-[var(--gutter)] xl:grid-cols-[minmax(0,26rem)_minmax(0,1fr)] items-start">
+              <div className="flex flex-col gap-[var(--gutter)]">
+                <Ticket mids={state.mids} run={run} />
+                {result && (result.includes("failed") ? <ErrorBlock message={result} /> : <NoteBlock tone="green" role="status">{result}</NoteBlock>)}
+              </div>
+              <div className="flex flex-col gap-[var(--gutter)] min-w-0">
+                <Positions positions={state.positions} mids={state.mids} run={run} />
+                <Orders orders={state.orders} run={run} />
+              </div>
+            </div>
+          )}
+        </div>
+      </main>
+
+      <nav aria-label="Sections" className="app-tabbar md:hidden fixed bottom-0 left-0 right-0 z-40 flex bg-topbar border-t border-border h-[calc(56px+env(safe-area-inset-bottom))] pb-[env(safe-area-inset-bottom)]">
+        {TABS.map((t) => (
+          <button key={t.id} type="button" aria-current={tab === t.id ? "page" : undefined} onClick={() => setTab(t.id)}
+            className={`app-tab flex-1 flex flex-col items-center justify-center gap-0.5 border-t-2 ${tab === t.id ? "border-accent text-text-primary" : "border-transparent text-text-secondary"}`}>
+            <span aria-hidden="true" className="text-md leading-none">{t.glyph}</span>
+            <span className="text-2xs font-control [text-transform:var(--control-case)] tracking-[min(var(--control-tracking),0.02em)] font-[number:var(--control-weight)]">{t.label}</span>
+          </button>
+        ))}
+      </nav>
+    </div>
   );
 }
 
-const Stat = ({ k, v, cls = "" }: { k: string; v: string; cls?: string }) => (
-  <div className="stat"><span className="muted">{k}</span><b className={cls}>{v}</b></div>
+const Centered = ({ children }: { children: React.ReactNode }) => (
+  <div className="min-h-dvh flex flex-col items-center justify-center gap-3 px-4 text-center">{children}</div>
+);
+
+/** Small uppercase section label above a block, as in tradespace. */
+export const Section = ({ title, children }: { title: string; children: React.ReactNode }) => (
+  <section className="flex flex-col gap-2" aria-label={title}>
+    <h2 className="label">{title}</h2>
+    {children}
+  </section>
 );
 
 function Login({ onDone }: { onDone: () => void }) {
@@ -115,14 +164,22 @@ function Login({ onDone }: { onDone: () => void }) {
     }
   };
   return (
-    <main className="login">
-      <form onSubmit={submit}>
-        <h1>propr-desk</h1>
-        <input type="password" autoFocus autoComplete="current-password" placeholder="Password" value={pw} onChange={(e) => setPw(e.target.value)} />
-        <button>Log in</button>
-        {err && <p className="neg">{err}</p>}
+    <Centered>
+      <form onSubmit={submit} className="panel w-full max-w-[320px]">
+        <div className="p-4 flex flex-col gap-3 text-left">
+          <h1 className="app-wordmark flex items-center gap-1.5 text-lg uppercase font-semibold tracking-wider font-display">
+            propr-desk
+            <span className="app-wordmark-dot inline-block w-1.5 h-1.5 bg-accent" />
+          </h1>
+          <label className="flex flex-col gap-1">
+            <span className="label">Password</span>
+            <input type="password" autoFocus autoComplete="current-password" aria-invalid={err ? true : undefined} value={pw} onChange={(e) => setPw(e.target.value)} className="w-full" />
+          </label>
+          {err && <ErrorBlock message={err} />}
+          <Button tier="neutral" type="submit" className="w-full h-[var(--control-lg)]">Log in</Button>
+        </div>
       </form>
-    </main>
+    </Centered>
   );
 }
 
@@ -159,59 +216,78 @@ function Ticket({ mids, run }: { mids: Record<string, number>; run: Run }) {
   };
 
   return (
-    <section>
-      <h2>Order ticket</h2>
-      <form onSubmit={submit} className="ticket">
-        <div className="toggles">
-          <div className="seg">
-            {(Object.keys(ASSETS) as Label[]).map((l) => (
-              <button type="button" key={l} className={l === label ? "on" : ""} onClick={() => setLabel(l)}>{l}</button>
-            ))}
-          </div>
-          <div className="seg">
-            <button type="button" className={side === "long" ? "on long" : ""} onClick={() => setSide("long")}>Long</button>
-            <button type="button" className={side === "short" ? "on short" : ""} onClick={() => setSide("short")}>Short</button>
-          </div>
+    <Panel title="Order ticket">
+      <form onSubmit={submit} className="p-[var(--panel-pad)] flex flex-col gap-4">
+        <div className="flex flex-wrap gap-3">
+          <Segmented label="Asset" options={(Object.keys(ASSETS) as Label[]).map((l) => ({ value: l, label: l }))} value={label} onChange={setLabel} />
+          <Segmented label="Side" options={[{ value: "long", label: "Long", tone: "green" }, { value: "short", label: "Short", tone: "red" }]} value={side} onChange={setSide} />
         </div>
-        <div className="fields">
-          <label>Quantity<input inputMode="decimal" value={f.quantity} onChange={set("quantity")} autoFocus /></label>
-          <label>Entry (blank = market)<input inputMode="decimal" value={f.entry} onChange={set("entry")} placeholder={mids[asset] ? `mid ${mids[asset]}` : ""} /></label>
-          <label>Stop<input inputMode="decimal" value={f.stop} onChange={set("stop")} /></label>
-          <label>Take profit<input inputMode="decimal" value={f.tp} onChange={set("tp")} /></label>
-          <label className="wide">Note<input value={f.note} onChange={set("note")} maxLength={500} /></label>
+        <div className="grid grid-cols-2 gap-3">
+          <label className="field"><span className="label">Quantity</span><input inputMode="decimal" value={f.quantity} onChange={set("quantity")} autoFocus /></label>
+          <label className="field"><span className="label">Entry (blank = market)</span><input inputMode="decimal" value={f.entry} onChange={set("entry")} placeholder={mids[asset] ? `mid ${mids[asset]}` : ""} /></label>
+          <label className="field"><span className="label">Stop</span><input inputMode="decimal" value={f.stop} onChange={set("stop")} /></label>
+          <label className="field"><span className="label">Take profit</span><input inputMode="decimal" value={f.tp} onChange={set("tp")} /></label>
+          <label className="field col-span-2"><span className="label">Note</span><input value={f.note} onChange={set("note")} maxLength={500} /></label>
         </div>
-        <div className="calc">
-          <span>Notional <b>${money(qty * ref)}</b></span>
-          <span>Risk <b className="neg">${money(risk)}</b></span>
-          <span>Reward <b className="pos">${money(reward)}</b></span>
-          <span>R <b>{risk > 0 ? (reward / risk).toFixed(2) : "-"}</b></span>
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 border-t border-border-subtle pt-3">
+          <Stat label="Notional">{usd(qty * ref)}</Stat>
+          <Stat label="Risk"><span className="text-red-text">{usd(risk)}</span></Stat>
+          <Stat label="Reward"><span className="text-green-text">{usd(reward)}</span></Stat>
+          <Stat label="R">{risk > 0 ? (reward / risk).toFixed(2) : "-"}</Stat>
         </div>
-        {warn && <p className="neg">{warn}</p>}
-        <button className={`submit ${side}`} disabled={!ready || !sidesOk || busy}>
+        {warn && <p className="text-sm text-red-text">{warn}</p>}
+        <Button tier="neutral" type="submit" className="w-full h-[var(--control-lg)]" disabled={!ready || !sidesOk || busy}>
           {busy ? "Sending…" : `${side === "long" ? "Buy" : "Sell"} ${label} ${f.entry.trim() ? "limit" : "market"} + stop + TP`}
-        </button>
+        </Button>
       </form>
-    </section>
+    </Panel>
   );
 }
+
+const sideBadge = (s: string) => <Badge tone={s === "long" ? "green" : "red"}>{s === "long" ? "\u25b2 Long" : "\u25bc Short"}</Badge>;
 
 function Positions({ positions, mids, run }: { positions: Position[]; mids: Record<string, number>; run: Run }) {
+  const cols: Column<Position>[] = [
+    { key: "asset", label: "Asset", render: (p) => <span className="font-medium">{labelOf(p.asset)}</span> },
+    { key: "side", label: "Side", render: (p) => sideBadge(p.positionSide) },
+    { key: "qty", label: "Qty", align: "right", render: (p) => p.quantity },
+    { key: "entry", label: "Entry", align: "right", render: (p) => p.entryPrice },
+    { key: "liq", label: "Liq", align: "right", render: (p) => p.liquidationPrice ?? "-" },
+    { key: "pnl", label: "uPnL", align: "right", render: (p) => <span className={pnlClass(p.unrealizedPnl)}>{money(Number(p.unrealizedPnl))}</span> },
+    { key: "actions", label: "Actions", className: "!whitespace-normal min-w-[21rem] py-2", render: (p) => <PositionActions p={p} mid={mids[p.asset]} run={run} /> },
+  ];
   return (
-    <section>
-      <h2>Positions</h2>
-      {positions.length === 0 ? <p className="muted">No open positions.</p> : (
-        <div className="scroll">
-          <table>
-            <thead><tr><th>Asset</th><th>Side</th><th>Qty</th><th>Entry</th><th>Liq</th><th>uPnL</th><th>Actions</th></tr></thead>
-            <tbody>{positions.map((p) => <PositionRow key={p.positionId} p={p} mid={mids[p.asset]} run={run} />)}</tbody>
-          </table>
-        </div>
-      )}
-    </section>
+    <Section title="Open positions">
+      <Panel>
+        {positions.length === 0 ? <EmptyBlock label="No open positions." /> : (
+          <>
+            <div className="hidden md:block"><DataTable columns={cols} rows={positions} rowKey={(p) => p.positionId} /></div>
+            {/* Phones: a stacked card per position, so the actions never sit off-screen in a scrolling table. */}
+            <div className="md:hidden divide-y divide-border-subtle">
+              {positions.map((p) => (
+                <div key={p.positionId} className="p-[var(--panel-pad)] flex flex-col gap-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <h3 className="text-md font-medium">{labelOf(p.asset)}</h3>
+                    {sideBadge(p.positionSide)}
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <Stat label="Qty">{p.quantity}</Stat>
+                    <Stat label="Entry">{p.entryPrice}</Stat>
+                    <Stat label="Liq">{p.liquidationPrice ?? "-"}</Stat>
+                    <Stat label="uPnL"><span className={pnlClass(p.unrealizedPnl)}>{money(Number(p.unrealizedPnl))}</span></Stat>
+                  </div>
+                  <PositionActions p={p} mid={mids[p.asset]} run={run} />
+                </div>
+              ))}
+            </div>
+          </>
+        )}
+      </Panel>
+    </Section>
   );
 }
 
-function PositionRow({ p, mid, run }: { p: Position; mid: number | undefined; run: Run }) {
+function PositionActions({ p, mid, run }: { p: Position; mid: number | undefined; run: Run }) {
   const [stop, setStop] = useState("");
   const [busy, setBusy] = useState(false);
   const base = { positionId: p.positionId, asset: p.asset, positionSide: p.positionSide };
@@ -222,54 +298,69 @@ function PositionRow({ p, mid, run }: { p: Position; mid: number | undefined; ru
   const wrap = async (fn: () => Promise<unknown>) => { setBusy(true); await fn(); setBusy(false); };
 
   return (
-    <tr>
-      <td>{labelOf(p.asset)}</td>
-      <td className={p.positionSide}>{p.positionSide}</td>
-      <td>{p.quantity}</td>
-      <td>{p.entryPrice}</td>
-      <td>{p.liquidationPrice ?? "-"}</td>
-      <td className={pnlClass(p.unrealizedPnl)}>{money(Number(p.unrealizedPnl))}</td>
-      <td className="actions">
-        <button disabled={busy || half <= 0} onClick={() => wrap(() => run(`Close 50% ${labelOf(p.asset)}`, "/reduce", { ...base, quantity: half, type: "market" }))}>Close 50%</button>
-        {/* Close all = market reduce, then the server drops this position's leftover reduce-only orders. */}
-        <button disabled={busy} onClick={() => wrap(() => run(`Close ${labelOf(p.asset)}`, "/close", { ...base, quantity: qty }))}>Close all</button>
-        <form onSubmit={(e) => {
-          e.preventDefault();
-          if (trigger > 0 && !wrongSide) wrap(async () => { if (await run("Move stop", "/move-stop", { ...base, quantity: qty, triggerPrice: trigger })) setStop(""); });
-        }}>
-          <input inputMode="decimal" placeholder="new stop" value={stop} onChange={(e) => setStop(e.target.value)} aria-label="New stop price" />
-          <button disabled={busy || !(trigger > 0) || wrongSide} title={wrongSide ? "Stop is on the wrong side of the mid" : ""}>Move stop</button>
-        </form>
-      </td>
-    </tr>
+    <div className="flex flex-wrap items-center gap-2">
+      <Button tier="ghost" disabled={busy || half <= 0} onClick={() => wrap(() => run(`Close 50% ${labelOf(p.asset)}`, "/reduce", { ...base, quantity: half, type: "market" }))}>Close 50%</Button>
+      {/* Close all = market reduce, then the server drops this position's leftover reduce-only orders. */}
+      <Button tier="danger" disabled={busy} onClick={() => wrap(() => run(`Close ${labelOf(p.asset)}`, "/close", { ...base, quantity: qty }))}>Close all</Button>
+      <form className="flex items-center gap-2" onSubmit={(e) => {
+        e.preventDefault();
+        if (trigger > 0 && !wrongSide) wrap(async () => { if (await run("Move stop", "/move-stop", { ...base, quantity: qty, triggerPrice: trigger })) setStop(""); });
+      }}>
+        <input className="w-24" inputMode="decimal" placeholder="new stop" value={stop} onChange={(e) => setStop(e.target.value)} aria-label="New stop price" />
+        <Button tier="ghost" disabled={busy || !(trigger > 0) || wrongSide} title={wrongSide ? "Stop is on the wrong side of the mid" : ""}>Move stop</Button>
+      </form>
+    </div>
   );
 }
 
+/** The exchange reports reduce-only legs with the order's own side (a buy stop closing a short says "long"), so the position they belong to is the opposite of the order side. */
+const direction = (o: Order) => (o.reduceOnly ? (o.side === "buy" ? "short" : "long") : o.positionSide);
+
+/** Orders on the same asset and direction read as one ticket: entry first, then stop, then take profit. */
+const RANK: Record<string, number> = { market: 0, limit: 0, stop_market: 1, take_profit_market: 2 };
+const LEG: Record<string, { name: string; cls: string }> = {
+  limit: { name: "Limit", cls: "text-text-primary" }, market: { name: "Market", cls: "text-text-primary" },
+  stop_market: { name: "Stop", cls: "text-red-text" }, take_profit_market: { name: "TP", cls: "text-green-text" },
+};
+
 function Orders({ orders, run }: { orders: Order[]; run: Run }) {
+  const by = new Map<string, Order[]>();
+  for (const o of orders) by.set(`${o.asset}|${direction(o)}`, [...(by.get(`${o.asset}|${direction(o)}`) ?? []), o]);
+  const groups = [...by.values()].map((g) => g.sort((x, y) => (RANK[x.type] ?? 3) - (RANK[y.type] ?? 3)));
   return (
-    <section>
-      <h2>Working orders</h2>
-      {orders.length === 0 ? <p className="muted">No working orders.</p> : (
-        <div className="scroll">
-          <table>
-            <thead><tr><th>Asset</th><th>Type</th><th>Side</th><th>Qty</th><th>Price</th><th>Trigger</th><th>Status</th><th></th></tr></thead>
-            <tbody>
-              {orders.map((o) => (
-                <tr key={o.orderId}>
-                  <td>{labelOf(o.asset)}</td>
-                  <td>{o.type}</td>
-                  <td>{o.side}/{o.positionSide}</td>
-                  <td>{o.quantity}</td>
-                  <td>{o.price ?? "-"}</td>
-                  <td>{o.triggerPrice ?? "-"}</td>
-                  <td>{o.status}</td>
-                  <td><button onClick={() => run("Cancel", "/cancel", { orderId: o.orderId })}>Cancel</button></td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+    <Section title="Working orders">
+      {groups.length === 0 ? <Panel><EmptyBlock label="No working orders." /></Panel> : (
+        <div className="grid gap-[var(--gutter)] md:grid-cols-2">
+          {groups.map((g) => <TicketCard key={g.map((o) => o.orderId).join()} orders={g} run={run} />)}
         </div>
       )}
-    </section>
+    </Section>
+  );
+}
+
+function TicketCard({ orders, run }: { orders: Order[]; run: Run }) {
+  const first = orders[0]!;
+  const entry = orders.find((o) => o.type === "limit");
+  const uniq = (xs: string[]) => [...new Set(xs)].join(" / ");
+  return (
+    <article className="panel p-[var(--panel-pad)] flex flex-col gap-2">
+      <div className="flex items-start justify-between gap-3">
+        <h3 className="text-md font-medium">{labelOf(first.asset)} {direction(first)}{entry ? ` at ${level(entry.price)}` : ""}</h3>
+        {sideBadge(direction(first))}
+      </div>
+      <div className="flex flex-wrap gap-x-3 gap-y-1 text-sm tabular">
+        {orders.map((o) => {
+          const leg = LEG[o.type] ?? { name: o.type, cls: "text-text-primary" };
+          return <span key={o.orderId} className={leg.cls}>{leg.name} {level(o.price ?? o.triggerPrice)}</span>;
+        })}
+      </div>
+      <p className="text-sm text-text-secondary tabular">qty {uniq(orders.map((o) => o.quantity))} · {uniq(orders.map((o) => o.status))}</p>
+      <div className="flex flex-wrap gap-2 pt-1">
+        {orders.map((o) => {
+          const leg = LEG[o.type]?.name ?? o.type;
+          return <Button key={o.orderId} tier="ghost" aria-label={`Cancel ${leg} ${level(o.price ?? o.triggerPrice)}`} onClick={() => run("Cancel", "/cancel", { orderId: o.orderId })}>Cancel {leg.toLowerCase()}</Button>;
+        })}
+      </div>
+    </article>
   );
 }

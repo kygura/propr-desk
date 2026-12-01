@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
-import type { AgentConfig, AgentView } from "../../backend/src/schema";
+import type { AgentConfig, AgentTick, AgentView } from "../../backend/src/schema";
 import { CONFIG_BOUNDS } from "../../backend/src/limits";
 import { api, Unauthorized } from "./api";
 import { ago, health, todayCost } from "./agent-lib";
+import { Badge, Button, DataTable, EmptyBlock, ErrorBlock, NoteBlock, Panel, Stat, StatusDot, type Column } from "./ui/components";
 
 const KEYS = Object.keys(CONFIG_BOUNDS) as (keyof typeof CONFIG_BOUNDS)[];
 const LABELS: Record<(typeof KEYS)[number], string> = {
@@ -47,81 +48,73 @@ export function AgentTab({ onUnauthorized }: { onUnauthorized: () => void }) {
   };
   const patch = (label: string, body: Partial<AgentConfig>) => send(label, "/agent/config", body, "PUT");
 
-  if (!view) return <section><p className="muted">{error || "Loading…"}</p></section>;
+  if (!view) return <Panel><EmptyBlock label={error || "Loading…"} /></Panel>;
   const { config, status, ticks, stale } = view;
   const h = health(view);
   const cost = todayCost(ticks);
   const last = status?.lastTick;
+  const dot = { live: "ok", degraded: "degraded", stale: "down", never: "unknown" } as const;
+  const tone = { live: "green", degraded: "amber", stale: "red", never: "gray" } as const;
+
+  const cols: Column<AgentTick>[] = [
+    { key: "time", label: "Time", render: (t) => when(t.at) },
+    { key: "wake", label: "Wake", render: (t) => t.wake },
+    { key: "decision", label: "Decision", className: "!whitespace-normal min-w-[16rem] py-2", render: (t) => <span title={t.decision}>{(t.decision ?? "-").slice(0, 140)}</span> },
+    { key: "tokens", label: "Tokens in/out/cache", align: "right", render: (t) => (t.tokens ? `${t.tokens.in}/${t.tokens.out}/${t.tokens.cacheRead}` : "-") },
+    { key: "cost", label: "Cost", align: "right", render: (t) => (t.costUsd === undefined ? "-" : `$${t.costUsd.toFixed(3)}`) },
+  ];
 
   return (
     <>
-      <section>
-        <h2>Agent</h2>
-        <div className="agent-status">
-          <span className={`dot ${h.state}`} aria-hidden="true" />
-          <b>{h.state === "never" ? "never seen" : h.state}</b>
-          {status && <span>host <b>{status.host}</b> v{status.version}</span>}
-          <span className="muted">heartbeat {ago(status?.receivedAt)} ago</span>
-          <span className="muted">last tick {last ? `${ago(last.at)} ago (${last.wake})` : "-"}</span>
-          {config.paused && <span className="badge warn">paused</span>}
-          {config.dryRun && <span className="badge">dry-run</span>}
-        </div>
-        {status?.conflict && !stale && (
-          <p className="banner" role="alert">Two agents are running ({status.conflict.hosts.join(" and ")}, since {when(status.conflict.since)}). Both pause themselves. Stop one, then restart the other.</p>
-        )}
-        {stale && <p className="neg">No heartbeat for over 5 minutes: the agent may be down. Exchange-side stops still protect open positions.</p>}
-        {h.state === "degraded" && <p className="warn">Degraded: {h.why}.</p>}
-        {view.errors && <p className="muted">Some stored data could not be read: {view.errors.join(", ")}.</p>}
-        {error && <p className="neg">Refresh failed: {error}</p>}
-        <div className="actions row">
-          <button onClick={() => (!config.paused || confirm("Resume the agent? It may trade on its next tick.")) && patch(config.paused ? "Resume" : "Pause", { paused: !config.paused })}>
-            {config.paused ? "Resume" : "Pause"}
-          </button>
-          <button onClick={() => (config.dryRun ? confirm("Turn dry-run off? The agent will place real orders.") : true) && patch(config.dryRun ? "Go live" : "Dry-run on", { dryRun: !config.dryRun })}>
-            {config.dryRun ? "Dry-run: on (go live)" : "Dry-run: off (go dry)"}
-          </button>
-          <button disabled={config.paused} title={config.paused ? "Resume first" : ""} onClick={() => send("Tick now", "/agent/tick-now", {})}>Tick now</button>
-        </div>
-        {msg && <p className={`result ${msg.includes("failed") ? "neg" : "pos"}`} role="status">{msg}</p>}
-      </section>
-
-      <section>
-        <h2>Settings</h2>
-        <Thresholds config={config} save={(b) => patch("Settings", b)} />
-      </section>
-
-      <section>
-        <h2>Thesis</h2>
-        {status?.thesis ? <pre className="doc">{status.thesis}</pre> : <p className="muted">No thesis reported yet.</p>}
-      </section>
-
-      <section>
-        <h2>Journal tail</h2>
-        {status?.journalTail ? <pre className="doc">{status.journalTail}</pre> : <p className="muted">Nothing reported yet.</p>}
-      </section>
-
-      <section>
-        <h2>Ticks</h2>
-        <p className="muted">Cost today (UTC): <b>${cost.usd.toFixed(2)}{cost.partial ? "+" : ""}</b> over the last {ticks.length} ticks</p>
-        {ticks.length === 0 ? <p className="muted">No ticks yet.</p> : (
-          <div className="scroll">
-            <table>
-              <thead><tr><th>Time</th><th>Wake</th><th>Decision</th><th>Tokens in/out/cache</th><th>Cost</th></tr></thead>
-              <tbody>
-                {ticks.map((t) => (
-                  <tr key={t.at}>
-                    <td>{when(t.at)}</td>
-                    <td>{t.wake}</td>
-                    <td className="wrap" title={t.decision}>{(t.decision ?? "-").slice(0, 140)}</td>
-                    <td>{t.tokens ? `${t.tokens.in}/${t.tokens.out}/${t.tokens.cacheRead}` : "-"}</td>
-                    <td>{t.costUsd === undefined ? "-" : `$${t.costUsd.toFixed(3)}`}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+      <Panel title="Agent" aside={<Badge tone={tone[h.state]}><StatusDot status={dot[h.state]} />{h.state === "never" ? "never seen" : h.state}</Badge>}>
+        <div className="p-[var(--panel-pad)] flex flex-col gap-4">
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+            <Stat label="Host">{status ? <>{status.host} <span className="text-text-secondary">v{status.version}</span></> : "-"}</Stat>
+            <Stat label="Heartbeat">{status ? `${ago(status.receivedAt)} ago` : "-"}</Stat>
+            <Stat label="Last tick">{last ? `${ago(last.at)} ago (${last.wake})` : "-"}</Stat>
+            <Stat label="Mode">
+              <span className="flex flex-wrap gap-1.5">
+                {config.paused ? <Badge tone="amber">paused</Badge> : <Badge tone="green">running</Badge>}
+                {config.dryRun && <Badge tone="gray">dry-run</Badge>}
+              </span>
+            </Stat>
           </div>
-        )}
-      </section>
+          {status?.conflict && !stale && (
+            <ErrorBlock message={`Two agents are running (${status.conflict.hosts.join(" and ")}, since ${when(status.conflict.since)}). Both pause themselves. Stop one, then restart the other.`} />
+          )}
+          {stale && <ErrorBlock message="No heartbeat for over 5 minutes: the agent may be down. Exchange-side stops still protect open positions." />}
+          {h.state === "degraded" && <NoteBlock tone="amber">Degraded: {h.why}.</NoteBlock>}
+          {view.errors && <p className="text-sm text-text-secondary">Some stored data could not be read: {view.errors.join(", ")}.</p>}
+          {error && <ErrorBlock message={`Refresh failed: ${error}`} />}
+          <div className="flex flex-wrap gap-2">
+            <Button tier="ghost" onClick={() => (!config.paused || confirm("Resume the agent? It may trade on its next tick.")) && patch(config.paused ? "Resume" : "Pause", { paused: !config.paused })}>
+              {config.paused ? "Resume" : "Pause"}
+            </Button>
+            <Button tier="ghost" onClick={() => (config.dryRun ? confirm("Turn dry-run off? The agent will place real orders.") : true) && patch(config.dryRun ? "Go live" : "Dry-run on", { dryRun: !config.dryRun })}>
+              {config.dryRun ? "Dry-run: on (go live)" : "Dry-run: off (go dry)"}
+            </Button>
+            <Button tier="ghost" disabled={config.paused} title={config.paused ? "Resume first" : ""} onClick={() => send("Tick now", "/agent/tick-now", {})}>Tick now</Button>
+          </div>
+          {msg && (msg.includes("failed") ? <ErrorBlock message={msg} /> : <NoteBlock tone="green" role="status">{msg}</NoteBlock>)}
+        </div>
+      </Panel>
+
+      <Panel title="Settings">
+        <Thresholds config={config} save={(b) => patch("Settings", b)} />
+      </Panel>
+
+      <div className="grid gap-[var(--gutter)] lg:grid-cols-2 items-start">
+        <Panel title="Thesis">
+          {status?.thesis ? <pre className="doc">{status.thesis}</pre> : <EmptyBlock label="No thesis reported yet." />}
+        </Panel>
+        <Panel title="Journal tail">
+          {status?.journalTail ? <pre className="doc">{status.journalTail}</pre> : <EmptyBlock label="Nothing reported yet." />}
+        </Panel>
+      </div>
+
+      <Panel title="Ticks" aside={<span className="text-sm text-text-secondary tabular">Cost today (UTC) <b className="text-text-primary font-medium">${cost.usd.toFixed(2)}{cost.partial ? "+" : ""}</b> over the last {ticks.length} ticks</span>}>
+        {ticks.length === 0 ? <EmptyBlock label="No ticks yet." /> : <DataTable columns={cols} rows={ticks} rowKey={(t) => t.at} />}
+      </Panel>
     </>
   );
 }
@@ -137,16 +130,19 @@ function Thresholds({ config, save }: { config: AgentConfig; save: (b: Partial<A
     if (await save(Object.fromEntries(KEYS.map((k) => [k, Number(f[k])])))) setDirty(false);
   };
   return (
-    <form onSubmit={submit}>
-      <div className="fields">
+    <form onSubmit={submit} className="p-[var(--panel-pad)] flex flex-col gap-4">
+      <div className="field-grid">
         {KEYS.map((k) => (
-          <label key={k}>{LABELS[k]}
+          <label key={k} className="field"><span className="label">{LABELS[k]}</span>
             <input type="number" inputMode="decimal" step="any" min={CONFIG_BOUNDS[k].min} max={CONFIG_BOUNDS[k].max} value={f[k]}
               onChange={(e) => { setDirty(true); setF({ ...f, [k]: e.target.value }); }} />
           </label>
         ))}
       </div>
-      <p className="actions row"><button disabled={!dirty}>Save settings</button><span className="muted">Applies within ~30s of the next heartbeat.</span></p>
+      <div className="flex flex-wrap items-center gap-3">
+        <Button tier="neutral" disabled={!dirty}>Save settings</Button>
+        <span className="text-sm text-text-secondary">Applies within ~30s of the next heartbeat.</span>
+      </div>
     </form>
   );
 }

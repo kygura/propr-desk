@@ -1,0 +1,565 @@
+/* Ported from tradespace (web/src/ui/index.css): tokens, density and base rules. */
+@import 'tailwindcss';
+
+/* Hyperdash theme: scoped to :root[data-theme='hyperdash'] (set on <html> in index.html);
+   it only redefines the tokens declared below. */
+@import './themes/hyperdash.css';
+
+/* Self-hosted (CSP is default-src 'self'); the browser fetches a face only when a
+   theme actually uses it. */
+/* Self-hosted (the CSP is default-src 'self'). */
+@font-face {
+  font-family: 'Geist';
+  src: url('../../node_modules/geist/dist/fonts/geist-sans/Geist-Variable.woff2') format('woff2');
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+@theme {
+  /* ── Hyperion base palette, verbatim ─────────────────────────── */
+  --color-body: #100e0a;
+  --color-panel: #111111;
+  --color-panel-alt: #0d0d0d;
+  --color-elevated: #191613;
+  --color-hover: rgba(255, 255, 255, 0.04);
+  --color-border: rgba(255, 255, 255, 0.08);
+  --color-border-subtle: rgba(255, 255, 255, 0.04);
+  --color-text-primary: #ffffff;
+  --color-text-secondary: #928d86;
+  --color-text-muted: #d5d1cd;
+  /* Up/down muted for the calm desk (docs/calm-desk-spec.md §4); Hyperion's
+     were #38a67c / #bc263e. */
+  --color-green: #6ea788;
+  --color-red: #c58484;
+  --color-red-accent: #c58484;
+  --color-amber: #ffb800;
+
+  /* ── Hyperion additive layer, verbatim (meanings preserved) ──── */
+  --color-green-text: #6ea788;
+  --color-red-text: #c58484;
+  --color-info: #6ea8d8;
+  --color-text-disabled: #5c5751;
+  --color-active: rgba(255, 255, 255, 0.08);
+  --color-selected: rgba(255, 255, 255, 0.06);
+  --color-scrim: rgba(0, 0, 0, 0.55);
+  --color-focus: rgba(255, 255, 255, 0.9);
+  --color-green-bg: rgba(110, 167, 136, 0.12);
+  --color-red-bg: rgba(197, 132, 132, 0.12);
+  --color-amber-bg: rgba(255, 184, 0, 0.1);
+  --color-info-bg: rgba(110, 168, 216, 0.1);
+  --shadow-overlay: 0 8px 32px rgba(0, 0, 0, 0.6);
+
+  /* ── HYPERTRADE additions ────────────────────────────────────── */
+
+  /* Source attribution (stolen from Night Desk's hyperliquid jade).
+     Used ONLY on 8.5-10px provenance tags: HL / CG / FRED / ROUTINE. */
+  --color-src-hl: #58b89a;
+
+  /* ── Type scale (closed set; raised two steps from Hyperion §2.4 for legibility) ───────── */
+  --text-2xs: 11px;
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-md: 14px;
+  --text-base: 15px;
+  --text-lg: 18px;
+  --text-xl: 24px;
+  /* Scale classes set font-size only: Tailwind's default per-size line-heights are cleared so rows inherit the body's 1.5. */
+  --text-xs--line-height: initial;
+  --text-sm--line-height: initial;
+  --text-base--line-height: initial;
+  --text-lg--line-height: initial;
+  --text-xl--line-height: initial;
+
+  --font-mono: 'Geist', system-ui, sans-serif;
+  --font-sans: 'Geist', system-ui, sans-serif;
+
+  /* ── Theme contract (src/ui/themes/README.md) ────────────────── */
+  /* Every value below reproduces the Hyperion look exactly; a theme
+     overrides them under :root[data-theme='<id>']. */
+
+  /* Fonts: sans = running UI text, mono = numerics/tables, display = the
+     wordmark and view titles, control = button/tab/badge labels. */
+  --font-display: 'Geist', system-ui, sans-serif;
+  --font-control: 'Geist', system-ui, sans-serif;
+
+  /* Brand accent: active tab rule, wordmark dot, focus of attention. */
+  --color-accent: #ed3602;
+  --color-on-accent: #ffffff;
+
+  /* Primary (neutral-tier) button fill. */
+  --color-primary: #191613;
+  --color-primary-hover: rgba(255, 255, 255, 0.04);
+  --color-on-primary: #ffffff;
+
+  /* Surfaces that used to borrow panel-alt. */
+  --color-panel-header: #0d0d0d;
+  --color-topbar: #0d0d0d;
+  --color-input: #0d0d0d;
+  --color-scrollbar: rgba(255, 255, 255, 0.08);
+  --color-scrollbar-hover: rgba(255, 255, 255, 0.16);
+
+  /* Shape. rounded-panel / rounded-control / rounded-badge utilities. */
+  --radius-panel: 0px;
+  --radius-control: 0px;
+  --radius-badge: 0px;
+
+  --shadow-panel: none;
+
+  /* Motion (calm desk §4): every Tailwind transition-* utility without its
+     own duration-* gets a slow, eased default. */
+  --default-transition-duration: 400ms;
+  --default-transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+:root {
+  /* Density scale — desktop values (Hyperion §2.5). */
+  --gutter: 12px;
+  --panel-pad: 8px;
+  --cell-x: 8px;
+  --cell-y: 4px;
+  --row-h: 24px; /* NEW: named so mobile can override it */
+  --control-sm: 22px;
+  --control-md: 26px;
+  --control-lg: 32px;
+  --tap-min: 24px; /* NEW: minimum interactive target */
+  --topbar-h: 40px; /* themes override; sticky offsets derive from it */
+  --subnav-h: 52px; /* sticky sub-tab row under the top bar */
+
+  /* Label treatment (theme contract). Hyperion: uppercase, tracked. */
+  --label-case: uppercase;
+  --label-tracking: 0.06em;
+  --label-weight: 500;
+  --control-case: uppercase;
+  --control-tracking: 0.05em;
+  --control-weight: 400;
+  --base-font-size: 14px;
+
+  /* Segmented control (theme contract). Hyperion: a hairline box of
+     divided cells, checked cell filled. Themes turn it into a padded well
+     with a lifted pill by setting pad/radius/track and clearing the divider. */
+  --seg-track: transparent;
+  --seg-border: var(--color-border);
+  --seg-divider: var(--color-border);
+  --seg-pad: 0px;
+  --seg-gap: 0px;
+  --seg-radius: 0px;
+  --seg-active: var(--color-selected);
+  --seg-active-text: var(--color-text-primary);
+  --seg-active-shadow: none;
+
+  /* The one easing curve for the desk's own transitions: a soft ease-out. */
+  --ease-calm: cubic-bezier(0.22, 1, 0.36, 1);
+
+  color-scheme: dark;
+}
+
+/* Coarse pointers (phones, tablets): the density scale relaxes. Desktop
+   numbers are the default; this single media query is the entire "touch
+   mode" — components read the variables, never re-derive sizes. */
+@media (pointer: coarse) {
+  :root {
+    --cell-y: 10px; /* rows become ≥40px */
+    --row-h: 40px;
+    --control-sm: 32px;
+    --control-md: 40px;
+    --control-lg: 44px;
+    --tap-min: 44px;
+  }
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 1px;
+}
+
+html,
+body,
+#root {
+  min-height: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  background: var(--color-body);
+  color: var(--color-text-primary);
+  font-family: var(--font-sans);
+  font-size: var(--base-font-size);
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  /* CHANGED from Hyperion: pages scroll. overflow-x stays clipped so a
+     wide table can never cause page-level horizontal scroll (§4.4). */
+  overflow-x: hidden;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+/* Square by default. In the base layer so the rounded-panel/-control/-badge
+   utilities (and the .panel/input rules below) can re-round per theme;
+   every radius token defaults to 0 so Hyperion stays square. */
+@layer base {
+  * {
+    border-radius: 0;
+  }
+}
+
+.mono,
+.tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: 'tnum' 1;
+}
+
+.label {
+  text-transform: var(--label-case);
+  letter-spacing: var(--label-tracking);
+  font-weight: var(--label-weight);
+  font-size: 13px;
+  color: var(--color-text-secondary);
+}
+
+.panel {
+  background: var(--color-panel);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-panel);
+  box-shadow: var(--shadow-panel);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--color-border);
+  background: var(--color-panel-header);
+  flex-shrink: 0;
+  /* follow the panel's corner inside its 1px border */
+  border-radius: max(0px, calc(var(--radius-panel) - 1px)) max(0px, calc(var(--radius-panel) - 1px)) 0 0;
+}
+
+.panel-title {
+  text-transform: var(--label-case);
+  letter-spacing: calc(var(--label-tracking) + 0.02em);
+  font-weight: var(--label-weight);
+  font-size: 13px;
+  color: var(--color-text-secondary);
+}
+
+.panel-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow: auto;
+}
+
+/* Wide-content escape hatch: any table wider than its panel scrolls inside
+   this wrapper, never the page (§4.4). */
+.table-scroll {
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* Scrollbar — Hyperion verbatim */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--color-scrollbar);
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--color-scrollbar-hover);
+}
+
+button {
+  font-family: inherit;
+  cursor: pointer;
+}
+
+input,
+select,
+textarea {
+  font-family: var(--font-mono);
+  background: var(--color-input);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  color: var(--color-text-primary);
+  padding: 6px 8px;
+  font-size: 14px;
+  min-height: var(--control-md);
+  outline: none;
+}
+input:focus,
+select:focus,
+textarea:focus {
+  border-color: var(--color-text-secondary);
+}
+
+.tab-active {
+  border-bottom: 2px solid var(--color-accent);
+  color: var(--color-text-primary);
+}
+
+/* Segmented control (components/Segmented.tsx). Item height is derived so
+   the whole control is exactly --control-sm / --control-md tall. */
+.seg {
+  display: inline-flex;
+  align-items: stretch;
+  flex-shrink: 0;
+  padding: var(--seg-pad);
+  gap: var(--seg-gap);
+  background: var(--seg-track);
+  border: 1px solid var(--seg-border);
+  border-radius: var(--seg-radius);
+}
+.seg-item {
+  --seg-h: var(--control-sm);
+  height: calc(var(--seg-h) - 2 * var(--seg-pad) - 2px);
+  min-width: 0;
+  padding: 0 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+  font-family: var(--font-control);
+  font-size: 12px;
+  font-weight: var(--control-weight);
+  text-transform: var(--control-case);
+  letter-spacing: var(--control-tracking);
+  color: var(--color-text-secondary);
+  background: transparent;
+  border: 0;
+  border-radius: max(0px, calc(var(--seg-radius) - var(--seg-pad) - 1px));
+  transition:
+    color 400ms var(--ease-calm),
+    background-color 400ms var(--ease-calm);
+}
+.seg--md .seg-item {
+  --seg-h: var(--control-md);
+}
+.seg-item + .seg-item {
+  box-shadow: -1px 0 0 var(--seg-divider);
+}
+.seg-item:hover:not(:disabled):not([aria-checked='true']) {
+  color: var(--color-text-primary);
+  background: var(--color-hover);
+}
+.seg-item[aria-checked='true'] {
+  color: var(--seg-active-text);
+  background: var(--seg-active);
+  box-shadow: var(--seg-active-shadow);
+}
+.seg-item[aria-checked='true'][data-tone='green'] {
+  color: var(--color-green-text);
+  background: var(--color-green-bg);
+}
+.seg-item[aria-checked='true'][data-tone='red'] {
+  color: var(--color-red-text);
+  background: var(--color-red-bg);
+}
+.seg-item:disabled {
+  color: var(--color-text-disabled);
+  cursor: not-allowed;
+}
+.seg-item:focus-visible {
+  outline-offset: -2px;
+}
+
+/* Source-attribution tag (Night Desk import, restyled square) */
+.src-tag {
+  font-size: 11px;
+  color: var(--color-text-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  border: 1px solid var(--color-border-subtle);
+  padding: 1px 5px;
+  white-space: nowrap;
+}
+.src-tag--hl {
+  color: var(--color-src-hl);
+  border-color: rgba(88, 184, 154, 0.25);
+}
+
+/* Calm motion (docs/calm-desk-spec.md §4). Hyperion's AnimatedDigits roll,
+   tick flash and infinite pulse are gone: prices ease into place in JS
+   (lib/ease.ts, EasedNumber) every few seconds, and nothing on the desk
+   blinks, flashes or loops. Every transition or animation here is 300 ms or
+   longer, eased, and finite (web/src/lib/calm.test.ts enforces it). */
+
+/* Busy or loading text: fades in once, then stays still. */
+@keyframes calm-fade-in {
+  from {
+    opacity: 0.35;
+  }
+  to {
+    opacity: 1;
+  }
+}
+.busy-label {
+  animation: calm-fade-in 600ms var(--ease-calm) both;
+}
+/* Skeleton bars (state.tsx): a still placeholder that fades in once. */
+.skeleton-bar {
+  animation: calm-fade-in 600ms var(--ease-calm) both;
+}
+
+/* Reduced motion: no animation or transition anywhere. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* ── Tradespace additions ─────────────────────────────────────────────
+   Small classes the desk needs that hypertrade has no component for. Looks
+   come from the contract tokens only, so every theme carries them. */
+
+/* A form field: label over its control. */
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.field > input,
+.field > select {
+  width: 100%;
+  min-width: 0;
+}
+.field-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 10px;
+}
+.badge {
+  white-space: nowrap;
+}
+
+/* ── Comfortable reading (tradespace) ─────────────────────────────────
+   hypertrade's themes are tuned for a dense terminal. The desk is read, not
+   scanned, so every theme here gets a larger type scale and looser density.
+   One block for all themes: it comes last and matches :root[data-theme], so
+   it outranks each theme's own scale and density without editing the ported
+   theme files. Spacing utilities are rem-based, so the root size loosens
+   them all at once. */
+html {
+  font-size: 18px;
+}
+:root[data-theme] {
+  --base-font-size: 16px;
+  --text-2xs: 13px;
+  --text-xs: 14px;
+  --text-sm: 15px;
+  --text-md: 16px;
+  --text-base: 17px;
+  --text-lg: 21px;
+  --text-xl: 28px;
+
+  --gutter: 18px;
+  --panel-pad: 18px;
+  --cell-x: 12px;
+  --cell-y: 8px;
+  --row-h: 42px;
+  --control-sm: 32px;
+  --control-md: 38px;
+  --control-lg: 46px;
+  --tap-min: 32px;
+  --subnav-h: 64px;
+}
+@media (pointer: coarse) {
+  :root[data-theme] {
+    --cell-y: 10px;
+    --row-h: 46px;
+    --control-sm: 38px;
+    --control-md: 44px;
+    --control-lg: 48px;
+    --tap-min: 44px;
+  }
+}
+:root[data-theme] body {
+  line-height: 1.55;
+}
+:root[data-theme] .label {
+  font-size: 14px;
+}
+:root[data-theme] .panel-header {
+  padding: 12px 18px;
+  min-height: 48px;
+}
+:root[data-theme] .panel-title {
+  font-size: 16px;
+  line-height: 1.3;
+}
+:root[data-theme] .btn {
+  font-size: 15px;
+  padding-left: 16px;
+  padding-right: 16px;
+}
+:root[data-theme] .badge {
+  font-size: 13px;
+  line-height: 18px;
+  padding: 2px 8px;
+}
+:root[data-theme] .seg-item {
+  font-size: 14px;
+  padding: 0 12px;
+}
+:root[data-theme] .dt {
+  font-size: 16px;
+}
+:root[data-theme] .dt th {
+  font-size: 13px;
+  line-height: 18px;
+  padding-top: 10px;
+  padding-bottom: 10px;
+}
+:root[data-theme] .dt td {
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+:root[data-theme] input,
+:root[data-theme] select,
+:root[data-theme] textarea {
+  font-size: 16px;
+  padding: 8px 12px;
+}
+:root[data-theme] .src-tag {
+  font-size: 12px;
+  padding: 2px 6px;
+}
+:root[data-theme] .metric {
+  gap: 6px;
+}
+:root[data-theme] .app-nav-link {
+  font-size: 15px;
+}
+:root[data-theme] .app-tab span:last-child {
+  font-size: 12px;
+}
+
+/* Long text documents (thesis, journal tail): wrapped, scrolling inside the panel. */
+pre.doc {
+  margin: 0;
+  padding: var(--panel-pad);
+  max-height: 20rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  color: var(--color-text-muted);
+}
