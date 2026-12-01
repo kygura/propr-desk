@@ -61,8 +61,8 @@ is refused if the asset has an open position, then leave it) and re-place at the
 
 News: you have web_search only when a big price move woke you: then search what caused the move before acting.
 
-Leverage: choose it per trade with open_bracket's leverage (default: the highest whose stop passes the liquidation buffer); lower it when you want more room between stop and liquidation; size by stop distance either way.
-It changes only while the asset has no position or working orders (get_state lists the real leverage per asset in LEV lines). Size each trade by stop distance, not by leverage: quantity = the dollars you accept losing / |entry - stop|, then make sure it fits the margin cap (total initial margin
+Leverage is a conviction tool: choose it per trade with open_bracket's leverage (default: the highest whose stop passes the liquidation buffer), raise it on an open winner or a high-conviction setup, lower it to give the stop room; size by stop distance either way.
+set_leverage changes it up or down at any time (on resting entries it cancels and re-places them in one step); the code enforces only the liquidation buffer (get_state shows each asset's leverage in LEV lines). Size each trade by stop distance, not by leverage: quantity = the dollars you accept losing / |entry - stop|, then make sure it fits the margin cap (total initial margin
 incl. the new order under ${MAX_MARGIN_FRAC * 100}% of balance). An isolated position is liquidated about half of entry/leverage away from entry, and open_bracket rejects a stop farther than ${STOP_LIQ_SHARE * 100}% of that distance.
 
 <playbook>

@@ -10,7 +10,7 @@ import { entryGuardError, looserStopError, tightestStop } from "./guards.js";
 import { ASSETS } from "./assets.js";
 import { queueNotify, type OrderEvent } from "./notify.js";
 import * as propr from "./propr.js";
-import { asset, bracketError, bracketSchema, cancelSchema, capError, closeSchema, exposureUsd, leverageGuardError, leverageSchema, moveStopSchema, qtyError, reduceSchema, triggerError } from "./schema.js";
+import { asset, bracketError, bracketSchema, cancelSchema, capError, closeSchema, exposureUsd, leverageChangeError, leverageGuardError, leverageSchema, moveStopSchema, qtyError, reduceSchema, triggerError } from "./schema.js";
 export { bracketError, bracketSchema, cancelSchema, closeSchema, moveStopSchema, qtyError, reduceSchema, triggerError };
 
 const COOKIE = "session"; // sent as __Host-session (Secure, Path=/, no Domain)
@@ -302,20 +302,31 @@ app.get("/leverage", async (c) =>
   }))),
 );
 
-// Propr's docs do not say what a leverage change does to a live position, and a resting entry would fill at the new leverage:
-// reject while the asset has a position or any working order.
+// Leverage can be changed up or down at any time, also under a position or working orders (Propr decides, and refuses while orders rest: 13307). Our one guard: every stop on the asset (open positions and resting
+// entries) must stay inside the liquidation buffer at the new leverage. A lower leverage needs more margin: if Propr refuses, its error reaches the caller as it is.
 app.put("/leverage", async (c) => {
   const a = await parse(leverageSchema, c);
-  if ((await propr.getPositions()).some((p) => p.asset === a.asset)) {
-    return c.json({ error: `${a.asset} has an open position: close it before changing leverage` }, 409);
-  }
-  if ((await propr.getWorkingOrders()).some((o) => o.asset === a.asset)) {
-    return c.json({ error: `${a.asset} has working orders: cancel them before changing leverage` }, 409);
-  }
+  const [positions, working] = await Promise.all([propr.getPositions(), propr.getWorkingOrders()]);
+  const bad = leverageChangeError(a.asset, a.leverage, positions, working);
+  if (bad) return c.json({ error: bad }, 409);
   const before = await propr.getMarginConfig(a.asset);
-  const response = await propr.setMarginConfig(before.configId, a.asset, a.leverage);
+  let response;
+  try {
+    response = await propr.setMarginConfig(before.configId, a.asset, a.leverage);
+  } catch (e) {
+    const msg = String((e as Error).message);
+    if (/13307|margin_config_has_open_orders/.test(msg)) {
+      return c.json({ error: `${ASSETS[a.asset].label} has working orders: Propr changes leverage only while no order rests on the asset (cancelling an entry also cancels its stop and take-profit legs). Cancel them first, or let the agent's set_leverage cancel and re-place its entries. Propr said: ${msg}` }, 409);
+    }
+    throw e;
+  }
+  // what Propr reports now: the leverage and each position's liquidation price
+  const [after, now] = await Promise.all([propr.getMarginConfig(a.asset).catch(() => null), propr.getPositions().catch(() => null)]);
   return finish(c, {
     action: "leverage", note: a.note, request: a,
     summary: `LEVERAGE ${a.asset} ${before.leverage}x ${before.marginMode} -> ${a.leverage}x isolated${withNote(a)}`,
-  }, response, null);
+  }, response, null, {
+    ...(after && { leverage: after.leverage, marginMode: after.marginMode }),
+    ...(now && { positions: now.filter((p: any) => p.asset === a.asset).map((p: any) => ({ positionId: p.positionId, positionSide: p.positionSide, quantity: p.quantity, entryPrice: p.entryPrice, liquidationPrice: p.liquidationPrice ?? null })) }),
+  });
 });

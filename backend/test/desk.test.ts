@@ -557,14 +557,69 @@ describe("leverage", () => {
     expect(proprCalls().length).toBe(0);
   });
 
-  test("PUT is refused with 409 while the asset has an open position, but not for the other asset", async () => {
-    positions = [{ positionId: "p1", asset: "xyz:SP500", positionSide: "long", quantity: "1" }];
+  const stopLeg = (over: object = {}) => ({ orderId: "sl", asset: "xyz:SP500", type: "stop_market", side: "buy", positionSide: "long", status: "open", reduceOnly: true, triggerPrice: "7506.5", orderGroupId: "g1", ...over });
+  const shortEntry = (over: object = {}) => ({ orderId: "en", asset: "xyz:SP500", type: "limit", side: "sell", positionSide: "short", status: "open", price: "7424.9", quantity: "66", orderGroupId: "g1", ...over });
+  const shortPos = { positionId: "p1", asset: "xyz:SP500", positionSide: "short", quantity: "10", entryPrice: "7424.9", liquidationPrice: "7517.7" };
+
+  test("PUT changes leverage under an open position and working orders (no 409), and returns what Propr reports", async () => {
+    positions = [shortPos];
+    working = [stopLeg({ orderGroupId: null, triggerPrice: "7480" }), { orderId: "x", asset: "xyz:SP500", type: "limit", status: "open" }];
     const cookie = await login();
-    const res = await put(cookie, { asset: "xyz:SP500", leverage: 20 });
-    expect(res.status).toBe(409);
-    expect((await res.json() as any).error).toContain("open position");
-    expect(margin("PUT")).toEqual([]);
+    const res = await put(cookie, { asset: "xyz:SP500", leverage: 30 }); // 7480 is 55 from the entry; 30x allows 98
+    expect(res.status).toBe(200);
+    const j = (await res.json()) as any;
+    expect(margin("PUT")).toHaveLength(1);
+    expect(j.leverage).toBe(40); // re-read from Propr (the mock does not move it)
+    expect(j.positions).toEqual([{ positionId: "p1", positionSide: "short", quantity: "10", entryPrice: "7424.9", liquidationPrice: "7517.7" }]);
     expect((await put(cookie, { asset: "xyz:XYZ100", leverage: 20 })).status).toBe(200);
+  });
+
+  test("PUT is refused with 409 when a position's stop would leave the liquidation buffer, naming the stop and the highest leverage that works", async () => {
+    positions = [shortPos];
+    working = [stopLeg({ orderGroupId: null })]; // stop 7506.5, 81.6 from the entry: 36x is the most it allows
+    const cookie = await login();
+    const res = await put(cookie, { asset: "xyz:SP500", leverage: 40 });
+    expect(res.status).toBe(409);
+    const msg = ((await res.json()) as any).error as string;
+    expect(msg).toContain("stop 7506.5 of the open short position");
+    expect(msg).toContain("highest leverage that keeps every stop inside it is 36x");
+    expect(margin("PUT")).toEqual([]);
+    expect((await put(cookie, { asset: "xyz:SP500", leverage: 36 })).status).toBe(200);
+  });
+
+  test("PUT checks a resting entry bracket against its limit price and its own stop leg", async () => {
+    working = [shortEntry(), stopLeg()];
+    const cookie = await login();
+    const res = await put(cookie, { asset: "xyz:SP500", leverage: 37 });
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as any).error).toContain("the resting short entry at 7424.9");
+    expect((await put(cookie, { asset: "xyz:SP500", leverage: 20 })).status).toBe(200); // lowering is always inside the buffer
+    expect(margin("PUT")).toHaveLength(1);
+  });
+
+  test("Propr's 13307 (orders rest on the asset) becomes a clear 409 that keeps Propr's words", async () => {
+    working = [shortEntry(), stopLeg()];
+    const f = globalThis.fetch;
+    globalThis.fetch = (async (url: any, init: any) => init?.method === "PUT" && String(url).includes("/margin-config/")
+      ? Response.json({ code: 13307, message: "margin_config_has_open_orders" }, { status: 400 })
+      : f(url, init)) as typeof fetch;
+    const res = await put(await login(), { asset: "xyz:SP500", leverage: 20 });
+    expect(res.status).toBe(409);
+    const msg = ((await res.json()) as any).error as string;
+    expect(msg).toContain("SP500 has working orders");
+    expect(msg).toContain("13307");
+    expect(msg).toContain("cancelling an entry also cancels its stop and take-profit legs");
+  });
+
+  test("an asset with no stop to check changes freely, and a Propr margin refusal for a lower leverage is passed on verbatim", async () => {
+    positions = [shortPos]; // no stop at all
+    const f = globalThis.fetch;
+    globalThis.fetch = (async (url: any, init: any) => init?.method === "PUT" && String(url).includes("/margin-config/")
+      ? Response.json({ code: "INSUFFICIENT_MARGIN", message: "Not enough margin for 5x on the open position" }, { status: 400 })
+      : f(url, init)) as typeof fetch;
+    const res = await put(await login(), { asset: "xyz:SP500", leverage: 5 });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as any).error).toContain("INSUFFICIENT_MARGIN Not enough margin for 5x on the open position");
   });
 
   test("GET: one asset failing does not hide the other", async () => {
@@ -576,16 +631,6 @@ describe("leverage", () => {
     expect(sp.asset).toBe("xyz:SP500");
     expect(sp.error).toContain("500");
     expect(nq).toEqual({ asset: "xyz:XYZ100", leverage: 25, marginMode: "isolated", max: MAX_LEVERAGE, proprLimit: 5 });
-  });
-
-  test("PUT is refused with 409 while the asset has a working order", async () => {
-    working = [{ orderId: "o1", asset: "xyz:SP500", type: "limit", status: "open" }];
-    const cookie = await login();
-    const res = await put(cookie, { asset: "xyz:SP500", leverage: 20 });
-    expect(res.status).toBe(409);
-    expect((await res.json() as any).error).toContain("working orders");
-    expect(margin("PUT")).toEqual([]);
-    expect((await put(cookie, { asset: "xyz:XYZ100", leverage: 20 })).status).toBe(200);
   });
 
   test("PUT needs a session", async () => {

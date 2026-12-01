@@ -105,21 +105,108 @@ describe("the agent chooses each trade's leverage", () => {
     await expect(tool(fakeClient(), false, "open_bracket")({ ...long, stop: 4000, take_profit: 9000 })).rejects.toThrow("no leverage from 1x to 40x");
     expect(sent).toEqual([]);
   });
-  test("an asset with working orders keeps its leverage if the stop passes at it, and is refused if not", async () => {
-    const entry = { orderId: "e1", asset: "xyz:SP500", type: "limit", side: "buy", positionSide: "long", status: "open", quantity: "1", price: "6000", reduceOnly: false };
-    const busy = { ...state(), orders: [entry] };
-    await tool(fakeClient(busy, at(10)), false, "open_bracket")({ ...long, stop: 6900 }); // wants 28x, has 10x, the stop passes at 10x
-    expect(setLevs()).toEqual([]);
-    expect(sent.map((x) => x.tool)).toEqual(["bracket"]);
-    sent.length = 0;
-    await expect(tool(fakeClient(busy, at(40)), false, "open_bracket")({ ...long, stop: 6900 })).rejects.toThrow("has a position or working orders, so its leverage stays 40x");
+  /** A desk that behaves like Propr: leverage changes only while no order rests on the asset, and cancelling an entry takes its legs with it. */
+  const world = (o: { orders?: any[]; positions?: any[]; fillOnCancel?: boolean; failSet?: boolean } = {}) => {
+    const lv = levs().map((x) => ({ ...x })), st = { ...state(), orders: [...(o.orders ?? [])], positions: [...(o.positions ?? [])] };
+    const client = {
+      state: async () => ({ ...st, orders: [...st.orders], positions: [...st.positions] }),
+      leverage: async () => lv,
+      cancel: async (a: any) => {
+        sent.push({ tool: "cancel", args: a });
+        const gone = st.orders.find((x) => x.orderId === a.orderId);
+        if (!gone) throw new Error("order_status_invalid");
+        st.orders = st.orders.filter((x) => x.orderId !== a.orderId && !(gone.type === "limit" && x.reduceOnly === true && x.orderGroupId === gone.orderGroupId));
+        if (o.fillOnCancel) st.positions = [{ positionId: "p9", asset: gone.asset, positionSide: "short", quantity: "5", entryPrice: "7424.9", unrealizedPnl: "0" }];
+        return { ok: true as const, orderIds: [], notify: "queued" as const };
+      },
+      setLeverage: async (a: any) => {
+        sent.push({ tool: "setLeverage", args: a });
+        if (o.failSet) throw new Error("HTTP 500 boom");
+        if (st.orders.some((x) => x.asset === a.asset)) throw new Error("margin_config_has_open_orders 13307");
+        lv.find((x) => x.asset === a.asset)!.leverage = a.leverage;
+        return { ok: true as const, orderIds: [], notify: "queued" as const };
+      },
+      bracket: async (a: any) => { sent.push({ tool: "bracket", args: a }); return { ok: true as const, orderIds: ["n1"], notify: "queued" as const }; },
+    } as unknown as DeskClient;
+    return { client, st, lv };
+  };
+  const leg = (id: string, type: string, trig: string) => ({ orderId: id, asset: "xyz:SP500", type, side: "buy", positionSide: "long", status: "open", quantity: "66.435", triggerPrice: trig, reduceOnly: true, orderGroupId: "g1" }); // Propr labels a short's exit legs "long"
+  const shortBracket = () => [
+    { orderId: "e1", asset: "xyz:SP500", type: "limit", side: "sell", positionSide: "short", status: "open", quantity: "66.435", price: "7424.9", reduceOnly: false, orderGroupId: "g1" },
+    leg("s1", "stop_market", "7506.5"), leg("t1", "take_profit_market", "6900"),
+  ];
+  const setLev = (w: ReturnType<typeof world>, dry = false, paused = false) => tool(w.client, dry, "set_leverage", paused);
+
+  test("set_leverage under resting entries is one sequence: cancel, verify clear, set, verify, re-place identically with the upkeep flag", async () => {
+    const w = world({ orders: shortBracket() });
+    const out = await setLev(w)({ asset: "xyz:SP500", leverage: 32, reason: "more room" });
+    expect(sent.map((x) => x.tool === "setLeverage" ? `lev ${x.args.leverage}` : x.tool === "cancel" ? `cancel ${x.args.orderId}` : x.tool)).toEqual(["cancel e1", "cancel s1", "cancel t1", "lev 32", "bracket"]); // the legs were already gone: tolerated
+    expect(sent.at(-1)!.args).toMatchObject({ asset: "xyz:SP500", side: "short", quantity: 66.435, entryPrice: 7424.9, stop: 7506.5, takeProfit: 6900, upkeep: true });
+    expect(w.lv.find((x) => x.asset === "xyz:SP500")!.leverage).toBe(32);
+    expect(out).toContain("40x -> 32x");
+    expect(journal.some((l) => l.includes("RELEVER SP500: re-placed short 66.435 @ 7424.9"))).toBe(true);
+  });
+  test("set_leverage checks the liquidation buffer first: a higher leverage that would put a stop outside it is refused with the highest that works, nothing cancelled", async () => {
+    const w = world({ orders: shortBracket() });
+    w.lv.find((x) => x.asset === "xyz:SP500")!.leverage = 32;
+    await expect(setLev(w)({ asset: "xyz:SP500", leverage: 40, reason: "t" })).rejects.toThrow("the highest leverage that keeps every stop inside it is 36x");
+    expect(sent).toEqual([]);
+    await setLev(w)({ asset: "xyz:SP500", leverage: 36, reason: "t" }); // exactly the highest that passes
+    expect(sent.some((x) => x.tool === "setLeverage" && x.args.leverage === 36)).toBe(true);
+  });
+  test("set_leverage with resting entries AND a position or other orders is refused before anything is cancelled", async () => {
+    const pos = { positionId: "p", asset: "xyz:SP500", positionSide: "long" as const, quantity: "1", entryPrice: "7000", unrealizedPnl: "0" };
+    await expect(setLev(world({ orders: shortBracket(), positions: [pos] }))({ asset: "xyz:SP500", leverage: 30, reason: "t" })).rejects.toThrow("resting entries and also a position or other orders");
+    const other = { orderId: "x", asset: "xyz:SP500", type: "limit", side: "buy", positionSide: "long", status: "open", quantity: "1", price: "6000", reduceOnly: false };
+    await expect(setLev(world({ orders: [...shortBracket(), other] }))({ asset: "xyz:SP500", leverage: 30, reason: "t" })).rejects.toThrow("resting entries and also");
     expect(sent).toEqual([]);
   });
-  test("leverage is never changed under an open position", async () => {
-    const pos = { positionId: "p", asset: "xyz:SP500", positionSide: "long" as const, quantity: "1", entryPrice: "6900", unrealizedPnl: "0" };
-    await expect(tool(fakeClient({ ...state(), positions: [pos] }, at(40)), false, "open_bracket")({ ...long, stop: 6900 })).rejects.toThrow("leverage stays 40x");
-    await tool(fakeClient({ ...state(), positions: [pos] }, at(20)), false, "open_bracket")({ ...long, stop: 6900, leverage: 30 }); // passes at the 20x it has
-    expect(setLevs()).toEqual([]);
+  test("a fill while cancelling aborts the sequence: legs kept, leverage untouched, the model told", async () => {
+    const w = world({ orders: shortBracket(), fillOnCancel: true });
+    await expect(setLev(w)({ asset: "xyz:SP500", leverage: 30, reason: "t" })).rejects.toThrow("legs were kept and leverage is unchanged");
+    expect(sent.map((x) => x.tool)).toEqual(["cancel"]);
+    expect(journal.some((l) => l.startsWith("RELEVER ABORTED"))).toBe(true);
+  });
+  test("a failure after the cancel names the exact brackets so they can be re-placed", async () => {
+    const w = world({ orders: shortBracket(), failSet: true });
+    await expect(setLev(w)({ asset: "xyz:SP500", leverage: 30, reason: "t" })).rejects.toThrow("short 66.435 @ 7424.9 SL 7506.5 TP 6900");
+    expect(journal.some((l) => l.startsWith("RELEVER FAILED"))).toBe(true);
+  });
+  test("with no resting entries it is a plain change; under a position Propr decides and its answer is passed on", async () => {
+    const clear = world();
+    await setLev(clear)({ asset: "xyz:SP500", leverage: 20, reason: "t" });
+    expect(sent.map((x) => x.tool)).toEqual(["setLeverage"]);
+    sent.length = 0;
+    const pos = { positionId: "p", asset: "xyz:SP500", positionSide: "long" as const, quantity: "1", entryPrice: "7000", unrealizedPnl: "0" };
+    const held = world({ positions: [pos], orders: [{ ...leg("ps", "stop_market", "6950"), side: "sell", orderGroupId: null }] });
+    await expect(setLev(held)({ asset: "xyz:SP500", leverage: 20, reason: "t" })).rejects.toThrow("13307"); // Propr's own words
+    expect(sent.map((x) => x.tool)).toEqual(["setLeverage"]); // attempted: nothing was cancelled
+    const noOrders = world({ positions: [pos] });
+    await setLev(noOrders)({ asset: "xyz:SP500", leverage: 20, reason: "t" }); // raising or lowering under a position is allowed when Propr accepts it
+    sent.length = 0;
+    expect(await setLev(world())({ asset: "xyz:SP500", leverage: 40, reason: "t" })).toContain("already at 40x");
+  });
+  test("a position's stop is covered by the same buffer check", async () => {
+    const pos = { positionId: "p", asset: "xyz:SP500", positionSide: "long" as const, quantity: "1", entryPrice: "7000", unrealizedPnl: "0" };
+    const w = world({ positions: [pos], orders: [{ ...leg("ps", "stop_market", "6900"), side: "sell", orderGroupId: null }] }); // 100 from the entry: 28x at most
+    w.lv.find((x) => x.asset === "xyz:SP500")!.leverage = 20;
+    await expect(setLev(w)({ asset: "xyz:SP500", leverage: 35, reason: "t" })).rejects.toThrow("stop 6900 of the open long position");
+    expect(sent).toEqual([]);
+  });
+  test("set_leverage in dry run or paused sends nothing", async () => {
+    await setLev(world({ orders: shortBracket() }), true)({ asset: "xyz:SP500", leverage: 30, reason: "t" });
+    await setLev(world({ orders: shortBracket() }), false, true)({ asset: "xyz:SP500", leverage: 30, reason: "t" });
+    await setLev(world(), true)({ asset: "xyz:SP500", leverage: 30, reason: "t" });
+    expect(sent).toEqual([]);
+  });
+  test("open_bracket on an asset with resting entries and a different leverage: they are re-placed at the new leverage first, then the new bracket goes in", async () => {
+    const w = world({ orders: shortBracket() });
+    // a long limit below the mid with a close stop: the best leverage is the asset's 40x; the resting short's stop passes only up to 36x, so the default is 36x
+    await tool(w.client, false, "open_bracket")({ ...bracket, stop: 6990, take_profit: 7200, entry_price: 6995, reason: "t" });
+    expect(sent.map((x) => x.tool === "setLeverage" ? `lev ${x.args.leverage}` : x.tool)).toEqual(["cancel", "cancel", "cancel", "lev 36", "bracket", "bracket"]);
+    expect(sent[4]!.args).toMatchObject({ side: "short", upkeep: true, entryPrice: 7424.9 }); // the old one, identical
+    expect(sent[5]!.args).toMatchObject({ side: "long", entryPrice: 6995 }); // the new one
+    expect(sent[5]!.args.upkeep).toBeUndefined();
   });
   test("dry run and pause do not change the leverage; the journal line names the leverage used", async () => {
     await tool(fakeClient(state(), at(5)), true, "open_bracket")(long);
@@ -259,9 +346,9 @@ describe("five markets", () => {
     const run = tool(fakeClient(), false, "set_leverage");
     await expect(run({ asset: "xyz:CL", leverage: 11, reason: "t" })).rejects.toThrow("1 to 10 for WTI");
     await expect(run({ asset: "xyz:GOLD", leverage: 21, reason: "t" })).rejects.toThrow("1 to 20 for GOLD");
-    await run({ asset: "xyz:GOLD", leverage: 20, reason: "t" });
-    await run({ asset: "xyz:SP500", leverage: 40, reason: "t" });
-    expect(sent.map((s) => [s.args.asset, s.args.leverage])).toEqual([["xyz:GOLD", 20], ["xyz:SP500", 40]]);
+    await run({ asset: "xyz:GOLD", leverage: 15, reason: "t" });
+    await run({ asset: "xyz:SP500", leverage: 30, reason: "t" });
+    expect(sent.map((s) => [s.args.asset, s.args.leverage])).toEqual([["xyz:GOLD", 15], ["xyz:SP500", 30]]);
   });
 });
 
@@ -274,8 +361,6 @@ describe("per-market leverage and position caps", () => {
   };
   test("leverage above the market's maximum is refused", async () => {
     await expect(run(fakeClient(state(), withLev(25)))({ ...gold, leverage: 25 })).rejects.toThrow("1 to 20 for GOLD"); // asked for 25x
-    const resting = { orderId: "g1", asset: "xyz:GOLD", type: "limit", side: "buy", positionSide: "long", status: "open", quantity: "1", price: "3000", reduceOnly: false };
-    await expect(run(fakeClient({ ...state(), orders: [resting] }, withLev(25)))(gold)).rejects.toThrow("above its 20x maximum"); // a busy asset the desk runs above the maximum: leverage cannot be changed, so refused
     expect(sent).toEqual([]);
   });
   test("the market cap counts open positions and resting entries together with the new order", async () => {

@@ -41,6 +41,48 @@ export function liquidationStopError(side: "long" | "short", entry: number, stop
     : `stop ${stop} is too close to the estimated liquidation price ${liq.toFixed(2)} at ${leverage}x (stop must be ${side === "long" ? "above" : "below"} ${limit.toFixed(2)}); use a tighter stop or less leverage`;
 }
 
+type OrderLike = { orderId: string; asset: string; type: string; side: string; positionSide?: string; price?: string; triggerPrice?: string; reduceOnly?: boolean; orderGroupId?: string | null; status?: string };
+type PositionLike = { asset: string; positionSide: "long" | "short"; entryPrice: string };
+export interface CoveredStop { what: string; side: "long" | "short"; entry: number; stop: number }
+
+/**
+ * The stops the liquidation buffer must hold on an asset: each open position (against its entry price, with its tightest working reduce-only stop) and each resting
+ * limit entry (against its limit price, with the stop leg of its order group). Positions and entries without a stop have nothing to check.
+ */
+export function coveredStops(asset: string, positions: PositionLike[], orders: OrderLike[]): CoveredStop[] {
+  const mine = orders.filter((o) => o.asset === asset), out: CoveredStop[] = [], legs = new Set<string>();
+  const isStop = (o: OrderLike) => o.reduceOnly === true && /stop/.test(o.type) && Number(o.triggerPrice) > 0;
+  for (const e of mine.filter((o) => o.reduceOnly !== true && o.type === "limit" && Number(o.price) > 0 && (o.positionSide === "long" || o.positionSide === "short"))) {
+    const group = mine.filter((x) => x.reduceOnly === true && (e.orderGroupId ? x.orderGroupId === e.orderGroupId : !x.orderGroupId && x.side !== e.side));
+    for (const g of group) legs.add(g.orderId);
+    const stop = group.find(isStop);
+    if (stop) out.push({ what: `the resting ${e.positionSide} entry at ${e.price}`, side: e.positionSide as "long" | "short", entry: Number(e.price), stop: Number(stop.triggerPrice) });
+  }
+  for (const p of positions.filter((x) => x.asset === asset)) {
+    const stops = mine.filter((o) => isStop(o) && !legs.has(o.orderId) && o.side === (p.positionSide === "long" ? "sell" : "buy")).map((o) => Number(o.triggerPrice));
+    if (stops.length) out.push({ what: `the open ${p.positionSide} position (entry ${p.entryPrice})`, side: p.positionSide, entry: Number(p.entryPrice), stop: p.positionSide === "long" ? Math.max(...stops) : Math.min(...stops) });
+  }
+  return out;
+}
+
+/** The highest whole leverage up to `cap` at which every covered stop on the asset is inside the liquidation buffer (null: none). */
+export function maxChangeLeverage(asset: string, positions: PositionLike[], orders: OrderLike[], cap: number): number | null {
+  const cov = coveredStops(asset, positions, orders);
+  for (let l = Math.floor(cap); l >= 1; l--) if (cov.every((c) => liquidationStopError(c.side, c.entry, c.stop, l) === null)) return l;
+  return null;
+}
+
+/**
+ * The one guard on changing an asset's leverage, up or down, at any time (also with a position or working orders): every stop on the asset must stay inside the
+ * liquidation buffer at the new leverage. Names the stop that fails and the highest leverage that works.
+ */
+export function leverageChangeError(asset: AssetId, leverage: number, positions: PositionLike[], orders: OrderLike[]): string | null {
+  const bad = coveredStops(asset, positions, orders).find((c) => liquidationStopError(c.side, c.entry, c.stop, leverage) !== null);
+  if (!bad) return null;
+  const ok = maxChangeLeverage(asset, positions, orders, ASSETS[asset].maxLeverage);
+  return `${ASSETS[asset].label} ${leverage}x would put the stop ${bad.stop} of ${bad.what} outside the liquidation buffer (${liquidationStopError(bad.side, bad.entry, bad.stop, leverage)}); ${ok === null ? "no leverage keeps every stop inside it: move the stop first" : `the highest leverage that keeps every stop inside it is ${ok}x`}`;
+}
+
 /**
  * Leverage rules for a new bracket, shared by the server and the agent so no client can skip them: isolated margin only (the liquidation
  * estimate holds only there), leverage within the market's tournament maximum, and the stop inside the liquidation buffer.

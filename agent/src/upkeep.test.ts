@@ -58,7 +58,7 @@ describe("planUpkeep", () => {
     const other = ord({ orderId: "x", type: "limit", price: "7000", positionSide: "long", side: "buy", orderGroupId: "g9", reduceOnly: false });
     // an unrelated order without legs is a bracket-less entry: left alone and the leverage change would be refused
     expect(planUpkeep({ positions: [], orders: [...spShort(), other] }, levs).skips[0]!.text).toContain("other orders");
-    expect(planUpkeep({ positions: [], orders: spShort() }, [{ ...lev(SP, 40, 40), marginMode: "cross" }])).toEqual({ entries: [], stops: [], skips: [] });
+    expect(planUpkeep({ positions: [], orders: spShort() }, [{ ...lev(SP, 40, 40), marginMode: "cross" }])).toEqual({ levers: [], entries: [], stops: [], skips: [] });
   });
   test("every entry on the asset goes to the lowest leverage any of them needs", () => {
     const second = spShort().map((o) => ({ ...o, orderId: o.orderId + "b", orderGroupId: "g1b", ...(o.type === "limit" ? { price: "7400" } : {}), ...(o.type === "stop_market" ? { triggerPrice: "7480" } : {}) }));
@@ -89,24 +89,31 @@ describe("liqLines (get_state)", () => {
 
 describe("the upkeep pass", () => {
   const fake = (o: { balance?: string; failBracket?: boolean; fillOnCancel?: boolean; cancelError?: (id: string) => Error | { failed: string } | null } = {}) => {
-    const calls: string[] = [], placed: any[] = [];
+    const calls: string[] = [], placed: any[] = [], myLevs = levs.map((l) => ({ ...l }));
     let orders = [...spShort(), ...nqShort()], positions: Position[] = [];
     const st = (): State => ({ account: { balance: o.balance ?? "50000", totalUnrealizedPnl: "0", availableBalance: "40000", totalInitialMargin: orders.some((x) => x.asset === NQ) ? "17257" : "0" }, positions, orders, mids: { [SP]: 7400, [NQ]: 27000 } });
     const client = {
       state: async () => (calls.push("state"), st()),
-      leverage: async () => (calls.push("leverage"), levs),
+      leverage: async () => (calls.push("leverage"), myLevs),
       cancel: async (a: any) => {
         calls.push(`cancel ${a.orderId}`);
         const e = o.cancelError?.(a.orderId);
         if (e instanceof Error) throw e;
-        orders = orders.filter((x) => x.orderId !== a.orderId);
+        const gone = orders.find((x) => x.orderId === a.orderId);
+        if (!gone) throw new Error("order_status_invalid"); // Propr dropped the leg with its entry
+        orders = orders.filter((x) => x.orderId !== a.orderId && !(gone.type === "limit" && x.reduceOnly === true && x.orderGroupId === gone.orderGroupId)); // cancelling an entry takes its legs with it
         if (o.fillOnCancel && a.orderId === "e1") positions = [{ positionId: "p9", asset: SP, positionSide: "short", quantity: "5", entryPrice: "7424.9", unrealizedPnl: "0" } as Position]; // filled just before the cancel landed
         return { ok: true as const, orderIds: [], notify: "queued" as const, ...(e ? { failed: [{ orderId: a.orderId, error: e.failed }] } : {}) };
       },
-      setLeverage: async (a: any) => (calls.push(`lev ${a.leverage}`), { ok: true as const, orderIds: [], notify: "queued" as const }),
+      setLeverage: async (a: any) => {
+        calls.push(`lev ${a.leverage}`);
+        if (orders.some((x) => x.asset === a.asset)) throw new Error("13307 margin_config_has_open_orders"); // Propr changes leverage only while no order rests on the asset
+        const l = myLevs.find((x) => x.asset === a.asset); if (l) l.leverage = a.leverage;
+        return { ok: true as const, orderIds: [], notify: "queued" as const };
+      },
       bracket: async (a: any) => { if (o.failBracket) throw new Error("rejected"); calls.push("bracket"); placed.push(a); return { ok: true as const, orderIds: ["new-e", "new-s", "new-t"], notify: "queued" as const }; },
     } as any;
-    return { calls, placed, client, cached: () => ({ positions: [], orders: [...spShort(), ...nqShort()] }) };
+    return { calls, placed, client, myLevs, cached: () => ({ positions: [], orders: [...spShort(), ...nqShort()] }) };
   };
   const mk = (f: ReturnType<typeof fake>, over: { dry?: boolean; paused?: boolean; t?: { now: number } } = {}) => {
     const journal: string[] = [], fails: string[] = [], moves: any[] = [];
@@ -204,15 +211,28 @@ describe("the upkeep pass", () => {
     await u.run(ok);
     expect(f.calls).toEqual(["leverage"]);
   });
-  test("an open position's loose stop is tightened through move_stop; leverage is never touched", async () => {
+  const posWorld = () => {
     const f = fake(), u = mk(f);
     const pos = { positionId: "p1", asset: SP, positionSide: "short", quantity: "10", entryPrice: "7424.9", unrealizedPnl: "0" } as Position;
     const orders = [ord({ orderId: "ps", type: "stop_market", side: "buy", triggerPrice: "7506.5", reduceOnly: true })];
     f.client.state = async () => ({ account: { balance: "50000", totalUnrealizedPnl: "0", availableBalance: "1", totalInitialMargin: "0" }, positions: [pos], orders, mids: { [SP]: 7400 } });
+    return { f, u, pos, orders };
+  };
+  test("an open position's loose stop: lowering the leverage is tried first; Propr refuses (13307 with its stop resting), so the stop is tightened through move_stop", async () => {
+    const { f, u, pos, orders } = posWorld();
+    f.client.setLeverage = async (a: any) => { f.calls.push(`lev ${a.leverage}`); throw new Error("13307 margin_config_has_open_orders"); };
     expect(await u.run({ positions: [pos], orders })).toBe(1);
+    expect(f.calls.filter((c) => /^lev \d/.test(c))).toEqual(["lev 36"]);
+    expect(u.journal.some((l) => l.includes("could not lower the leverage to 36x in place") && l.includes("13307"))).toBe(true);
     expect(u.moves[0]).toMatchObject({ position_id: "p1", asset: SP, position_side: "short", quantity: 10 });
     expect(u.moves[0].trigger_price).toBeLessThan(7506.5);
-    expect(f.calls.some((c) => /^lev \d/.test(c))).toBe(false);
+  });
+  test("if Propr accepts the lower leverage under the position, the stop stays where it is", async () => {
+    const { f, u, pos, orders } = posWorld();
+    f.client.setLeverage = async (a: any) => { f.calls.push(`lev ${a.leverage}`); f.myLevs.find((l) => l.asset === SP)!.leverage = a.leverage; return { ok: true as const, orderIds: [], notify: "queued" as const }; };
+    expect(await u.run({ positions: [pos], orders })).toBe(1);
+    expect(u.moves).toEqual([]);
+    expect(u.journal.some((l) => l.includes("lower the leverage to 36x in place") && l.includes("done, 40x -> 36x"))).toBe(true);
   });
   test("a breakeven plan on the cancelled entry moves to the new order", async () => {
     const f = fake(), journal: string[] = [];

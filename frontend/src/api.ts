@@ -14,6 +14,8 @@ export interface State {
 export interface MutationResult {
   ok: true; orderIds: string[]; notify: "queued";
   cancelled?: string[]; failed?: { orderId: string; error: string }[]; warning?: string;
+  /** A leverage change: what Propr reports afterwards, with each position's liquidation price. */
+  leverage?: number; marginMode?: string; positions?: { positionId: string; positionSide: string; quantity: string; entryPrice: string; liquidationPrice: string | null }[];
 }
 
 export class Unauthorized extends Error {}
