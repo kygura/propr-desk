@@ -122,7 +122,7 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
   const runner = anthropic.beta.messages.toolRunner(deciderParams({
     model: cfg.deciderModel, effort: cfg.deciderEffort, system: systemPrompt(cfg, playbook), user,
     tools: [
-      ...makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS, seed: state }).map((t) => betaZodTool({ name: t.name, description: t.description, inputSchema: t.inputSchema, run: t.run })),
+      ...makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS, seed: state, target: () => ctl.cfg.targetLeverage }).map((t) => betaZodTool({ name: t.name, description: t.description, inputSchema: t.inputSchema, run: t.run })),
       ...(bigMove ? [{ type: "web_search_20260209" as const, name: "web_search" as const, max_uses: 2 }] : []), // only a big move gets the live web; otherwise the news digest is enough
     ],
   }));

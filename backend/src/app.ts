@@ -8,7 +8,7 @@ import { agentRoutes } from "./agent.js";
 import { ASSETS } from "./assets.js";
 import { queueNotify, type OrderEvent } from "./notify.js";
 import * as propr from "./propr.js";
-import { asset, bracketError, bracketSchema, cancelSchema, closeSchema, leverageSchema, moveStopSchema, qtyError, reduceSchema, triggerError } from "./schema.js";
+import { asset, bracketError, bracketSchema, cancelSchema, capError, closeSchema, exposureUsd, leverageGuardError, leverageSchema, moveStopSchema, qtyError, reduceSchema, triggerError } from "./schema.js";
 export { bracketError, bracketSchema, cancelSchema, closeSchema, moveStopSchema, qtyError, reduceSchema, triggerError };
 
 const COOKIE = "session"; // sent as __Host-session (Secure, Path=/, no Domain)
@@ -162,9 +162,14 @@ app.post("/bracket", async (c) => {
   if (a.quantity * ref > maxNotional()) {
     return c.json({ error: `Notional ${Math.round(a.quantity * ref)} exceeds MAX_NOTIONAL ${maxNotional()}` }, 400);
   }
-  if (a.quantity * ref > ASSETS[a.asset].capNotional) {
-    return c.json({ error: `Notional ${Math.round(a.quantity * ref)} exceeds the ${ASSETS[a.asset].label} tournament cap ${ASSETS[a.asset].capNotional}` }, 400);
-  }
+  // The market's tournament cap and leverage rules need the account's own state; any failure to read it refuses the order.
+  const [margin, positions, working, mids] = await Promise.all([
+    propr.getMarginConfig(a.asset), propr.getPositions(), propr.getWorkingOrders(), propr.getMids().catch(() => ({}) as Record<string, number>),
+  ]);
+  const capErr = capError(a.asset, exposureUsd(a.asset, positions, working, mids), a.quantity * ref);
+  if (capErr) return c.json({ error: capErr }, 400);
+  const levErr = leverageGuardError({ asset: a.asset, side: a.side, ref, stop: a.stop, leverage: margin.leverage, marginMode: margin.marginMode });
+  if (levErr) return c.json({ error: levErr }, 400);
   const response = await propr.placeBracket(a, a.clientId);
   const entry = a.entryPrice ? `limit ${a.entryPrice}` : `market (~${ref})`;
   return finish(c, {

@@ -1,9 +1,9 @@
 import { appendFileSync, writeFileSync } from "node:fs";
 import { z } from "zod";
-import { ASSET_IDS, ASSET_LIST, ASSETS, isAsset, type AssetId } from "../../backend/src/assets.js";
+import { ASSET_IDS, ASSET_LIST, ASSETS, isAsset, targetFor, type AssetId } from "../../backend/src/assets.js";
 import { candleLines, fetchCandles } from "./context.js";
 import { MAX_LEVERAGE } from "../../backend/src/limits.js";
-import { bracketError, leverageError, liquidationStopError, qtyError, triggerError } from "../../backend/src/schema.js";
+import { bracketError, capError, exposureUsd, leverageError, leverageGuardError, qtyError, triggerError } from "../../backend/src/schema.js";
 import { leverageOk, type DeskClient, type LeverageEntry, type MutationResult, type State } from "../../client/src/index.js";
 
 export const MAX_MARGIN_FRAC = 0.8; // total initial margin incl. the new order must stay under this share of balance
@@ -16,6 +16,8 @@ export interface Ctx {
   paused: () => boolean; // same, and a paused agent never sends an order
   journal: (line: string) => void;
   thesisFile: string;
+  /** The operator's target leverage: a bracket is refused while an asset sits below min(target, its max). Unset = no such check. */
+  target?: () => number;
   /** A desk state fetched at the start of the tick: the first get_state reuses it (briefly, and never after a mutation). */
   seed?: State;
 }
@@ -61,7 +63,7 @@ const mid = (s: State, a: string): number => {
 const summary = (r: MutationResult) =>
   JSON.stringify({ ok: r.ok, orderIds: r.orderIds, cancelled: r.cancelled, failed: r.failed, warning: r.warning });
 
-export function makeTools({ client, dry, paused, journal, thesisFile, seed }: Ctx): ToolSpec[] {
+export function makeTools({ client, dry, paused, journal, thesisFile, seed, target }: Ctx): ToolSpec[] {
   const seededAt = Date.now();
   const takeSeed = () => { const s = seed && Date.now() - seededAt < SEED_MS ? seed : undefined; seed = undefined; return s; };
   // get_state shows leverage from a per-tick cache (makeTools runs per tick); open_bracket never trusts it and re-reads right before its guard.
@@ -131,18 +133,23 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed }: Ct
         const err = bracketError(a.side, px, a.stop, a.take_profit);
         if (err) throw new Error(err);
         const notional = a.quantity * px;
-        const cap = Math.min(MAX_ENTRY_NOTIONAL, ASSETS[a.asset as AssetId].capNotional); // our per-entry cap, or the tournament's cap for this market
-        if (notional > cap) throw new Error(`notional ${Math.round(notional)} exceeds cap ${cap}`);
+        if (notional > MAX_ENTRY_NOTIONAL) throw new Error(`notional ${Math.round(notional)} exceeds cap ${MAX_ENTRY_NOTIONAL}`);
+        const id = a.asset as AssetId;
+        const capErr = capError(id, exposureUsd(id, s.positions, s.orders, s.mids), notional); // the market's tournament cap covers everything already there
+        if (capErr) throw new Error(capErr);
         const cfg = (await client.leverage()).find((l) => l.asset === a.asset);
         if (!cfg || !leverageOk(cfg)) throw new Error(`no leverage known for ${a.asset}${cfg && !leverageOk(cfg) ? `: ${cfg.error}` : ""}`);
-        if (cfg.marginMode !== "isolated") throw new Error(`${a.asset} margin mode is ${cfg.marginMode}: the liquidation guard only holds for isolated margin`);
         const lev = cfg.leverage;
+        const want = target ? targetFor(id, target()) : 0;
+        if (lev < want && lev <= ASSETS[id].maxLeverage) {
+          throw new Error(`${ASSETS[id].label} leverage is ${lev}x, below its target ${want}x: call set_leverage first (needs no position or working orders on it)`);
+        }
+        const guard = leverageGuardError({ asset: id, side: a.side, ref: px, stop: a.stop, leverage: lev, marginMode: cfg.marginMode });
+        if (guard) throw new Error(guard);
         const margin = Number(s.account.totalInitialMargin) + notional / lev;
         if (margin > MAX_MARGIN_FRAC * Number(s.account.balance)) {
           throw new Error(`margin would be ${Math.round(margin)}, over ${MAX_MARGIN_FRAC * 100}% of balance (at ${lev}x leverage)`);
         }
-        const liq = liquidationStopError(a.side, px, a.stop, lev);
-        if (liq) throw new Error(liq);
         return mutate(
           `OPEN ${a.side} ${a.asset} qty=${a.quantity} entry=${a.entry_price ?? "MKT"} SL=${a.stop} TP=${a.take_profit} | ${a.reason}`,
           () => client.bracket({ asset: a.asset as AssetId, side: a.side, quantity: a.quantity, stop: a.stop, takeProfit: a.take_profit, entryPrice: a.entry_price, note: a.reason }),

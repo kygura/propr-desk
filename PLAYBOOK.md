@@ -2,6 +2,8 @@
 
 Account: urn:prp-account:KAdpEvoq2pka ($50K start). Ranking = realized P&L. Tools: get_state, get_candles, open_bracket, reduce_position, move_stop, close_position, cancel_order, update_thesis, write_journal.
 
+Markets (all five are tradable): SP500 and NASDAQ (xyz:XYZ100) up to 40x, GOLD 20x, WTI (xyz:CL) and BRENT (xyz:BRENTOIL) 10x. The levels below are only for the two indices; build GOLD and oil setups from candles and news.
+
 ## Thesis
 Bearish swing. Nov 12-20 selloff (SP500 7650->6888, NDX 28586->24926); current bounce is a retracement into
 the breakdown shelf / 61.8-78.6% fib. Sell the retest, target the swing low.

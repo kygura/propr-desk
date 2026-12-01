@@ -10,7 +10,7 @@ process.env.SESSION_SECRET = "s".repeat(32);
 import { app, bracketError, bracketSchema, qtyError, triggerError } from "../src/app";
 import { ASSET_IDS, ASSET_LIST, ASSETS, targetFor } from "../src/assets";
 import { MAX_LEVERAGE, parseProprLimit } from "../src/limits";
-import { leverageError, liquidationStopError } from "../src/schema";
+import { capError, exposureUsd, leverageError, leverageGuardError, liquidationStopError } from "../src/schema";
 import { notify, queueNotify } from "../src/notify";
 import { resetLimitsCache } from "../src/propr";
 import { deriveUlid, ulid } from "../src/ulid";
@@ -116,7 +116,7 @@ describe("bracket", () => {
   });
   test("short market bracket payload", async () => {
     const cookie = await login();
-    const res = await post("/bracket", cookie, { asset: "xyz:XYZ100", side: "short", quantity: 2, stop: 27500, takeProfit: 26000 });
+    const res = await post("/bracket", cookie, { asset: "xyz:XYZ100", side: "short", quantity: 2, stop: 27300, takeProfit: 26000 });
     expect(res.status).toBe(200);
     expect((await res.json() as any).notify).toBe("queued");
     const [c] = orderPosts();
@@ -130,7 +130,7 @@ describe("bracket", () => {
     ]);
     expect(o[0].price).toBeUndefined();
     expect(o[0].quantity).toBe("2");
-    expect(o[1].triggerPrice).toBe("27500");
+    expect(o[1].triggerPrice).toBe("27300");
     expect(o[2].triggerPrice).toBe("26000");
     for (const x of o) {
       expect(x).toMatchObject({ accountId: "urn:prp-account:TEST", exchange: "hyperliquid", productType: "perp", timeInForce: "GTC", asset: "xyz:XYZ100", base: "XYZ100", quote: "USDC" });
@@ -589,7 +589,10 @@ describe("tournament assets (one registry)", () => {
     expect(qtyError("xyz:CL", 1.005)).toBeNull();
     expect(qtyError("xyz:CL", 1.0005)).toContain("at most 3 decimals");
     expect(qtyError("xyz:GOLD", 0.0001)).toBeNull();
-    expect(qtyError("xyz:GOLD", 0.00001)).toContain("at most 4 decimals");
+    expect(qtyError("xyz:GOLD", 0.00015)).toContain("at most 4 decimals");
+    expect(qtyError("xyz:GOLD", 0.00001)).toContain("at least one size tick (0.0001)");
+    expect(qtyError("xyz:BRENTOIL", 0.004)).toContain("at least one size tick (0.01)");
+    expect(qtyError("xyz:SP500", 0)).not.toBeNull();
     expect(qtyError("xyz:SP500", 1.0001)).not.toBeNull();
   });
 
@@ -599,7 +602,7 @@ describe("tournament assets (one registry)", () => {
     for (const id of ASSET_IDS) {
       calls = []; place = okPlace;
       const m = mids[id]!;
-      const res = await post("/bracket", cookie, { asset: id, side: "long", quantity: 1, stop: m * 0.99, takeProfit: m * 1.02 });
+      const res = await post("/bracket", cookie, { asset: id, side: "long", quantity: 1, stop: m * 0.995, takeProfit: m * 1.02 });
       expect(res.status).toBe(200);
       expect(orderPosts()[0]!.body.orders.map((o: any) => o.asset)).toEqual([id, id, id]);
     }
@@ -616,7 +619,7 @@ describe("tournament assets (one registry)", () => {
     const cookie = await login();
     const over = await post("/bracket", cookie, { asset: "xyz:GOLD", side: "long", quantity: 200, stop: 3900, takeProfit: 4200 }); // 800k
     expect(over.status).toBe(400);
-    expect((await over.json() as any).error).toContain("GOLD tournament cap 770000");
+    expect((await over.json() as any).error).toContain("over the tournament cap 770000");
     expect((await post("/bracket", cookie, { asset: "xyz:GOLD", side: "long", quantity: 190, stop: 3900, takeProfit: 4200 })).status).toBe(200); // 760k
     expect((await post("/bracket", cookie, { asset: "xyz:BRENTOIL", side: "long", quantity: 10_700, stop: 60, takeProfit: 70 })).status).toBe(400); // 684.8k > BRENT's 680k
     expect((await post("/bracket", cookie, { asset: "xyz:BRENTOIL", side: "long", quantity: 10_600, stop: 60, takeProfit: 70 })).status).toBe(200); // 678.4k
@@ -649,5 +652,81 @@ describe("tournament assets (one registry)", () => {
   test("state carries a mid for every market", async () => {
     const res = await app.request("/api/state", { headers: { cookie: await login() } });
     expect(Object.keys((await res.json() as any).mids)).toEqual([...ASSET_IDS]);
+  });
+});
+
+describe("server-side bracket guards", () => {
+  const sp = { asset: "xyz:SP500", side: "long", quantity: 1, entryPrice: 7000, stop: 6950, takeProfit: 7100 };
+  /** Answer the margin-config GET of one asset differently. */
+  const withMargin = (asset: string, cfg: { leverage: string; marginMode?: string }) => {
+    const f = globalThis.fetch;
+    globalThis.fetch = (async (url: any, init: any) => String(url).endsWith(`/margin-config/${asset}`) && (init?.method ?? "GET") === "GET"
+      ? (calls.push({ url: String(url), method: "GET", headers: {}, body: undefined }), Response.json({ configId: "urn:prp-margin-config:X", asset, marginMode: "isolated", ...cfg }))
+      : f(url, init)) as typeof fetch;
+  };
+
+  test("leverage above the market's maximum is refused, cross margin is refused", async () => {
+    const cookie = await login();
+    withMargin("xyz:CL", { leverage: "11" });
+    const over = await post("/bracket", cookie, { asset: "xyz:CL", side: "long", quantity: 1, entryPrice: 60, stop: 59.8, takeProfit: 62 });
+    expect(over.status).toBe(400);
+    expect((await over.json() as any).error).toContain("WTI leverage is 11x, above its 10x maximum");
+    withMargin("xyz:SP500", { leverage: "20", marginMode: "cross" });
+    const cross = await post("/bracket", cookie, sp);
+    expect((await cross.json() as any).error).toContain("only isolated margin");
+    expect(orderPosts()).toEqual([]);
+  });
+
+  test("a stop too close to the liquidation price is refused for the web and TUI too", async () => {
+    const res = await post("/bracket", await login(), { ...sp, stop: 6900 }); // 40x: liquidation 1.25% away, stop limit 1%
+    expect(res.status).toBe(400);
+    expect((await res.json() as any).error).toContain("too close to the estimated liquidation price 6912.50");
+    expect(orderPosts()).toEqual([]);
+    expect((await post("/bracket", await login(), { ...sp, stop: 6935 })).status).toBe(200);
+  });
+
+  test("the guard follows the market's own leverage", async () => {
+    // GOLD at 1x (the mock's default) has 50% of room: a 5% stop is fine; at 20x it is not
+    const body = { asset: "xyz:GOLD", side: "long", quantity: 1, entryPrice: 4000, stop: 3800, takeProfit: 4200 };
+    expect((await post("/bracket", await login(), body)).status).toBe(200);
+    withMargin("xyz:GOLD", { leverage: "20" });
+    expect((await post("/bracket", await login(), body)).status).toBe(400);
+  });
+
+  test("the cap counts what is already open on the asset, and resting entries; reduce-only legs and other assets do not count", async () => {
+    const cookie = await login();
+    positions = [{ positionId: "p1", asset: "xyz:SP500", positionSide: "long", quantity: "140", entryPrice: "6900" }]; // 140 x mid 7000 = 980k
+    const over = await post("/bracket", cookie, { ...sp, quantity: 4 }); // + 28k
+    expect(over.status).toBe(400);
+    expect((await over.json() as any).error).toContain("over the tournament cap 1000000");
+    expect((await post("/bracket", cookie, { ...sp, quantity: 2 })).status).toBe(200); // 994k
+    positions = [];
+    working = [
+      { orderId: "e1", asset: "xyz:GOLD", type: "limit", status: "open", quantity: "150", price: "4000", reduceOnly: false }, // 600k resting
+      { orderId: "s1", asset: "xyz:GOLD", type: "stop_market", status: "open", quantity: "500", reduceOnly: true },
+      { orderId: "o2", asset: "xyz:SP500", type: "limit", status: "open", quantity: "500", price: "7000", reduceOnly: false },
+    ];
+    const gold = { asset: "xyz:GOLD", side: "long", quantity: 50, entryPrice: 4000, stop: 3900, takeProfit: 4200 }; // +200k = 800k
+    expect((await post("/bracket", cookie, gold)).status).toBe(400);
+    expect((await post("/bracket", cookie, { ...gold, quantity: 40 })).status).toBe(200); // 760k
+  });
+
+  test("exposure and cap helpers", () => {
+    const mids = { "xyz:SP500": 7000 };
+    expect(exposureUsd("xyz:SP500", [{ asset: "xyz:SP500", quantity: "2", entryPrice: "6000" }, { asset: "xyz:GOLD", quantity: "9", entryPrice: "4000" }], [
+      { asset: "xyz:SP500", type: "limit", quantity: "1", price: "7100" }, { asset: "xyz:SP500", type: "market", quantity: "1" },
+      { asset: "xyz:SP500", type: "stop_market", quantity: "5" }, { asset: "xyz:SP500", type: "limit", quantity: "5", reduceOnly: true },
+    ], mids)).toBe(14000 + 7100 + 7000);
+    expect(exposureUsd("xyz:SP500", [{ asset: "xyz:SP500", quantity: "1", entryPrice: "6000" }], [], {})).toBe(6000); // no mid: entry price
+    expect(capError("xyz:GOLD", 700_000, 70_000)).toBeNull();
+    expect(capError("xyz:GOLD", 700_000, 70_001)).toContain("over the tournament cap 770000");
+  });
+
+  test("leverageGuardError: isolated, within the maximum, stop inside the buffer", () => {
+    const ok = { asset: "xyz:GOLD" as const, side: "long" as const, ref: 4000, stop: 3925, leverage: 20, marginMode: "isolated" };
+    expect(leverageGuardError(ok)).toBeNull();
+    expect(leverageGuardError({ ...ok, marginMode: "cross" })).toContain("only isolated");
+    expect(leverageGuardError({ ...ok, leverage: 21 })).toContain("above its 20x maximum");
+    expect(leverageGuardError({ ...ok, stop: 3910 })).toContain("too close");
   });
 });

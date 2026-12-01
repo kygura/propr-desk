@@ -106,7 +106,7 @@ describe("leverage", () => {
   });
   test("only isolated margin is accepted", async () => {
     const cross = levs().map((l) => ({ ...l, marginMode: "cross" }));
-    await expect(tool(fakeClient(state(), cross), false, "open_bracket")(long)).rejects.toThrow("only holds for isolated");
+    await expect(tool(fakeClient(state(), cross), false, "open_bracket")(long)).rejects.toThrow("only isolated margin is allowed");
     expect(sent).toEqual([]);
   });
   test("an asset whose leverage could not be read is refused", async () => {
@@ -208,6 +208,40 @@ describe("five markets", () => {
     await run({ asset: "xyz:GOLD", leverage: 20, reason: "t" });
     await run({ asset: "xyz:SP500", leverage: 40, reason: "t" });
     expect(sent.map((s) => [s.args.asset, s.args.leverage])).toEqual([["xyz:GOLD", 20], ["xyz:SP500", 40]]);
+  });
+});
+
+describe("per-market leverage and position caps", () => {
+  const gold = { asset: "xyz:GOLD", side: "long", quantity: 1, stop: 3950, take_profit: 4200, reason: "t" }; // mid 4000
+  const withLev = (g: number) => levs().map((l) => (l.asset === "xyz:GOLD" ? { ...l, leverage: g } : l));
+  const run = (client: DeskClient, target?: number) => {
+    const t = makeTools({ client, dry: () => false, paused: () => false, journal: () => {}, thesisFile, target: target === undefined ? undefined : () => target }).find((x) => x.name === "open_bracket")!;
+    return (i: object) => t.run(i);
+  };
+  test("an asset at 1x is refused while the target is higher, and the model is told to call set_leverage", async () => {
+    await expect(run(fakeClient(state(), withLev(1)), 40)(gold)).rejects.toThrow("GOLD leverage is 1x, below its target 20x: call set_leverage first");
+    await expect(run(fakeClient(state(), withLev(19)), 40)(gold)).rejects.toThrow("below its target 20x");
+    expect(sent).toEqual([]);
+  });
+  test("the target is capped by the market's maximum, and met or exceeded leverage passes", async () => {
+    await run(fakeClient(state(), withLev(20)), 40)(gold); // target min(40, 20) = 20
+    await run(fakeClient(state(), withLev(10)), 10)(gold); // a lower target is the bar
+    await run(fakeClient(state(), withLev(20)), 10)(gold); // above target but within the max
+    expect(sent).toHaveLength(3);
+  });
+  test("leverage above the market's maximum is refused", async () => {
+    await expect(run(fakeClient(state(), withLev(25)), 10)(gold)).rejects.toThrow("GOLD leverage is 25x, above its 20x maximum");
+    expect(sent).toEqual([]);
+  });
+  test("the market cap counts open positions and resting entries together with the new order", async () => {
+    const pos = (qty: string) => ({ positionId: "p", asset: "xyz:SP500", positionSide: "long" as const, quantity: qty, entryPrice: "6900", unrealizedPnl: "0" });
+    const sp = { asset: "xyz:SP500", side: "long", quantity: 50, stop: 6950, take_profit: 7200, reason: "t" }; // 350k on its own
+    await expect(run(fakeClient({ ...state(), positions: [pos("100")] }))(sp)).rejects.toThrow("over the tournament cap 1000000"); // 700k + 350k
+    const entry = { orderId: "e1", asset: "xyz:SP500", type: "limit", side: "buy", positionSide: "long", status: "open", quantity: "100", price: "7000", reduceOnly: false };
+    await expect(run(fakeClient({ ...state(), orders: [entry] }))(sp)).rejects.toThrow("over the tournament cap");
+    await run(fakeClient({ ...state(), orders: [{ ...entry, reduceOnly: true }] }))(sp); // a reduce-only leg adds nothing
+    await run(fakeClient({ ...state(), positions: [pos("90")] }))({ ...sp, quantity: 50 }); // 630k + 350k = 980k fits
+    expect(sent).toHaveLength(2);
   });
 });
 

@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { AGGRESSIVENESS, CONFIG_BOUNDS, DECIDER_EFFORTS, DECIDER_MODELS, leverageError, liquidationPrice, MAX_LEVERAGE, STOP_LIQ_SHARE, TEXT_MAX } from "./limits.js";
-import { ASSET_IDS, ASSETS } from "./assets.js";
+import { ASSET_IDS, ASSETS, type AssetId } from "./assets.js";
 
 export const asset = z.enum(ASSET_IDS);
 const side = z.enum(["long", "short"]);
@@ -39,6 +39,39 @@ export function liquidationStopError(side: "long" | "short", entry: number, stop
     : `stop ${stop} is too close to the estimated liquidation price ${liq.toFixed(2)} at ${leverage}x (stop must be ${side === "long" ? "above" : "below"} ${limit.toFixed(2)}); use a tighter stop or less leverage`;
 }
 
+/**
+ * Leverage rules for a new bracket, shared by the server and the agent so no client can skip them: isolated margin only (the liquidation
+ * estimate holds only there), leverage within the market's tournament maximum, and the stop inside the liquidation buffer.
+ */
+export function leverageGuardError(a: { asset: AssetId; side: "long" | "short"; ref: number; stop: number; leverage: number; marginMode: string }): string | null {
+  const { label, maxLeverage } = ASSETS[a.asset];
+  if (a.marginMode !== "isolated") return `${label} margin mode is ${a.marginMode}: only isolated margin is allowed`;
+  if (a.leverage > maxLeverage) return `${label} leverage is ${a.leverage}x, above its ${maxLeverage}x maximum: lower it first`;
+  return liquidationStopError(a.side, a.ref, a.stop, a.leverage);
+}
+
+/** Notional (USD) already committed on `asset`: open positions at the mid (entry price without one) plus working entry orders. Reduce-only legs add nothing. */
+export function exposureUsd(
+  asset: AssetId,
+  positions: { asset: string; quantity: string; entryPrice: string }[],
+  orders: { asset: string; type: string; quantity: string; price?: string; reduceOnly?: boolean }[],
+  mids: Record<string, number | undefined>,
+): number {
+  const mid = mids[asset];
+  const held = positions.filter((p) => p.asset === asset).reduce((s, p) => s + (Number(p.quantity) || 0) * (mid && mid > 0 ? mid : Number(p.entryPrice) || 0), 0);
+  const resting = orders.filter((o) => o.asset === asset && o.reduceOnly !== true && (o.type === "limit" || o.type === "market"))
+    .reduce((s, o) => s + (Number(o.quantity) || 0) * (Number(o.price) || mid || 0), 0);
+  return held + resting;
+}
+
+/** The market's tournament cap covers the new order together with what is already there. */
+export function capError(asset: AssetId, existing: number, add: number): string | null {
+  const { label, capNotional } = ASSETS[asset];
+  return existing + add <= capNotional
+    ? null
+    : `${label} notional would be ${Math.round(existing + add)} (${Math.round(existing)} already open or resting + ${Math.round(add)} new), over the tournament cap ${capNotional}`;
+}
+
 /** Stop and take-profit must sit on opposite sides of the reference price, the right way round. */
 export function bracketError(s: "long" | "short", ref: number, stop: number, tp: number): string | null {
   const ok = s === "long" ? stop < ref && ref < tp : tp < ref && ref < stop;
@@ -60,6 +93,7 @@ export function triggerError(positionSide: "long" | "short", type: string, trigg
 /** Quantity must be a whole number of the asset's size ticks; reject rather than round. */
 export function qtyError(a: z.infer<typeof asset>, qty: number): string | null {
   const dec = ASSETS[a].szDecimals, d = 10 ** dec;
+  if (qty * d < 1 - 1e-6) return `quantity: ${a} needs at least one size tick (${(1 / d).toFixed(dec)})`;
   return Math.abs(qty * d - Math.round(qty * d)) < 1e-6 ? null : `quantity: ${a} allows at most ${dec} decimals`;
 }
 
