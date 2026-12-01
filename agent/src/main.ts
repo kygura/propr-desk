@@ -127,6 +127,9 @@ async function waitForWake(desk: DeskClient, last: Snap): Promise<string> {
 const health = { startedAt: new Date().toISOString(), lastTickAt: null as string | null, lastWake: null as string | null };
 if (process.env.PORT && !process.argv.includes("--once")) {
   Bun.serve({ port: Number(process.env.PORT), hostname: "0.0.0.0", fetch: () => Response.json({ ok: true, ...health }) });
+  // ponytail: self-ping through the public URL so the host sees traffic; drop if the host gets an always-on option
+  const self = process.env.PUBLIC_URL;
+  if (self) setInterval(() => fetch(self).catch(() => {}), 25_000);
 }
 
 async function main() {
