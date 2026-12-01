@@ -1,4 +1,5 @@
 import { get, put } from "@vercel/blob";
+import { AwsClient } from "aws4fetch";
 import { Hono } from "hono";
 import { UpstreamError } from "./propr.js";
 import { z } from "zod";
@@ -20,7 +21,26 @@ export const blobStore: Store = {
     await put(name, JSON.stringify(data), { access: "private", allowOverwrite: true, contentType: "application/json", cacheControlMaxAge: 60 });
   },
 };
-let store: Store = blobStore;
+/** The same two operations on an S3-compatible bucket (the Ample one): no per-operation quota, unlike Blob's 2K advanced ops a month that a 30s heartbeat burns in a day. */
+export function s3Store(env = process.env): Store | null {
+  const { STATE_S3_ENDPOINT: endpoint, STATE_S3_BUCKET: bucket, STATE_S3_ACCESS_KEY: accessKeyId, STATE_S3_SECRET_KEY: secretAccessKey } = env;
+  if (!endpoint || !bucket || !accessKeyId || !secretAccessKey) return null;
+  const aws = new AwsClient({ accessKeyId, secretAccessKey, service: "s3", region: "auto" });
+  const url = (name: string) => `${endpoint.replace(/\/$/, "")}/${bucket}/state/${name}`;
+  return {
+    async read(name) {
+      const r = await aws.fetch(url(name));
+      if (r.status === 404) return null;
+      if (!r.ok) throw new Error(`state read ${r.status}`);
+      return JSON.parse(await r.text());
+    },
+    async write(name, data) {
+      const r = await aws.fetch(url(name), { method: "PUT", body: JSON.stringify(data), headers: { "content-type": "application/json" } });
+      if (!r.ok) throw new Error(`state write ${r.status}`);
+    },
+  };
+}
+let store: Store = s3Store() ?? blobStore;
 export const setStore = (s: Store) => { store = s; };
 
 const CONFIG = "agent/config.json", LIVE = "agent/live.json", STATUS = "agent/status.json", TICKS = "agent/ticks.json";
