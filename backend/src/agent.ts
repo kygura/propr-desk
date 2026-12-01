@@ -80,6 +80,14 @@ export async function agentConfigOrFail(): Promise<AgentConfig> {
 }
 const ticksDoc = z.array(z.unknown()).transform((a) => a.flatMap((t) => { const p = tickSchema.safeParse(t); return p.success ? [p.data] : []; }));
 
+/** live.json is rewritten when its content changes or the stored copy is LIVE_REFRESH_MS old: a 30s heartbeat no longer means a write every 30s (bucket write quotas), and staleness (5 min) still shows. */
+export const LIVE_REFRESH_MS = 3 * 60_000;
+type LiveDoc = { receivedAt: string; at?: string; [k: string]: unknown };
+export function liveChanged(prev: LiveDoc | null, next: LiveDoc, now: number): boolean {
+  if (!prev || now - Date.parse(prev.receivedAt) >= LIVE_REFRESH_MS) return true;
+  const strip = ({ receivedAt: _r, at: _a, ...v }: LiveDoc) => JSON.stringify(v);
+  return strip(prev) !== strip(next);
+}
 export const isStale = (status: Pick<AgentStatus, "receivedAt"> | null, now = Date.now()) => !status || now - Date.parse(status.receivedAt) > STALE_MS;
 
 export const agentRoutes = new Hono();
@@ -132,7 +140,8 @@ agentRoutes.post("/heartbeat", async (c) => {
       await store.write(STATUS, { lastTick: tick, thesis: thesis ?? last?.thesis, journalTail: journalTail ?? last?.journalTail });
     }
   }
-  await store.write(LIVE, { receivedAt: now, at: rest.at, host: rest.host, version, ...(conflict && { conflict }), ...(budget && { budget }), ...(events && { events }), ...(sessions && { sessions }), ...(regime && { regime }), ...(degraded && { degraded }), ...(recentEntries && { recentEntries }) });
+  const live = { receivedAt: now, at: rest.at, host: rest.host, version, ...(conflict && { conflict }), ...(budget && { budget }), ...(events && { events }), ...(sessions && { sessions }), ...(regime && { regime }), ...(degraded && { degraded }), ...(recentEntries && { recentEntries }) };
+  if (liveChanged(prev.value, live, Date.parse(now)) || wake !== undefined) await store.write(LIVE, live);
   return c.json({ config, conflict: !!conflict });
 });
 

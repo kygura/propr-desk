@@ -36,3 +36,15 @@ test("the route refuses a missing or wrong token", async () => {
   const r = await app.request("/api/watchdog", { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer nope" }, body: "{}" });
   expect(r.status).toBe(401);
 });
+
+import { liveChanged, LIVE_REFRESH_MS } from "../src/agent";
+import { test as t2, expect as e2 } from "bun:test";
+t2("live.json is rewritten only on change or after the refresh window", () => {
+  const base = { receivedAt: "2026-12-01T12:00:00.000Z", at: "x", host: "h", version: "1", budget: { spentUsd: 1 } };
+  const t0 = Date.parse(base.receivedAt);
+  e2(liveChanged(null, base, t0)).toBe(true);
+  e2(liveChanged(base, { ...base, receivedAt: "2026-12-01T12:00:30.000Z", at: "y" }, t0 + 30_000)).toBe(false);
+  e2(liveChanged(base, { ...base, budget: { spentUsd: 2 } }, t0 + 30_000)).toBe(true);
+  e2(liveChanged(base, { ...base, host: "other" }, t0 + 30_000)).toBe(true);
+  e2(liveChanged(base, base, t0 + LIVE_REFRESH_MS)).toBe(true);
+});
