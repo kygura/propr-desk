@@ -72,8 +72,8 @@ export function sizeFraction(score: number, map: SizeMap): number {
 }
 
 /** The largest quantity (whole size ticks) the margin cap allows at this price and leverage, from the account's margin room. */
-export function marginQty(balance: number, usedMargin: number, marginFrac: number, leverage: number, price: number, szDecimals: number): number {
-  const room = Math.max(0, marginFrac * balance - usedMargin);
+export function marginQty(equity: number, usedMargin: number, marginFrac: number, leverage: number, price: number, szDecimals: number): number {
+  const room = Math.max(0, marginFrac * equity - usedMargin); // equity (marginBalance), NOT the wallet balance: that one already lost the isolated margin the usedMargin counts again
   const d = 10 ** szDecimals;
   return Math.floor(((room * leverage) / price) * d + 1e-9) / d;
 }

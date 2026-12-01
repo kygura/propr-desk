@@ -184,6 +184,14 @@ describe("the upkeep pass", () => {
     expect(f.placed[0].quantity).toBe(32.693); // (0.8 x 30000 - 17257) x 36 / 7424.9
     expect(u.journal.some((l) => l.includes("cut from 66.435"))).toBe(true);
   });
+  test("the re-place is sized against equity: a wallet balance that lost its isolated margin does not cut it", async () => {
+    const f = fake(), u = mk(f);
+    const real = f.client.state;
+    f.client.state = async () => { const st = await real(); return { ...st, account: { ...st.account, balance: "5000", marginBalance: "50000" } }; }; // the wallet is small because a position holds the margin; the account is 50k
+    await u.run(f.cached());
+    expect(f.placed[0].quantity).toBe(66.435); // the full size, not "no size fits"
+    expect(u.journal.some((l) => l.includes("cannot re-place"))).toBe(false);
+  });
   test("the entry limit and rules are not consulted: no entry slot, confidence or regime is needed (the pass has no access to them)", async () => {
     const f = fake(), u = mk(f);
     await u.run(f.cached());

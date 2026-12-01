@@ -192,3 +192,22 @@ test("a move on an asset with a resting entry goes to the screener (no soft trig
   const d = decide({ triggers: triggers({ ...base, wake: "SP500 +0.5% (1.2 ATR) in 7m", restingEntry: resting }), mode: "ok", escalationTimes: [], now: NOW, maxPerHour: 4, gate: createSoftGate().evaluate([], NOW, { softPersist: 3, softCooldownMin: 120 }) });
   expect(d).toMatchObject({ tier: null, needsScreen: true });
 });
+
+import { LIVE } from "../../backend/test/account.test";
+import { marginQty } from "./confidence";
+test("the snapshot labels the account: equity is the size, the wallet balance is flagged as after isolated margin", () => {
+  const text = buildSnapshot({ now: NOW, wake: "scheduled", state: state({ account: LIVE }), candles: [], stale: [], thesis: "t", lastDecision: "", news: null, sinceEscalationMin: 5, aggressiveness: "high" });
+  expect(text).toContain("equity (marginBalance) 48785.05");
+  expect(text).toContain("free margin (availableBalance) 27871.25");
+  expect(text).toContain("realized balance 49091.20");
+  expect(text).toContain("wallet 31833.76 (after isolated margin: NOT the account size)");
+  expect(text).not.toMatch(/\bbal 31833/);
+});
+
+test("marginQty sizes against equity, with no double subtraction of the margin already in use", () => {
+  const equity = 48785.05, used = Number(LIVE.totalInitialMargin);
+  const right = marginQty(equity, used, 0.8, 40, 7000, 3); // (0.8 x 48785.05 - 21219.94) x 40 / 7000
+  expect(right).toBeCloseTo(((0.8 * equity - used) * 40) / 7000, 2);
+  const wallet = marginQty(Number(LIVE.balance), used, 0.8, 40, 7000, 3); // the old input: the wallet already lost the position margin that `used` counts again
+  expect(wallet).toBeLessThan(right / 3);
+});

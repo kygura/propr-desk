@@ -6,6 +6,7 @@ import { currentStop, planFromOrder, type BreakevenStore } from "./breakeven.js"
 import { marginQty } from "./confidence.js";
 import { MAX_ENTRY_NOTIONAL, MAX_MARGIN_FRAC } from "./constants.js";
 import { notify } from "./notify.js";
+import { accountEquity } from "../../backend/src/account.js";
 
 const MIN = 60_000;
 export const LEV_REFRESH_MS = 10 * MIN;
@@ -173,7 +174,7 @@ export async function afterTrouble(d: ReleverDeps, fix: EntryFix, placed: Set<st
  */
 export async function releverBrackets(d: ReleverDeps, fix: EntryFix, st: State, marginMode: string, note: string, who: string, desc: string): Promise<ReleverResult> {
   const label = labelOf(fix.asset), cfg = ASSETS[fix.asset as keyof typeof ASSETS];
-  const dec = cfg.szDecimals, tick = 10 ** dec, balance = Number(st.account.balance), id = fix.asset as keyof typeof ASSETS;
+  const dec = cfg.szDecimals, tick = 10 ** dec, balance = accountEquity(st.account), id = fix.asset as keyof typeof ASSETS;
   // Check everything that can be checked BEFORE anything is cancelled: the structural guards the re-place will face (the margin the cancelled orders free is credited, the real check comes after).
   const mine = new Set(fix.brackets.flatMap((b) => [b.entryId, ...b.legIds]));
   const rest = st.orders.filter((o) => !mine.has(o.orderId));

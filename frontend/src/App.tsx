@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ulid } from "../../backend/src/ulid";
 import { AgentTab } from "./Agent";
 import { api, leverageOk, Unauthorized, type LeverageEntry, type LeverageInfo, type MutationResult, type Order, type Position, type State } from "./api";
+import { accountEquity } from "../../backend/src/account";
 import { ASSET_BY_LABEL, ASSET_LIST, ASSETS, labelOf, type AssetId } from "../../backend/src/assets";
 import { leverageError, liquidationPrice } from "../../backend/src/limits";
 import { groupOrders, isStopLeg, type OrderCard } from "./orders";
@@ -75,7 +76,7 @@ export function App() {
   if (!state) return <Centered><p className="text-text-secondary">Loading…</p>{error && <ErrorBlock message={error} />}</Centered>;
 
   const a = state.account;
-  const bal = Number(a.balance);
+  const bal = accountEquity(a); // equity: the wallet balance shrinks by the margin of every open position
   const upnl = Number(a.totalUnrealizedPnl);
   const TABS = [{ id: "trade", label: "Trade", glyph: "\u224b" }, { id: "agent", label: "Agent", glyph: "\u25c9" }] as const;
   return (
@@ -103,11 +104,11 @@ export function App() {
               <div className="flex flex-col gap-1">
                 <span className="label">Unrealized P&amp;L</span>
                 <span className={`text-xl font-semibold tabular ${pnlClass(a.totalUnrealizedPnl)}`}>{signed(upnl)}</span>
-                <span className="text-sm text-text-secondary tabular">{bal > 0 ? `${upnl < 0 ? "\u2212" : "+"}${(Math.abs(upnl) / bal * 100).toFixed(2)}% of balance` : "-"}</span>
+                <span className="text-sm text-text-secondary tabular">{bal > 0 ? `${upnl < 0 ? "\u2212" : "+"}${(Math.abs(upnl) / bal * 100).toFixed(2)}% of equity` : "-"}</span>
               </div>
               <div className="grid grid-cols-2 gap-4">
-                <Stat label="Balance">$<EasedNumber value={bal} format={money} /></Stat>
-                <Stat label="Available">$<EasedNumber value={Number(a.availableBalance)} format={money} /></Stat>
+                <Stat label="Equity">$<EasedNumber value={bal} format={money} /></Stat>
+                <Stat label="Free margin">$<EasedNumber value={Number(a.availableBalance)} format={money} /></Stat>
               </div>
             </div>
             {/* One cell per market: mid, leverage and its editor. Two columns on a phone, five on a wide screen. */}

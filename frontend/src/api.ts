@@ -6,7 +6,8 @@ export interface LeverageInfo { asset: string; leverage: number; max: number; ma
 export type LeverageEntry = LeverageInfo | { asset: string; error: string };
 export const leverageOk = (e: LeverageEntry): e is LeverageInfo => !("error" in e);
 export interface State {
-  account: { balance: string; totalUnrealizedPnl: string; availableBalance: string; totalInitialMargin: string };
+  /** `balance` is the wallet after isolated margin moved out; `marginBalance` is the equity (see backend/src/account.ts). */
+  account: { balance: string; totalUnrealizedPnl: string; availableBalance: string; totalInitialMargin: string; marginBalance?: string; isolatedPositionMargin?: string; isolatedOrderMargin?: string; crossPositionMargin?: string; crossOrderMargin?: string };
   positions: Position[];
   orders: Order[];
   mids: Record<string, number>;

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { State } from "../../client/src/index.js";
+import { accountEquity, realizedBalance } from "../../backend/src/account.js";
 import { idOf, labelOf as label } from "../../backend/src/assets.js";
 import type { Mode } from "./budget.js";
 import { isBigMove } from "./context.js";
@@ -79,6 +80,10 @@ export function triggers(i: TriggerIn): Trigger[] {
   return out.filter((t) => t.tier === "hard" || !t.asset || !i.quiet?.has(t.asset));
 }
 
+/** The account line for the model: equity is the account's size; the raw balance is only the wallet left after isolated margin moved out, and is labeled so. */
+export const accountText = (a: State["account"]) =>
+  `equity (marginBalance) ${accountEquity(a).toFixed(2)} | free margin (availableBalance) ${a.availableBalance} | realized balance ${realizedBalance(a).toFixed(2)} | uPnL ${a.totalUnrealizedPnl} | margin used ${a.totalInitialMargin} | wallet ${a.balance} (after isolated margin: NOT the account size)`;
+
 export interface SnapshotIn {
   now: number; wake: string; state: State; candles: string[]; stale: string[];
   thesis: string; lastDecision: string; news: string | null; sinceEscalationMin: number | null; aggressiveness: string;
@@ -102,7 +107,7 @@ export function buildSnapshot(i: SnapshotIn): string {
   const a = s.account;
   return cut([
     `${new Date(i.now).toISOString().slice(0, 16).replace("T", " ")}Z wake: ${cut(i.wake, 100)} | aggressiveness ${i.aggressiveness} | last escalation ${i.sinceEscalationMin === null ? "never" : i.sinceEscalationMin + "m ago"}`,
-    `bal ${a.balance} upnl ${a.totalUnrealizedPnl} avail ${a.availableBalance} margin ${a.totalInitialMargin} | mids ${Object.entries(s.mids).map(([k, v]) => `${label(k)} ${v}`).join(" ")}`,
+    `${accountText(a)} | mids ${Object.entries(s.mids).map(([k, v]) => `${label(k)} ${v}`).join(" ")}`,
     ...(pos.length ? pos : ["no positions"]), ...(ord.length ? ord : ["no working orders"]),
     ...i.candles.map((c) => cut(c, 200)), ...i.stale.slice(0, 3).map((x) => cut(x, 200)),
     ...(i.watch ?? []).slice(0, 4).map((x) => cut(`watching: ${x}`, 160)), ...(i.breakevens ?? []).slice(0, 3).map((x) => cut(x, 160)), ...(i.upcoming ?? []).slice(0, 4).map((x) => cut(x, 160)), ...(i.reach ? [cut(i.reach, 700)] : []),

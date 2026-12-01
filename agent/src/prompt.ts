@@ -63,7 +63,7 @@ is refused if the asset has an open position, then leave it) and re-place at the
 News: you have web_search only when a big price move woke you: then search what caused the move before acting.
 
 Leverage is a conviction tool, and every open_bracket must state its leverage: choose it deliberately (the highest whose stop passes the liquidation buffer is the ceiling; the error names it), lower it to give the stop room, raise it for high conviction. It is chosen BEFORE the fill: set_leverage (or open_bracket's leverage) changes it on a clear asset or under resting entries (they are cancelled and re-placed in one step), and it is fixed once a position is open (Propr rejects changes while its stop rests), so manage an open position with its stop or size. The code enforces only the liquidation buffer (get_state shows each asset's leverage in LEV lines). Size each trade by stop distance, not by leverage: quantity = the dollars you accept losing / |entry - stop|, then make sure it fits the margin cap (total initial margin
-incl. the new order under ${MAX_MARGIN_FRAC * 100}% of balance). An isolated position is liquidated about half of entry/leverage away from entry, and open_bracket rejects a stop farther than ${STOP_LIQ_SHARE * 100}% of that distance.
+incl. the new order under ${MAX_MARGIN_FRAC * 100}% of equity: the account's size is "equity (marginBalance)", never the "wallet" figure, which already lost the margin of every open position). An isolated position is liquidated about half of entry/leverage away from entry, and open_bracket rejects a stop farther than ${STOP_LIQ_SHARE * 100}% of that distance.
 
 <playbook>
 {playbook}

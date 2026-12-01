@@ -1,6 +1,7 @@
 import { Box, Text, useApp, useInput, useWindowSize } from "ink";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { AGGRESSIVENESS, CONFIG_BOUNDS, DECIDER_EFFORTS, DECIDER_MODELS } from "../../backend/src/limits.js";
+import { accountEquity } from "../../backend/src/account.js";
 import type { AssetId } from "../../backend/src/assets.js";
 import { leverageError } from "../../backend/src/schema.js";
 import { leverageOk, type AgentView, type DeskClient, type LeverageInfo, MutationResult, Order, Position, State } from "../../client/src/index.js";
@@ -358,9 +359,9 @@ export function App({ client }: { client: DeskClient }) {
     <Box flexDirection="column" width={columns}>
       <Box borderStyle="round" borderColor="gray" paddingX={1} flexDirection="column">
         <Box columnGap={2} flexWrap="wrap">
-          <Text><Text dimColor>Bal </Text><Text bold>{money(Number(a?.balance))}</Text></Text>
+          <Text><Text dimColor>Equity </Text><Text bold>{money(a ? accountEquity(a) : NaN)}</Text></Text>
           <Text><Text dimColor>uPnL </Text><Text bold color={pnlColor(Number(a?.totalUnrealizedPnl))}>{signed(Number(a?.totalUnrealizedPnl))}</Text></Text>
-          <Text><Text dimColor>Avail </Text><Text bold>{money(Number(a?.availableBalance))}</Text></Text>
+          <Text><Text dimColor>Free </Text><Text bold>{money(Number(a?.availableBalance))}</Text></Text>
           <Text><Text dimColor>Margin </Text>{money(Number(a?.totalInitialMargin), 0)}</Text>
         </Box>
         <Box columnGap={2} flexWrap="wrap">

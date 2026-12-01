@@ -11,6 +11,8 @@ import { candleLines, fetchCandles } from "./context.js";
 import { MAX_ENTRY_NOTIONAL, MAX_MARGIN_FRAC } from "./constants.js";
 import type { Regime } from "./regime.js";
 export { MAX_ENTRY_NOTIONAL, MAX_MARGIN_FRAC };
+import { accountEquity } from "../../backend/src/account.js";
+import { accountText } from "./screen.js";
 import { chasePrice, parseBias, type ChaseStore } from "./chase.js";
 import { notify } from "./notify.js";
 import { afterTrouble, bracketsText, cancelQuiet, findBrackets, liqLines, maxLeverage, releverBrackets, releverHandover } from "./upkeep.js";
@@ -130,7 +132,7 @@ const price = (what: string) => z.number().positive().describe(what);
 const fmt = (s: State) => {
   const a = s.account;
   return [
-    `balance=${a.balance} upnl=${a.totalUnrealizedPnl} avail=${a.availableBalance} margin_used=${a.totalInitialMargin} mids=${JSON.stringify(s.mids)}`,
+    `${accountText(a)} mids=${JSON.stringify(s.mids)}`,
     ...s.positions.map((p) => `POS ${p.asset} ${p.positionSide} qty=${p.quantity} entry=${p.entryPrice} liq=${p.liquidationPrice ?? "-"} upnl=${p.unrealizedPnl} id=${p.positionId}`),
     ...s.orders.map((o) => `ORD ${o.asset} ${o.type} ${o.side}/${o.positionSide} ${o.status} qty=${o.quantity} px=${o.price ?? "-"} trig=${o.triggerPrice ?? "-"} id=${o.orderId}`),
   ].join("\n");
@@ -207,7 +209,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
   return [
     {
       name: "get_state",
-      description: "Account balance, margin, live mid prices, open positions (with positionId) and working orders (with orderId).",
+      description: "Account equity, free margin, margin used, live mid prices, open positions (with positionId) and working orders (with orderId).",
       inputSchema: z.object({}),
       run: async () => {
         const why = (e: unknown) => String((e as Error)?.message ?? e).slice(0, 120);
@@ -312,7 +314,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
           if (chase && !conf.factors.catalyst.ok) throw new Error(`a chase needs a catalyst: ${conf.factors.catalyst.why}`);
           if (conf.score < c.minConfidence) throw new Error(`confidence ${conf.score}/5 is below the minimum ${c.minConfidence}: ${lines}`);
           const dec = ASSETS[id].szDecimals, d = 10 ** dec;
-          const allowed = Math.floor(marginQty(Number(s.account.balance), used, MAX_MARGIN_FRAC, lev, px, dec) * sizeFraction(conf.score, c.confidenceSize) * d + 1e-9) / d;
+          const allowed = Math.floor(marginQty(accountEquity(s.account), used, MAX_MARGIN_FRAC, lev, px, dec) * sizeFraction(conf.score, c.confidenceSize) * d + 1e-9) / d;
           if (allowed < 1 / d) throw new Error(`confidence ${conf.score}/5 allows no size: ${Math.round(sizeFraction(conf.score, c.confidenceSize) * 100)}% of the margin room is under one size tick (${lines})`);
           if (a.quantity > allowed) { qty = allowed; sizeNote = ` size cut from ${a.quantity} to ${allowed} (${Math.round(sizeFraction(conf.score, c.confidenceSize) * 100)}% of the margin-allowed size)`; }
         }
@@ -321,8 +323,8 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
         const capErr = capError(id, exposureUsd(id, s.positions, s.orders, s.mids), notional); // the market's tournament cap covers everything already there
         if (capErr) throw new Error(capErr);
         const margin = used + notional / lev;
-        if (margin > MAX_MARGIN_FRAC * Number(s.account.balance)) {
-          throw new Error(`margin would be ${Math.round(margin)}, over ${MAX_MARGIN_FRAC * 100}% of balance (at ${lev}x leverage)`);
+        if (margin > MAX_MARGIN_FRAC * accountEquity(s.account)) {
+          throw new Error(`margin would be ${Math.round(margin)}, over ${MAX_MARGIN_FRAC * 100}% of equity (at ${lev}x leverage)`);
         }
         if (rules && !rules.reserveEntry()) throw new Error(`no entry slot left today (max ${rules.cfg().maxNewEntriesPerDay} new entries per UTC day)`); // check and take it in one step: two parallel calls cannot both pass
         let placed: MutationResult | undefined;

@@ -71,10 +71,15 @@ export async function getMids(): Promise<Record<string, number>> {
 export async function getAccount() {
   const a = await propr("GET", `/accounts/${accountId()}`);
   return {
-    balance: a.balance,
+    balance: a.balance, // the wallet AFTER isolated margin moved out: not the account's size (see account.ts)
     totalUnrealizedPnl: a.totalUnrealizedPnl,
     availableBalance: a.availableBalance,
     totalInitialMargin: a.totalInitialMargin,
+    marginBalance: a.marginBalance, // equity
+    isolatedPositionMargin: a.isolatedPositionMargin,
+    isolatedOrderMargin: a.isolatedOrderMargin,
+    crossPositionMargin: a.crossPositionMargin,
+    crossOrderMargin: a.crossOrderMargin,
   };
 }
 

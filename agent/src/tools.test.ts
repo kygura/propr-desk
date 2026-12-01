@@ -24,6 +24,7 @@ const state = (over: Partial<State["account"]> = {}): State => ({
   mids: { "xyz:SP500": 7000, "xyz:XYZ100": 27000, "xyz:GOLD": 4000, "xyz:CL": 60, "xyz:BRENTOIL": 64 },
 });
 
+const LIVE_ACCOUNT = { balance: "31833.76", isolatedPositionMargin: "17257.44", isolatedOrderMargin: "3962.50", totalUnrealizedPnl: "-306.15", marginBalance: "48785.05", availableBalance: "27871.25", totalInitialMargin: "21219.94" };
 const levs = (sp = 40, nq = 25) => [
   { asset: "xyz:SP500", leverage: sp, max: 40, marginMode: "isolated" },
   { asset: "xyz:XYZ100", leverage: nq, max: 40, marginMode: "isolated" },
@@ -74,7 +75,18 @@ describe("open_bracket guards", () => {
     const ok = await tool(fakeClient(), false, "open_bracket")({ ...bracket, quantity: 8 });
     expect(JSON.parse(ok).ok).toBe(true);
     const full = fakeClient(state({ totalInitialMargin: "39000" }));
-    await expect(tool(full, false, "open_bracket")({ ...bracket, quantity: 80 })).rejects.toThrow("over 80% of balance");
+    await expect(tool(full, false, "open_bracket")({ ...bracket, quantity: 80 })).rejects.toThrow("over 80% of equity");
+  });
+  test("the margin cap is 80% of equity (marginBalance), not of the wallet balance that lost the isolated margin", async () => {
+    // wallet 31.8k, equity 48.8k, 21.2k margin used: a cap on the wallet (25.5k) would refuse +10k margin, the cap on equity (39.0k) allows it
+    const live = fakeClient({ ...state(), account: { ...LIVE_ACCOUNT } });
+    await tool(live, false, "open_bracket")({ ...bracket, quantity: 57, leverage: 40 }); // 57 x 7000 / 40 = 9975 of margin: 31.2k in all
+    expect(sent).toHaveLength(1);
+    const fuller = fakeClient({ ...state(), account: { ...LIVE_ACCOUNT, totalInitialMargin: "30000" } }); // 30k used: +9975 = 40.0k > 39.0k
+    await expect(tool(fuller, false, "open_bracket")({ ...bracket, quantity: 57, leverage: 40 })).rejects.toThrow("over 80% of equity");
+    const gs = await tool(live, false, "get_state")({});
+    expect(gs).toContain("equity (marginBalance) 48785.05");
+    expect(gs).toContain("wallet 31833.76 (after isolated margin: NOT the account size)");
   });
   test("a valid order reaches the client with snake_case mapped and the reason as note", async () => {
     await tool(fakeClient(), false, "open_bracket")({ ...bracket, entry_price: 7010 });
@@ -214,7 +226,7 @@ describe("the agent chooses each trade's leverage", () => {
   test("every check that can refuse runs BEFORE any live change: a margin refusal cancels and sets nothing", async () => {
     const w = world({ orders: shortBracket() });
     w.st.account.totalInitialMargin = "39900"; // the cap is 40k
-    await expect(tool(w.client, false, "open_bracket")({ ...bracket, quantity: 50, stop: 6900, entry_price: 6995, leverage: 27, reason: "t" })).rejects.toThrow("over 80% of balance");
+    await expect(tool(w.client, false, "open_bracket")({ ...bracket, quantity: 50, stop: 6900, entry_price: 6995, leverage: 27, reason: "t" })).rejects.toThrow("over 80% of equity");
     expect(sent).toEqual([]);
     await expect(tool(w.client, false, "open_bracket")({ ...bracket, stop: 6900, entry_price: 6995, leverage: 41, reason: "t" })).rejects.toThrow("1 to 40");
     expect(sent).toEqual([]);
