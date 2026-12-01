@@ -42,7 +42,7 @@ afterEach(() => { Date.now = realNow; });
 
 test("applies paused, dryRun and thresholds from the heartbeat reply", async () => {
   const c = createControl(desk, false, opts());
-  expect(c.cfg).toMatchObject({ paused: false, tickSeconds: 900, movePct: 0.35 });
+  expect(c.cfg).toMatchObject({ paused: false, tickSeconds: 1800, movePct: 0.35 });
   config = { ...config, paused: true, dryRun: true, tickSeconds: 600, movePct: 1.5, nearPct: 0.5, minGapSeconds: 90, pollSeconds: 20 };
   await c.beat({}, true);
   expect(c.cfg).toMatchObject({ paused: true, dryRun: true, tickSeconds: 600, movePct: 1.5, nearPct: 0.5, minGapSeconds: 90, pollSeconds: 20 });
@@ -183,7 +183,7 @@ test("a malformed reply from the desk is ignored", async () => {
   await c.beat({}, true);
   config = { ...config, tickSeconds: 1, paused: true } as AgentConfig; // out of bounds: not a config we accept
   expect(await c.beat({}, true)).toBe(false);
-  expect(c.cfg).toMatchObject({ tickSeconds: 900, paused: false });
+  expect(c.cfg).toMatchObject({ tickSeconds: 1800, paused: false });
 });
 
 test("a conflict reply pauses this agent itself, journals it, and stays paused", async () => {

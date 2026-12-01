@@ -153,6 +153,26 @@ describe("leverage", () => {
   });
 });
 
+describe("cancel_order protection guard", () => {
+  const withOrders = (orders: any[], positions: any[]) => fakeClient({ ...state(), orders, positions });
+  const stop = { orderId: "s1", asset: "xyz:SP500", type: "stop_market", side: "sell", positionSide: "long", status: "open", quantity: "1", reduceOnly: true };
+  const entry = { orderId: "e1", asset: "xyz:SP500", type: "limit", side: "buy", positionSide: "long", status: "open", quantity: "1", price: "6990", reduceOnly: false };
+  const pos = { positionId: "p", asset: "xyz:SP500", positionSide: "long", quantity: "1", entryPrice: "7000", unrealizedPnl: "0" };
+  test("a stop or TP leg is refused while the asset has an open position, and the model is pointed to move_stop", async () => {
+    const c = withOrders([stop, { ...stop, orderId: "t1", type: "take_profit_market" }], [pos]);
+    await expect(tool(c, false, "cancel_order")({ order_id: "s1", reason: "t" })).rejects.toThrow("Use move_stop");
+    await expect(tool(c, false, "cancel_order")({ order_id: "t1", reason: "t" })).rejects.toThrow("refusing to cancel");
+    expect(sent).toEqual([]);
+  });
+  test("allowed without a position, for entries, for the other asset and for unknown ids", async () => {
+    await tool(withOrders([stop], []), false, "cancel_order")({ order_id: "s1", reason: "t" });
+    await tool(withOrders([entry], [pos]), false, "cancel_order")({ order_id: "e1", reason: "t" });
+    await tool(withOrders([{ ...stop, asset: "xyz:XYZ100" }], [pos]), false, "cancel_order")({ order_id: "s1", reason: "t" });
+    await tool(withOrders([], [pos]), false, "cancel_order")({ order_id: "gone", reason: "t" });
+    expect(sent).toHaveLength(4);
+  });
+});
+
 describe("other guards", () => {
   test("stop_market without a trigger, or on the wrong side, is rejected", async () => {
     const run = tool(fakeClient(), false, "reduce_position");

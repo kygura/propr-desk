@@ -1,4 +1,4 @@
-import type { Order } from "../../client/src/index.js";
+import type { Order, Position } from "../../client/src/index.js";
 
 export interface Candle { t: number; o: number; h: number; l: number; c: number }
 export const INTERVALS = ["15m", "1h", "4h"] as const;
@@ -50,29 +50,56 @@ export function summarizeCandles(asset: string, interval: string, rows: Candle[]
 /** A wake reason that is a big price move ("SP500 +0.52% in 7m"). */
 export const isBigMove = (wake: string) => /[+-]?\d+(\.\d+)?% in \d+m/.test(wake) && !wake.includes("within");
 
-/** Why the news search is required this tick (null = not due): never searched, the interval passed, or a big move woke us. */
+export const BIG_MOVE_GAP_MIN = 15; // a big move forces a news check at most this often
+
+/** Why the news search is required this tick (null = not due): never searched, the interval passed, or a big move woke us (at most one forced check per BIG_MOVE_GAP_MIN). */
 export function newsDue(lastSearchAt: number | null, now: number, everyMinutes: number, wake: string): string | null {
-  if (isBigMove(wake)) return `big move (${wake})`;
-  if (lastSearchAt === null) return "no search since the agent started";
+  if (lastSearchAt === null) return isBigMove(wake) ? `big move (${wake})` : "no search since the agent started";
   const mins = Math.floor((now - lastSearchAt) / 60_000);
+  if (isBigMove(wake) && mins >= BIG_MOVE_GAP_MIN) return `big move (${wake})`;
   return mins >= everyMinutes ? `last search ${mins}m ago (every ${everyMinutes}m)` : null;
 }
 
 export interface StaleSetup { orderId: string; asset: string; side: string; price: number; ageHours: number | null; distancePct: number; reasons: string[] }
 
-/** Unfilled entries (resting non-reduce-only limits) that are older than `staleSetupHours` or farther than `maxEntryDistancePct` from the mid. */
-export function staleSetups(orders: Pick<Order, "orderId" | "asset" | "type" | "side" | "price" | "reduceOnly" | "createdAt">[], mids: Record<string, number>, now: number, cfg: { staleSetupHours: number; maxEntryDistancePct: number }): StaleSetup[] {
+const noAgeLogged = new Set<string>();
+
+/**
+ * Unfilled entries (resting non-reduce-only limits) older than `staleSetupHours` or farther than `maxEntryDistancePct` from the mid.
+ * Skipped: partially filled entries, entries whose asset + side already has an open position, the distance rule while the order is
+ * younger than 2 ticks, and (with `flagged`, orderId -> when it was last flagged) an order flagged less than staleSetupHours/2 ago.
+ * `flagged` is updated here, and forgets orders that are gone.
+ */
+export function staleSetups(
+  orders: Pick<Order, "orderId" | "asset" | "type" | "side" | "status" | "price" | "reduceOnly" | "createdAt">[],
+  mids: Record<string, number>,
+  positions: Pick<Position, "asset" | "positionSide">[],
+  now: number,
+  cfg: { staleSetupHours: number; maxEntryDistancePct: number; tickSeconds: number },
+  flagged: Map<string, number> = new Map(),
+): StaleSetup[] {
+  for (const id of flagged.keys()) if (!orders.some((o) => o.orderId === id)) flagged.delete(id);
   return orders.flatMap((o) => {
     const price = Number(o.price), mid = mids[o.asset];
-    if (o.type !== "limit" || o.reduceOnly === true || !(price > 0) || !mid) return [];
+    if (o.type !== "limit" || o.reduceOnly === true || !(price > 0) || !mid || o.status === "partially_filled") return [];
+    if (positions.some((p) => p.asset === o.asset && p.positionSide === (o.side === "buy" ? "long" : "short"))) return [];
     const born = Date.parse(o.createdAt ?? "");
     const ageHours = Number.isFinite(born) ? (now - born) / HOUR : null;
+    if (ageHours === null && !noAgeLogged.has(o.orderId)) {
+      noAgeLogged.add(o.orderId);
+      console.warn(`order ${o.orderId} has no createdAt: the stale-age rule is skipped for it`);
+    }
     const distancePct = (Math.abs(price - mid) / mid) * 100;
+    const young = ageHours !== null && ageHours * 3600 < 2 * cfg.tickSeconds;
     const reasons = [
       ...(ageHours !== null && ageHours >= cfg.staleSetupHours ? [`older than ${cfg.staleSetupHours}h`] : []),
-      ...(distancePct > cfg.maxEntryDistancePct ? [`farther than ${cfg.maxEntryDistancePct}% from the mid`] : []),
+      ...(distancePct > cfg.maxEntryDistancePct && !young ? [`farther than ${cfg.maxEntryDistancePct}% from the mid`] : []),
     ];
-    return reasons.length ? [{ orderId: o.orderId, asset: o.asset, side: o.side, price, ageHours, distancePct, reasons }] : [];
+    if (!reasons.length) return [];
+    const was = flagged.get(o.orderId);
+    if (was !== undefined && now - was < (cfg.staleSetupHours / 2) * HOUR) return [];
+    flagged.set(o.orderId, now);
+    return [{ orderId: o.orderId, asset: o.asset, side: o.side, price, ageHours, distancePct, reasons }];
   });
 }
 

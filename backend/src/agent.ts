@@ -69,8 +69,9 @@ agentRoutes.get("/", async (c) => {
 
 agentRoutes.put("/config", async (c) => {
   const patch = configPatchSchema.parse(await c.req.json().catch(() => undefined));
-  // Changing aggressiveness alone also moves the scheduled tick interval to that level's default.
-  const config = { ...(await readConfig()), ...(patch.aggressiveness && patch.tickSeconds === undefined && { tickSeconds: TICK_DEFAULT[patch.aggressiveness] }), ...patch };
+  // Changing the aggressiveness level (without a tickSeconds in the same patch) also moves the tick interval to that level's default.
+  const current = await readConfig();
+  const config = { ...current, ...(patch.aggressiveness && patch.aggressiveness !== current.aggressiveness && patch.tickSeconds === undefined && { tickSeconds: TICK_DEFAULT[patch.aggressiveness] }), ...patch };
   await store.write(CONFIG, config);
   return c.json({ config });
 });

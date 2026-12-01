@@ -7,6 +7,7 @@ import { leverageOk, type DeskClient, type LeverageEntry, type MutationResult, t
 
 export const ASSETS = ["xyz:SP500", "xyz:XYZ100"] as const;
 export const MAX_MARGIN_FRAC = 0.8; // total initial margin incl. the new order must stay under this share of balance
+const SEED_MS = 30_000;
 export const MAX_ENTRY_NOTIONAL = 600_000; // per new entry
 
 export interface Ctx {
@@ -15,6 +16,8 @@ export interface Ctx {
   paused: () => boolean; // same, and a paused agent never sends an order
   journal: (line: string) => void;
   thesisFile: string;
+  /** A desk state fetched at the start of the tick: the first get_state reuses it (briefly, and never after a mutation). */
+  seed?: State;
 }
 
 export interface ToolSpec {
@@ -58,7 +61,9 @@ const mid = (s: State, a: string): number => {
 const summary = (r: MutationResult) =>
   JSON.stringify({ ok: r.ok, orderIds: r.orderIds, cancelled: r.cancelled, failed: r.failed, warning: r.warning });
 
-export function makeTools({ client, dry, paused, journal, thesisFile }: Ctx): ToolSpec[] {
+export function makeTools({ client, dry, paused, journal, thesisFile, seed }: Ctx): ToolSpec[] {
+  const seededAt = Date.now();
+  const takeSeed = () => { const s = seed && Date.now() - seededAt < SEED_MS ? seed : undefined; seed = undefined; return s; };
   // get_state shows leverage from a per-tick cache (makeTools runs per tick); open_bracket never trusts it and re-reads right before its guard.
   let levs: Promise<LeverageEntry[]> | undefined;
   const leverages = () => (levs ??= client.leverage().catch((e) => { levs = undefined; throw e; }));
@@ -73,6 +78,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile }: Ctx): To
       journal(`DRY would: ${desc}`);
       return `DRY_RUN: not sent. ${desc}`;
     }
+    seed = undefined;
     const r = await send();
     journal(desc);
     return summary(r);
@@ -89,7 +95,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile }: Ctx): To
           (r) => r.map((l) => (leverageOk(l) ? `LEV ${l.asset} ${l.leverage}x ${l.marginMode} max=${l.max}` : `LEV ${l.asset} unavailable: ${l.error}`)),
           (e) => ASSETS.map((a) => `LEV ${a} unavailable: ${why(e)}`),
         );
-        return [fmt(await client.state()), ...levels].join("\n");
+        return [fmt(takeSeed() ?? (await client.state())), ...levels].join("\n");
       },
     },
     {
@@ -223,10 +229,17 @@ export function makeTools({ client, dry, paused, journal, thesisFile }: Ctx): To
     },
     {
       name: "cancel_order",
-      description: "Cancel a working order (e.g. a stale entry). To replace a stop use move_stop.",
+      description: "Cancel a working order (e.g. a stale entry). Refused for a stop / take-profit leg while that asset has an open position: use move_stop to replace a stop.",
       inputSchema: z.object({ order_id: z.string().describe("orderId from get_state"), reason }),
-      run: async (a: { order_id: string; reason: string }) =>
-        mutate(`CANCEL ${a.order_id} | ${a.reason}`, () => client.cancel({ orderId: a.order_id, note: a.reason })),
+      run: async (a: { order_id: string; reason: string }) => {
+        // Cancelling the protection of an open position is a move_stop job: that places the new stop before dropping the old one.
+        const s = await client.state();
+        const o = s.orders.find((x) => x.orderId === a.order_id);
+        if (o && (o.reduceOnly === true || /stop|take_profit/.test(o.type)) && s.positions.some((p) => p.asset === o.asset)) {
+          throw new Error(`${o.asset} has an open position: refusing to cancel its ${o.type} leg. Use move_stop to replace a stop, or close_position`);
+        }
+        return mutate(`CANCEL ${a.order_id} | ${a.reason}`, () => client.cancel({ orderId: a.order_id, note: a.reason }));
+      },
     },
     {
       name: "update_thesis",

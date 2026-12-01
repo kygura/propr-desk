@@ -89,10 +89,13 @@ describe("PUT /api/agent/config", () => {
 
   test("new settings: defaults, aggressiveness enum, and its tick-interval default", async () => {
     const c = await login();
-    expect(DEFAULT_CONFIG).toMatchObject({ aggressiveness: "high", tickSeconds: 900, newsEveryMinutes: 60, staleSetupHours: 12, maxEntryDistancePct: 0.6 });
+    expect(DEFAULT_CONFIG).toMatchObject({ aggressiveness: "high", tickSeconds: 1800, newsEveryMinutes: 60, staleSetupHours: 12, maxEntryDistancePct: 0.6 });
     expect((await call("PUT", "/agent/config", c, { aggressiveness: "extreme" })).status).toBe(400);
-    expect((await (await call("PUT", "/agent/config", c, { aggressiveness: "low" })).json()).config).toMatchObject({ aggressiveness: "low", tickSeconds: 3600 });
+    expect((await (await call("PUT", "/agent/config", c, { aggressiveness: "low" })).json()).config).toMatchObject({ aggressiveness: "low", tickSeconds: 7200 });
     expect((await (await call("PUT", "/agent/config", c, { aggressiveness: "normal", tickSeconds: 600 })).json()).config).toMatchObject({ aggressiveness: "normal", tickSeconds: 600 });
+    // re-sending the level it already has leaves a hand-set interval alone
+    await call("PUT", "/agent/config", c, { tickSeconds: 600 });
+    expect((await (await call("PUT", "/agent/config", c, { aggressiveness: "normal" })).json()).config.tickSeconds).toBe(600);
     expect((await call("PUT", "/agent/config", c, { maxEntryDistancePct: 0.05 })).status).toBe(400);
     expect((await call("PUT", "/agent/config", c, { newsEveryMinutes: 90.5 })).status).toBe(400);
   });

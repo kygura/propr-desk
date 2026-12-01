@@ -2,7 +2,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import { betaZodTool } from "@anthropic-ai/sdk/helpers/beta/zod";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { clientFromEnv, type DeskClient, type Heartbeat } from "../../client/src/index.js";
+import { clientFromEnv, type DeskClient, type Heartbeat, type State } from "../../client/src/index.js";
 import { TEXT_MAX, type AGGRESSIVENESS } from "../../backend/src/limits.js";
 import { INTERVALS, fetchCandles, newsDue, staleLine, staleSetups, summarizeCandles } from "./context.js";
 import { BEAT_MS, createControl, estimateCost, type Control } from "./control.js";
@@ -49,7 +49,7 @@ for a level just because it is written there. Start your journal line with: BIAS
 When the bias or the key levels changed since THESIS.md, call update_thesis (full markdown, under ~60 lines, with the reason).
 
 Stale entries: an unfilled entry listed as STALE (older than {staleH}h or farther than {distPct}% from price) must be re-evaluated this tick:
-cancel it with its stop and TP legs (cancel_order each, same group) and re-place closer to current structure, flip to the other side, or
+cancel it with its stop and TP legs (cancel_order each, same group; a leg is refused if the asset has an open position, then leave it) and re-place closer to current structure, flip to the other side, or
 keep it and say why in the journal. Both directions and intraday setups are allowed.
 
 News: market-moving news means Fed/FOMC speakers, CPI/PCE/NFP/jobs data, megacap earnings, geopolitics, and today's macro calendar.
@@ -77,17 +77,21 @@ let lastSearchAt: number | null = null; // when a web search last ran (in memory
 const CANDLE_HOURS = { "15m": 48, "1h": 96, "4h": 336 } as const;
 
 /** What every tick looks at before deciding: candle summaries, whether news is due, and entries gone stale. Each part degrades on its own. */
-async function freshContext(desk: DeskClient, wake: string, now: number): Promise<string> {
+const flaggedStale = new Map<string, number>(); // orderId -> when it was last flagged stale, so one order is not re-flagged every tick
+
+async function freshContext(desk: DeskClient, wake: string, now: number): Promise<{ text: string; state?: State }> {
   const cfg = ctl.cfg;
   const candles = await Promise.all(ASSETS.flatMap((a) => INTERVALS.map((iv) =>
     fetchCandles(a, iv, CANDLE_HOURS[iv]).then((rows) => summarizeCandles(a, iv, rows), (e) => `${a} ${iv}: candles unavailable (${(e as Error).message})`))));
   const news = newsDue(lastSearchAt, now, cfg.newsEveryMinutes, wake);
-  const stale = await desk.state().then((s) => staleSetups(s.orders, s.mids, now, cfg).map(staleLine), (e) => [`stale-entry check unavailable (${(e as Error).message})`]);
-  return [
+  let state: State | undefined;
+  const stale = await desk.state().then((s) => (state = s, staleSetups(s.orders, s.mids, s.positions, now, cfg, flaggedStale).map(staleLine)), (e) => [`stale-entry check unavailable (${(e as Error).message})`]);
+  const text = [
     "Fresh candles:", ...candles,
     news ? `NEWS DUE: ${news}. Run web_search before deciding.` : `News not due (last search ${lastSearchAt === null ? "never" : Math.floor((now - lastSearchAt) / 60_000) + "m ago"}).`,
     stale.length ? ["Stale entries:", ...stale].join("\n") : "No stale entries.",
   ].join("\n");
+  return { text, state };
 }
 
 export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "scheduled"): Promise<Partial<Heartbeat>> {
@@ -95,9 +99,10 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
   const playbook = readFileSync(PLAYBOOK, "utf8");
   const recent = tail(40);
   const left = END.getTime() - now.getTime();
+  const fresh = await freshContext(desk, wake, now.getTime());
   const user =
     `Time now: ${now.toISOString().slice(0, 16).replace("T", " ")} UTC. Competition ends in ${Math.floor(left / 86_400_000)}d ${Math.floor((left % 86_400_000) / 3_600_000)}h.\n` +
-    `Wake reason: ${wake}\n\n${await freshContext(desk, wake, now.getTime())}\n\nCurrent thesis (THESIS.md, may be stale):\n${loadThesis(playbook)}\n\nRecent journal:\n${recent}\nRun this tick.`;
+    `Wake reason: ${wake}\n\n${fresh.text}\n\nCurrent thesis (THESIS.md, may be stale):\n${loadThesis(playbook)}\n\nRecent journal:\n${recent}\nRun this tick.`;
 
   const runner = anthropic.beta.messages.toolRunner({
     model: MODEL,
@@ -108,7 +113,7 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
     fallbacks: "default",
     system: [{ type: "text", text: SYSTEM.replace("{bar}", BAR[ctl.cfg.aggressiveness]).replace("{staleH}", String(ctl.cfg.staleSetupHours)).replace("{distPct}", String(ctl.cfg.maxEntryDistancePct)).replace("{target}", String(ctl.cfg.targetLeverage)).replace("{playbook}", playbook), cache_control: { type: "ephemeral" } }],
     tools: [
-      ...makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS }).map((t) => betaZodTool({ name: t.name, description: t.description, inputSchema: t.inputSchema, run: t.run })),
+      ...makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS, seed: fresh.state }).map((t) => betaZodTool({ name: t.name, description: t.description, inputSchema: t.inputSchema, run: t.run })),
       { type: "web_search_20260209", name: "web_search", max_uses: 5 }, // server tool: the runner resumes pause_turn itself (sdk >= 0.121)
     ],
     messages: [{ role: "user", content: user }],
@@ -123,12 +128,11 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
     cached += message.usage.cache_read_input_tokens ?? 0;
     output += message.usage.output_tokens;
     for (const b of message.content) {
-      if (b.type === "server_tool_use" && b.name === "web_search") searches++;
+      if (b.type === "server_tool_use" && b.name === "web_search") { searches++; lastSearchAt = Date.now(); } // counted even if the tick errors later
       if (b.type === "tool_use" && b.name === "update_thesis") thesisUpdates++;
     }
     last = message;
   }
-  if (searches > 0) lastSearchAt = Date.now();
   if (last?.stop_reason === "refusal") journal(`tick refused: ${JSON.stringify(last.stop_details)}`);
   else if (last?.stop_reason === "tool_use" || last?.stop_reason === "pause_turn") journal(`tick stopped at the ${MAX_ITERATIONS}-iteration cap`);
   console.log(`${now.toISOString()} wake="${wake}" stop=${last?.stop_reason} iterations=${iterations} in=${input + cacheWrite} cache_read=${cached} out=${output} searches=${searches} thesis_updates=${thesisUpdates}`);

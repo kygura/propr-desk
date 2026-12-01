@@ -2,7 +2,7 @@
 
 /** Tunables the desk controls; the UI, the validation and the agent all read these numbers. */
 export const CONFIG_BOUNDS = {
-  tickSeconds: { min: 300, max: 7200, def: 900 }, // 900 = the default for aggressiveness "high"
+  tickSeconds: { min: 300, max: 7200, def: 1800 }, // 1800 = the default for aggressiveness "high"
   movePct: { min: 0.05, max: 5, def: 0.35 },
   nearPct: { min: 0.02, max: 2, def: 0.15 },
   minGapSeconds: { min: 60, max: 3600, def: 180 },
@@ -29,7 +29,7 @@ export function liquidationPrice(side: "long" | "short", entry: number, leverage
 }
 /** How hard the agent hunts for trades; it also sets the default scheduled tick interval (seconds). */
 export const AGGRESSIVENESS = ["low", "normal", "high"] as const;
-export const TICK_DEFAULT = { low: 3600, normal: 1800, high: 900 } as const;
+export const TICK_DEFAULT = { low: 7200, normal: 3600, high: 1800 } as const;
 export const MAX_HEARTBEAT_BYTES = 128 * 1024;
 export const MAX_TICKS = 50;
 export const STALE_MS = 5 * 60_000;
