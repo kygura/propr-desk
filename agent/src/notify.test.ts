@@ -63,7 +63,7 @@ describe("what the text may hold", () => {
     const f = rec();
     await sendAlert({ title: "BTC → up urn:prp-order:abc", body: "failed for urn:prp-order:01JABCDEFGHJKMNPQRSTVWXYZ0 qty 5", priority: "urgent" }, { topic: "t", fetch: f.fetch, dry: false });
     expect(String(f.calls[0]!.init.body)).not.toContain("urn:");
-    const title = (f.calls[0]!.init.headers as Record<string, string>).Title;
+    const title = (f.calls[0]!.init.headers as Record<string, string>).Title!;
     expect(title).not.toContain("urn:");
     expect(/^[\x20-\x7e]*$/.test(title)).toBe(true);
   });
