@@ -157,6 +157,9 @@ export const configSchema = z.object({
   approachAtr: bounded("approachAtr"),
   activeTickSeconds: bounded("activeTickSeconds").int(),
   quietTickSeconds: bounded("quietTickSeconds").int(),
+  chaseMaxSlipPct: bounded("chaseMaxSlipPct"),
+  chaseMaxPct: bounded("chaseMaxPct"),
+  chaseMaxMin: bounded("chaseMaxMin").int(),
   /** false = no NEW entries while the asset is in the quiet regime (no session window or scheduled event near). Management of open positions is never blocked. */
   quietEntries: z.boolean(),
   minGapSeconds: bounded("minGapSeconds").int(),

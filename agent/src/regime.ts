@@ -32,3 +32,9 @@ export const anyActive = (r: Record<AssetId, Regime>) => ASSET_IDS.some((a) => r
 
 /** The assets whose soft triggers are not escalated: quiet and with no position or working order (anything held gets full attention). */
 export const quietAssets = (r: Record<AssetId, Regime>, held: { asset: string }[]): Set<string> => new Set(ASSET_IDS.filter((a) => r[a] === "quiet" && !held.some((h) => h.asset === a)));
+
+/** The assets within 30 minutes after a session window's T+0 or a scheduled event's time: a move then is the open playing out. */
+export function justOpened(now: number, events: EventRec[], windows: SessionWindow[] = SESSIONS): Set<string> {
+  const occ = occurrences(now, windows);
+  return new Set(ASSET_IDS.filter((a) => occ.some(({ window: w, t }) => (!w.markets || w.markets.includes(a)) && now >= t && now < t + 30 * MIN) || events.some((e) => eventMatches(e, a) && now >= e.t && now < e.t + 30 * MIN)));
+}

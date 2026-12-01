@@ -45,3 +45,10 @@ test("an asset with a position or a working order is never quiet for triggers", 
   expect(quietAssets(q, [{ asset: "xyz:SP500" }, { asset: "xyz:CL" }]).has("xyz:SP500")).toBe(false);
   expect(quietAssets(r("2026-12-02T14:00"), []).size).toBe(0); // the US session is active everywhere
 });
+
+import { justOpened } from "./regime";
+test("justOpened: an asset in the 30 minutes after a session T+0 or an event", () => {
+  expect([...justOpened(at("2026-12-02T14:40"), [])].sort()).toEqual(["xyz:BRENTOIL", "xyz:CL", "xyz:GOLD", "xyz:SP500", "xyz:XYZ100"]); // 09:40 NY, 10 minutes after the US open
+  expect(justOpened(at("2026-12-02T15:10"), []).size).toBe(0);
+  expect([...justOpened(at("2026-12-02T03:10"), [ev("2026-12-02T03:00", "oil")])].sort()).toEqual(["xyz:BRENTOIL", "xyz:CL"]);
+});

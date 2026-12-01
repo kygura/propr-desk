@@ -1,9 +1,9 @@
 import { appendFileSync, readFileSync } from "node:fs";
 import { noteIssue, writeAtomic } from "./atomic.js";
 import { z } from "zod";
-import { ASSET_IDS, ASSET_LIST, ASSETS, isAsset, type AssetId } from "../../backend/src/assets.js";
+import { ASSET_IDS, ASSET_LIST, ASSETS, isAsset, labelOf, type AssetId } from "../../backend/src/assets.js";
 import { closedOnly, type Candle } from "../../backend/src/candles.js";
-import { entryGuardError, looserStopError, levelError, limitEntryError, SWING_BARS, swingLevels, thesisPrices, type LevelSource } from "../../backend/src/guards.js";
+import { atr, atrStopError, entryGuardError, looserStopError, levelError, limitEntryError, rrError, SWING_BARS, swingLevels, thesisPrices, type LevelSource } from "../../backend/src/guards.js";
 import { factorsLine, FACTORS, marginQty, scoreEntry, scoreTag, sizeFraction, type Claims, type Confidence } from "./confidence.js";
 import { breakevenError, currentStop, planFromOrder, planFromPosition, type BreakevenStore } from "./breakeven.js";
 import { BLACKOUT_AFTER_MIN, BLACKOUT_BEFORE_MIN, eventForAsset, type EventRec } from "./events.js";
@@ -11,7 +11,9 @@ import { candleLines, fetchCandles } from "./context.js";
 import { MAX_ENTRY_NOTIONAL, MAX_MARGIN_FRAC } from "./constants.js";
 import type { Regime } from "./regime.js";
 export { MAX_ENTRY_NOTIONAL, MAX_MARGIN_FRAC };
-import { bracketsText, findBrackets, liqLines, maxLeverage, releverBrackets, releverHandover } from "./upkeep.js";
+import { chasePrice, parseBias, type ChaseStore } from "./chase.js";
+import { notify } from "./notify.js";
+import { afterTrouble, bracketsText, cancelQuiet, findBrackets, liqLines, maxLeverage, releverBrackets, releverHandover } from "./upkeep.js";
 import { planTune, tuneSchema, TUNE_KEYS, TUNES_PER_DAY, type TuneCfg } from "./tune.js";
 import { MAX_LEVERAGE } from "../../backend/src/limits.js";
 import { bracketError, capError, exposureUsd, leverageError, leverageGuardError, leverageChangeError, liquidationStopError, maxChangeLeverage, qtyError, triggerError, type EntryRecord } from "../../backend/src/schema.js";
@@ -21,13 +23,15 @@ const SEED_MS = 30_000;
 
 /** What the entry rules need from the outside: the live settings, candles, the event blackout and the day's entry / stop-out record. Unset = the rules are not applied (tests). */
 export interface EntryRules {
-  cfg: () => { minEntryOffsetPct: number; levelTolerancePct: number; minStopAtr: number; minRR: number; maxNewEntriesPerDay: number; reentryCooldownMin: number; minConfidence: number; catalystHorizonH: number; confidenceSize: { 3: number; 4: number; 5: number }; quietEntries?: boolean };
+  cfg: () => { minEntryOffsetPct: number; levelTolerancePct: number; minStopAtr: number; minRR: number; maxNewEntriesPerDay: number; reentryCooldownMin: number; minConfidence: number; catalystHorizonH: number; confidenceSize: { 3: number; 4: number; 5: number }; quietEntries?: boolean; chaseMaxSlipPct?: number };
   /** The asset's activity regime now. Unset = no regime rule (tests). */
   regime?: (asset: AssetId) => Regime;
   candles?: (asset: string, interval: string, hours: number) => Promise<Candle[]>;
   now?: () => number;
   blackout: () => { name: string } | null;
   entriesToday: () => number;
+  /** The agent's current journaled thesis bias (the last "BIAS long|short|flat" line): a chase must go with it. */
+  bias?: () => "long" | "short" | "flat" | null;
   /** The known scheduled events: an "event" level must be anchored to one. */
   events: () => EventRec[];
   /** Take one of the day's entry slots, atomically with the check; false when none is left. Release it when the order was not placed. */
@@ -49,6 +53,8 @@ export interface Ctx {
   /** Where breakeven plans live (the wake loop acts on them). Unset = the breakeven options are refused. */
   breakeven?: BreakevenStore;
   rules?: EntryRules;
+  /** Chases in flight (mode "chase" registers one; the wake loop re-prices it). Unset = no chase mode. */
+  chase?: ChaseStore;
   /** Self-tuning of the wake settings (tune_wakes). Unset = the tool does not exist. */
   tune?: { cfg: () => TuneCfg; anyActive: () => boolean; used: () => number; reserve: () => boolean; release: () => void; apply: (patch: Partial<TuneCfg>) => Promise<void> };
   /** A desk state fetched at the start of the tick: the first get_state reuses it (briefly, and never after a mutation). */
@@ -73,7 +79,7 @@ export function journalTo(file: string, dry: () => boolean) {
 interface Verified { now: number; closed4h: Candle[]; closed1d: Candle[]; thesisText: string }
 
 /** The entry rules that need more than the order itself: the event blackout, the daily and re-entry limits, and (shared with the server) the limit / RR / ATR / extreme guard, then the level anchor. */
-async function checkEntryRules(r: EntryRules, thesisFile: string, a: { asset: string; side: "long" | "short"; stop: number; take_profit: number; entry_price?: number; level?: number; level_source?: LevelSource }, mid: number): Promise<Verified> {
+async function checkEntryRules(r: EntryRules, thesisFile: string, a: { asset: string; side: "long" | "short"; stop: number; take_profit: number; entry_price?: number; level?: number; level_source?: LevelSource; mode?: "level" | "chase" }, mid: number): Promise<Verified> {
   const c = r.cfg(), now = r.now?.() ?? Date.now(), id = a.asset as AssetId;
   if (!c.quietEntries && r.regime?.(id) === "quiet") throw new Error(`${ASSETS[id].label} is in a quiet regime (no session window or scheduled event for it from 90 minutes before to its end): new entries are blocked there; manage existing positions, or place the limit at the next session's T-90 plan wake`);
   const ev = r.blackout();
@@ -81,8 +87,15 @@ async function checkEntryRules(r: EntryRules, thesisFile: string, a: { asset: st
   if (r.entriesToday() >= c.maxNewEntriesPerDay) throw new Error(`already ${r.entriesToday()} new entries today (max ${c.maxNewEntriesPerDay}): wait for tomorrow's UTC day`);
   const out = r.lastStopoutAt(id);
   if (out !== null && now - out < c.reentryCooldownMin * 60_000) throw new Error(`${ASSETS[id].label} stopped out ${Math.round((now - out) / 60_000)}m ago: no re-entry for ${c.reentryCooldownMin}m`);
-  const lim = limitEntryError(a.side, a.entry_price, mid, c.minEntryOffsetPct);
-  if (lim) throw new Error(lim);
+  const chase = a.mode === "chase";
+  if (chase) { // a chase goes WITH the thesis: the journaled bias is the authority
+    const bias = r.bias?.() ?? null;
+    if (bias !== a.side) throw new Error(`a chase must go with the current thesis bias: the journaled BIAS is ${bias ?? "missing"}, this order is ${a.side}. Journal your BIAS line first, or use mode "level"`);
+    if (a.level_source === "event") throw new Error(`in a chase, level / level_source anchor the STOP and must be thesis, 4h or 1d`);
+  } else {
+    const lim = limitEntryError(a.side, a.entry_price, mid, c.minEntryOffsetPct);
+    if (lim) throw new Error(lim);
+  }
   if (a.level === undefined || !a.level_source) throw new Error("level and level_source are required");
   if (a.level_source === "event" && !eventForAsset(r.events(), id, now)) throw new Error(`level_source "event" needs a known scheduled event for ${ASSETS[id].group} within the next 72h or the last 2h: none is in the digest`);
   const get = r.candles ?? fetchCandles;
@@ -92,12 +105,13 @@ async function checkEntryRules(r: EntryRules, thesisFile: string, a: { asset: st
   } catch (e) {
     throw new Error(`cannot verify the entry: candles unavailable (${(e as Error).message})`);
   }
-  const guard = entryGuardError({ side: a.side, entry: a.entry_price, mid, stop: a.stop, tp: a.take_profit, cfg: c, now, candles5m: c5, candles4h: c4h });
+  // a chase skips the offset, non-marketable and 60-minute extreme rules, and keeps reward:risk and the ATR stop floor
+  const guard = chase ? (rrError(a.entry_price!, a.stop, a.take_profit, c.minRR) ?? atrStopError(a.entry_price!, a.stop, atr(closedOnly(c4h, "4h", now)), c.minStopAtr)) : entryGuardError({ side: a.side, entry: a.entry_price, mid, stop: a.stop, tp: a.take_profit, cfg: c, now, candles5m: c5, candles4h: c4h });
   if (guard) throw new Error(guard);
   let thesisText = "";
   try { thesisText = readFileSync(thesisFile, "utf8"); } catch { /* no thesis file yet */ }
   const lvl = levelError({
-    entry: a.entry_price!, level: a.level, source: a.level_source, tolerancePct: c.levelTolerancePct, thesis: thesisPrices(thesisText),
+    entry: chase ? a.stop : a.entry_price!, level: a.level, source: a.level_source, tolerancePct: c.levelTolerancePct, thesis: thesisPrices(thesisText),
     swings4h: swingLevels(closedOnly(c4h, "4h", now), SWING_BARS["4h"]), swings1d: swingLevels(closedOnly(c1d, "1d", now), SWING_BARS["1d"]),
   });
   if (lvl) throw new Error(lvl);
@@ -131,7 +145,7 @@ const mid = (s: State, a: string): number => {
 const summary = (r: MutationResult) =>
   JSON.stringify({ ok: r.ok, orderIds: r.orderIds, cancelled: r.cancelled, failed: r.failed, warning: r.warning });
 
-export function makeTools({ client, dry, paused, journal, thesisFile, seed, breakeven, rules, tune }: Ctx): ToolSpec[] {
+export function makeTools({ client, dry, paused, journal, thesisFile, seed, breakeven, rules, tune, chase: chases }: Ctx): ToolSpec[] {
   const seededAt = Date.now();
   const takeSeed = () => { const s = seed && Date.now() - seededAt < SEED_MS ? seed : undefined; seed = undefined; return s; };
   // get_state shows leverage from a per-tick cache (makeTools runs per tick); open_bracket never trusts it and re-reads right before its guard.
@@ -238,15 +252,22 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
           rr: z.string().max(200).describe("reward:risk to the take profit; \"\" = not claimed"),
         }).describe("one short piece of evidence per factor; the code scores them (only the narrative depends on your quote)"),
         leverage: z.number().int().min(1).max(MAX_LEVERAGE).describe("REQUIRED: the whole leverage for this trade, 1 to the market's maximum. Choose it deliberately (it is a conviction tool); the stop must stay inside the liquidation buffer at it. Set before the entry fills; fixed once the asset has a position"),
+        mode: z.enum(["level", "chase"]).optional().describe("\"level\" (default): a limit resting at the level. \"chase\": get filled in the direction of the thesis now: only with the journaled BIAS on this side and a catalyst (session or event); level / level_source then anchor the STOP (thesis, 4h or 1d); the code places a limit at the touch and re-prices it every poll until filled or abandoned"),
+        replaces: z.string().optional().describe("optional: cancel your own resting entry on this asset and side first, in the same step (one entry slot): its entry price, or \"all\""),
         breakeven_at: z.number().positive().optional().describe("optional: once the price crosses this (between entry and take profit) the stop is moved to the entry, by code, without waking you"),
         reason,
       }),
-      run: async (a: { asset: string; side: "long" | "short"; quantity: number; stop: number; take_profit: number; entry_price?: number; level?: number; level_source?: LevelSource; confidence?: Claims; leverage?: number; breakeven_at?: number; reason: string }) => {
+      run: async (a: { asset: string; side: "long" | "short"; quantity: number; stop: number; take_profit: number; entry_price?: number; level?: number; level_source?: LevelSource; confidence?: Claims; leverage?: number; mode?: "level" | "chase"; replaces?: string; breakeven_at?: number; reason: string }) => {
         guardAsset(a.asset);
         const bad = qtyError(a.asset as AssetId, a.quantity);
         if (bad) throw new Error(bad);
         const s = await client.state();
-        const px = a.entry_price ?? mid(s, a.asset);
+        const chase = a.mode === "chase";
+        if (chase && (!rules || !chases)) throw new Error("mode chase is not available here");
+        if (chase && a.breakeven_at !== undefined) throw new Error("breakeven_at is not available in a chase (the entry order is re-priced): arm set_breakeven once it fills");
+        const px = chase ? chasePrice(a.side, mid(s, a.asset), rules!.cfg().chaseMaxSlipPct ?? 0.05) : (a.entry_price ?? mid(s, a.asset));
+        const old = a.replaces ? findBrackets(s.orders).filter((b) => b.asset === a.asset && b.side === a.side && (/^all/i.test(a.replaces!) || Math.abs(b.price - Number(a.replaces)) / b.price < 0.001)) : [];
+        if (a.replaces && !old.length) throw new Error(`replaces: no resting ${a.side} entry on ${a.asset} matches "${a.replaces}"`);
         const err = bracketError(a.side, px, a.stop, a.take_profit);
         if (err) throw new Error(err);
         if (a.breakeven_at !== undefined) {
@@ -256,7 +277,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
           if (a.side === "long" ? a.breakeven_at >= a.take_profit : a.breakeven_at <= a.take_profit) throw new Error("breakeven_at must be before the take profit");
         }
         const id = a.asset as AssetId;
-        const verified = rules ? await checkEntryRules(rules, thesisFile, a, mid(s, a.asset)) : null;
+        const verified = rules ? await checkEntryRules(rules, thesisFile, { ...a, entry_price: chase ? px : a.entry_price }, mid(s, a.asset)) : null;
         const cfg = (await client.leverage()).find((l) => l.asset === a.asset);
         if (!cfg || !leverageOk(cfg)) throw new Error(`no leverage known for ${a.asset}${cfg && !leverageOk(cfg) ? `: ${cfg.error}` : ""}`);
         // The agent chooses the leverage (the schema requires it; a direct caller without one gets the highest at which the stop passes).
@@ -276,8 +297,9 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
         const guard = leverageGuardError({ asset: id, side: a.side, ref: px, stop: a.stop, leverage: lev, marginMode: cfg.marginMode });
         if (guard) throw new Error(`${guard}${hasPosition && asked !== lev ? ` (${label} has a position, so its leverage stays ${lev}x)` : ""}; ${best === null ? "no leverage fits this stop: move it" : `the highest leverage that passes for this stop is ${best}x`}`);
         // margin: what the resting brackets that get re-placed under the new leverage will need changes with it
-        const rel = relever ? findBrackets(s.orders).filter((b) => b.asset === a.asset) : [];
-        const used = Number(s.account.totalInitialMargin) + rel.reduce((x, b) => x + (b.qty * b.price) / lev - (b.qty * b.price) / cfg.leverage, 0);
+        const gone = new Set(old.map((b) => b.entryId)); // the entries being replaced free their margin
+        const rel = relever ? findBrackets(s.orders).filter((b) => b.asset === a.asset && !gone.has(b.entryId)) : [];
+        const used = Number(s.account.totalInitialMargin) - old.reduce((x, b) => x + (b.qty * b.price) / cfg.leverage, 0) + rel.reduce((x, b) => x + (b.qty * b.price) / lev - (b.qty * b.price) / cfg.leverage, 0);
         // Confidence: scored in code, gates the entry and sizes it as a share of what the margin cap allows.
         let qty = a.quantity, conf: Confidence | null = null, sizeNote = "";
         if (rules && verified) {
@@ -287,6 +309,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
             claims: { level: "", catalyst: "", htf: "", narrative: "", rr: "", ...(a.confidence ?? {}) }, thesisText: verified.thesisText, closed4h: verified.closed4h, closed1d: verified.closed1d, events: rules.events(), digest: rules.digest(),
           });
           const lines = FACTORS.map((f) => `${f}: ${conf!.factors[f].ok ? "yes" : "NO"} (${conf!.factors[f].why})`).join("; ");
+          if (chase && !conf.factors.catalyst.ok) throw new Error(`a chase needs a catalyst: ${conf.factors.catalyst.why}`);
           if (conf.score < c.minConfidence) throw new Error(`confidence ${conf.score}/5 is below the minimum ${c.minConfidence}: ${lines}`);
           const dec = ASSETS[id].szDecimals, d = 10 ** dec;
           const allowed = Math.floor(marginQty(Number(s.account.balance), used, MAX_MARGIN_FRAC, lev, px, dec) * sizeFraction(conf.score, c.confidenceSize) * d + 1e-9) / d;
@@ -305,8 +328,18 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
         let placed: MutationResult | undefined;
         let out: string;
         try {
+          let st2 = s;
+          if (old.length && !paused() && !dry()) { // replace the stale entry: cancel it first (its legs go with it), and look before going on
+            for (const b of old) await cancelQuiet(client, b.entryId, `replaced: ${a.reason}`.slice(0, 480));
+            st2 = await client.state();
+            if (st2.positions.some((p) => p.asset === a.asset) || st2.orders.some((o) => o.asset === a.asset && o.status === "partially_filled")) {
+              const t = await afterTrouble({ client, journal, fail: noteIssue }, { asset: a.asset, from: cfg.leverage, to: cfg.leverage, brackets: old }, new Set(), "replaced");
+              throw new Error(`the entry being replaced filled meanwhile: nothing new placed. ${t.emergency.join("; ")} Check get_state and the position's stop`);
+            }
+            journal(`REPLACED ${a.side} ${a.asset} entry ${bracketsText(old)}`);
+          }
           if (relever) { // the one live change before the entry itself: every check that can refuse has run, the slot is held
-            const done = await applyLeverage(id, cfg.leverage, want, `for the entry: ${a.reason}`, s);
+            const done = await applyLeverage(id, cfg.leverage, want, `for the entry: ${a.reason}`, st2);
             levs = undefined;
             if (!/^(PAUSED|DRY_RUN)/.test(done)) { // really changed: read it back before placing
               const now = (await client.leverage()).find((l) => l.asset === a.asset);
@@ -315,8 +348,8 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
           }
           const tag = conf ? `[${scoreTag(conf)}] ` : "";
           out = await mutate(
-            `OPEN ${a.side} ${a.asset} qty=${qty} ${lev}x entry=${a.entry_price ?? "MKT"} SL=${a.stop} TP=${a.take_profit}${a.breakeven_at ? ` BE@${a.breakeven_at}` : ""} ${tag}| ${a.reason}`,
-            async () => (placed = await client.bracket({ asset: a.asset as AssetId, side: a.side, quantity: qty, stop: a.stop, takeProfit: a.take_profit, entryPrice: a.entry_price, note: `${tag}${a.reason}`.slice(0, 500) })),
+            `${chase ? "CHASE " : ""}OPEN ${a.side} ${a.asset} qty=${qty} ${lev}x entry=${chase ? px : a.entry_price ?? "MKT"} SL=${a.stop} TP=${a.take_profit}${a.breakeven_at ? ` BE@${a.breakeven_at}` : ""} ${tag}| ${a.reason}`,
+            async () => (placed = await client.bracket({ asset: a.asset as AssetId, side: a.side, quantity: qty, stop: a.stop, takeProfit: a.take_profit, entryPrice: chase ? px : a.entry_price, note: `${tag}${a.reason}`.slice(0, 500), ...(chase && { upkeep: true }) })), // a chase is marketable on purpose: structural guards only
           );
         } catch (e) {
           rules?.releaseEntry();
@@ -324,6 +357,11 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
         }
         if (!placed) { rules?.releaseEntry(); return out; } // paused or dry: nothing was placed, the slot goes back
         const entryId = placed.orderIds[0]; // the bracket is entry, stop, take profit, in that order
+        if (chase && entryId) {
+          chases!.add({ id: `${a.asset}|${a.side}|${Date.now()}`, asset: a.asset, side: a.side, qty, stop: a.stop, tp: a.take_profit, leverage: lev, firstPx: px, startedAt: rules!.now?.() ?? Date.now(), entryId, px });
+          journal(`CHASE started ${a.side} ${a.asset} qty=${qty} limit ${px} SL ${a.stop} TP ${a.take_profit} ${lev}x`);
+          notify({ priority: "high", tags: ["runner"], title: `${labelOf(a.asset)} ${a.side} chase started`, body: `qty ${qty} limit ${px}, stop ${a.stop}, TP ${a.take_profit}, ${lev}x` });
+        }
         if (conf && entryId) rules?.logEntry({ orderId: entryId, asset: a.asset, side: a.side, score: conf.score, factors: FACTORS.filter((f) => conf!.factors[f].ok).join(","), qty, leverage: lev, at: new Date().toISOString() });
         if (a.breakeven_at !== undefined) {
           if (entryId) breakeven!.add(planFromOrder({ orderId: entryId, asset: a.asset, side: a.side, at: a.breakeven_at }, s.positions));

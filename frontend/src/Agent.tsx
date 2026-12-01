@@ -10,7 +10,7 @@ import { Badge, Button, DataTable, EmptyBlock, ErrorBlock, NoteBlock, Panel, Sta
 const KEYS = Object.keys(CONFIG_BOUNDS) as (keyof typeof CONFIG_BOUNDS)[];
 const LABELS: Record<(typeof KEYS)[number], string> = {
   tickSeconds: "Tick every (s, fallback)", movePct: "Wake on move (%, no-ATR fallback)", nearPct: "Wake near level (%)",
-  moveAtr: "Wake on move (x 1h ATR)", approachAtr: "Wake on level approach (x 1h ATR)", activeTickSeconds: "Tick every, active regime (s)", quietTickSeconds: "Tick every, quiet regime (s)", minGapSeconds: "Min gap (s)", pollSeconds: "Poll every (s)", targetLeverage: "Target leverage (x, unused: the agent picks per trade)",
+  moveAtr: "Wake on move (x 1h ATR)", approachAtr: "Wake on level approach (x 1h ATR)", activeTickSeconds: "Tick every, active regime (s)", quietTickSeconds: "Tick every, quiet regime (s)", chaseMaxSlipPct: "Chase: limit through the mid (%)", chaseMaxPct: "Chase: abandon after a run of (%)", chaseMaxMin: "Chase: abandon after (min)", minGapSeconds: "Min gap (s)", pollSeconds: "Poll every (s)", targetLeverage: "Target leverage (x, unused: the agent picks per trade)",
   newsEveryMinutes: "News search every (min)", staleSetupHours: "Stale entry after (h)", maxEntryDistancePct: "Max entry distance (%)",
   dailyBudgetUsd: "Daily LLM budget ($)", maxQuietHours: "Max quiet hours",
   minEntryOffsetPct: "Min entry offset from mid (%)", levelTolerancePct: "Level tolerance (%)", minStopAtr: "Min stop (x 4h ATR)", minRR: "Min reward:risk",

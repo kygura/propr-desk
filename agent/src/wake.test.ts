@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { approaching, unarm, classifyWake, fetchDesk, fetchMids, wakeReason, type Snap, type WakeCfg, type WakeCtx } from "./wake";
+import { approaching, missedFills, unarm, classifyWake, fetchDesk, fetchMids, wakeReason, type Snap, type WakeCfg, type WakeCtx } from "./wake";
 
 const cfg: WakeCfg = { movePct: 0.35, nearPct: 0.15, minGapSec: 180, tickSec: 1800 };
 const T0 = 1_000_000_000_000;
@@ -156,5 +156,36 @@ describe("approach delivery", () => {
     unarm(wake, c.armed);
     expect(c.armed.size).toBe(0);
     expect(approaching(lv, { "xyz:SP500": 7012, "xyz:XYZ100": 27400 }, { "xyz:SP500": 7021, "xyz:XYZ100": 27450 }, c, 0.5)).toHaveLength(2);
+  });
+});
+
+describe("missed fill: the thesis moves away from a resting entry", () => {
+  const ctx = (o: Partial<WakeCtx> = {}): WakeCtx => ({ atr: { "xyz:SP500": 10 }, quiet: new Set(), armed: new Set(), missed: new Map(), brackets: [{ orderId: "e1", asset: "xyz:SP500", side: "short", price: 7100 }], ...o });
+  const at = (sp: number) => ({ "xyz:SP500": sp });
+  test("a short entry above a price that fell 1 ATR since the review wakes once; not for less, not against the order's side", () => {
+    const c = ctx();
+    expect(missedFills(c, at(7050), at(7041), 1000)).toEqual([]); // 0.9 ATR
+    expect(missedFills(c, at(7050), at(7040), 1000)).toEqual(["missed fill: SP500 short limit 7100 now 6.0 ATR away, thesis moving without us"]);
+    expect(missedFills(ctx({ brackets: [{ orderId: "e2", asset: "xyz:SP500", side: "long", price: 7100 }] }), at(7050), at(7040), 1000)).toEqual([]); // a long entry above the price is not "behind" the thesis side move
+    expect(missedFills(ctx({ brackets: [{ orderId: "e3", asset: "xyz:SP500", side: "short", price: 7030 }] }), at(7050), at(7040), 1000)).toEqual([]); // price already through the short's limit: it would have filled
+  });
+  test("a long entry below a rising price", () => {
+    const c = ctx({ brackets: [{ orderId: "e4", asset: "xyz:SP500", side: "long", price: 6990 }] });
+    expect(missedFills(c, at(7020), at(7030), 1000)).toEqual(["missed fill: SP500 long limit 6990 now 4.0 ATR away, thesis moving without us"]);
+  });
+  test("once per order per 60 minutes", () => {
+    const c = ctx();
+    expect(missedFills(c, at(7050), at(7040), 0)).toHaveLength(1);
+    expect(missedFills(c, at(7050), at(7030), 59 * 60_000)).toEqual([]);
+    expect(missedFills(c, at(7050), at(7030), 61 * 60_000)).toHaveLength(1);
+  });
+  test("just after a session / event open half an ATR is enough", () => {
+    expect(missedFills(ctx({ justOpened: new Set(["xyz:SP500"]) }), at(7050), at(7045), 1000)).toHaveLength(1);
+    expect(missedFills(ctx(), at(7050), at(7045), 1000)).toEqual([]);
+  });
+  test("through wakeReason: a hard 'missed' wake the classifier and the triggers understand", () => {
+    const w = wakeReason({ ...cfg, moveAtr: 5 }, snap(T0, 7050), snap(T0 + min(10), 7040), [], ctx())!;
+    expect(w).toContain("missed fill: SP500 short limit 7100");
+    expect(classifyWake(w)[0]!.kind).toBe("missed");
   });
 });

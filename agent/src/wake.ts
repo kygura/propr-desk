@@ -10,7 +10,27 @@ export type LevelKind = "order" | "stop" | "thesis";
 export interface Level { asset: string; px: number; kind?: LevelKind }
 export interface WakeCfg { movePct: number; nearPct: number; minGapSec: number; tickSec: number; /** 1h-ATR move multiple (movePct is the fallback without an ATR). */ moveAtr?: number; /** Wake when within this many 1h ATRs of a level, moving toward it. */ approachAtr?: number }
 /** Per-asset volatility and regime for the ATR triggers. `armed` holds the levels already announced (one wake per approach); it is mutated. */
-export interface WakeCtx { atr: Record<string, number | null | undefined>; quiet: ReadonlySet<string>; armed: Set<string> }
+export interface WakeCtx {
+  atr: Record<string, number | null | undefined>; quiet: ReadonlySet<string>; armed: Set<string>;
+  /** Resting entry brackets, with the time each last woke us as "missed fill" (once per order per hour; mutated), and the assets within 30 min after a session / event T+0. */
+  brackets?: { orderId: string; asset: string; side: "long" | "short"; price: number }[]; missed?: Map<string, number>; justOpened?: ReadonlySet<string>;
+}
+export const MISSED_ATR = 1, MISSED_OPEN_ATR = 0.5, MISSED_EVERY_MS = 60 * 60_000;
+
+/** Resting entries whose price is running away from them in the direction of their own thesis side (a short above a falling price, a long below a rising one) by 1 ATR since the last review, or 0.5 ATR just after an open; once per order per hour. */
+export function missedFills(ctx: WakeCtx, last: Mids, cur: Mids, now: number): string[] {
+  const out: string[] = [];
+  for (const b of ctx.brackets ?? []) {
+    const [from, to, a] = [last[b.asset], cur[b.asset], ctx.atr[b.asset]];
+    if (!from || !to || !a || (ctx.missed?.get(b.orderId) ?? -Infinity) > now - MISSED_EVERY_MS) continue;
+    const away = b.side === "short" ? from - to : to - from, behind = b.side === "short" ? b.price > to : b.price < to; // the thesis side's move since the review, and the order still on its own side of the price
+    if (behind && away >= (ctx.justOpened?.has(b.asset) ? MISSED_OPEN_ATR : MISSED_ATR) * a) {
+      ctx.missed?.set(b.orderId, now);
+      out.push(`missed fill: ${short(b.asset)} ${b.side} limit ${b.price} now ${(Math.abs(b.price - to) / a).toFixed(1)} ATR away, thesis moving without us`);
+    }
+  }
+  return out;
+}
 /** In the quiet regime the move threshold is this many times higher. */
 export const QUIET_MULT = 2;
 /** A level re-arms once price is more than this many ATRs away. */
@@ -69,6 +89,10 @@ export function wakeReason(cfg: WakeCfg, last: Snap, cur: Snap, levels: Level[],
     // Only on entering the zone: price already hovering there at the last tick must not re-wake every min gap.
     if (Math.abs(pct(to, px)) <= cfg.nearPct && !(from && Math.abs(pct(from, px)) <= cfg.nearPct)) return `${short(asset)} ${to} within ${cfg.nearPct}% of order level ${px}`;
   }
+  if (ctx) {
+    const missed = missedFills(ctx, last.mids, cur.mids, cur.at);
+    if (missed.length) return missed.join(" | ");
+  }
   if (ctx && cfg.approachAtr) {
     const hits = approaching(levels, last.mids, cur.mids, ctx, cfg.approachAtr);
     if (hits.length) return hits.join(" | ");
@@ -76,7 +100,7 @@ export function wakeReason(cfg: WakeCfg, last: Snap, cur: Snap, levels: Level[],
   return cur.at - last.at >= cfg.tickSec * 1000 ? "scheduled" : null;
 }
 
-export type WakeKind = "scheduled" | "startup" | "manual" | "position-open-close" | "position-change" | "event" | "session" | "move" | "level" | "approach" | "upkeep" | "other";
+export type WakeKind = "scheduled" | "startup" | "manual" | "position-open-close" | "position-change" | "event" | "session" | "move" | "level" | "approach" | "upkeep" | "missed" | "other";
 export interface WakeInfo { kind: WakeKind; /** the move in percent, for kind "move" */ pct?: number; /** the market named, for kind "move" and "approach" */ label?: string; /** the kind of level, for kind "approach" */ level?: LevelKind; text: string }
 
 /** The one place that reads a wake reason back (it is the inverse of wakeReason and the event / session wakes): a wake may join several moments with " | ". */
@@ -90,6 +114,7 @@ export function classifyWake(wake: string): WakeInfo[] {
     if (/^position /.test(text)) return { kind: "position-change", text };
     if (/^event T[-+]\d+:/.test(text)) return { kind: "event", text };
     if (/^session T[-+]\d+:/.test(text)) return { kind: "session", text };
+    if (/^missed fill: /.test(text)) return { kind: "missed", text };
     if (/^upkeep: /.test(text)) return { kind: "upkeep", text };
     if (/ of order level /.test(text)) return { kind: "level", text };
     if (text === "manual" || text === "scheduled" || text === "startup") return { kind: text, text };

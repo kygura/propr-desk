@@ -9,6 +9,7 @@ import type { EntryRecord } from "../../backend/src/schema";
 import { createBreakevenStore } from "./breakeven";
 import { marginQty } from "./confidence";
 import { makeTools, MAX_ENTRY_NOTIONAL } from "./tools";
+import { chasePrice, createChaseStore, type ChaseStore } from "./chase";
 
 const realFetch = globalThis.fetch;
 let fetched: string[]; // every URL anything tried to fetch
@@ -506,10 +507,10 @@ describe("entry rules: limits at levels, with a real stop and a reason", () => {
   const thesisPath = join(mkdtempSync(join(tmpdir(), "thesis-rules-")), "THESIS.md");
   writeFileSync(thesisPath, "## Thesis\nbearish\n\n## Levels\n| | SP500 |\n|-|-|\n| 61.8% | 6992 |\n| Shelf | 7398-7437 |\n");
   let entries: number, stopout: number | null, blackout: { name: string } | null, events: EventRec[], released: number, digest: string | null, logged: EntryRecord[];
-  const open = (candles = series(), client: DeskClient = fakeClient(), over: { dry?: boolean; cfg?: Partial<typeof cfg> } = {}) => {
+  const open = (candles = series(), client: DeskClient = fakeClient(), over: { dry?: boolean; cfg?: Partial<typeof cfg>; bias?: "long" | "short" | "flat" | null; chase?: ChaseStore } = {}) => {
     const t = makeTools({
-      client, dry: () => over.dry ?? false, paused: () => false, journal: () => {}, thesisFile: thesisPath,
-      rules: { cfg: () => ({ ...cfg, ...over.cfg }), candles, now: () => NOW, blackout: () => blackout, events: () => events, entriesToday: () => entries, reserveEntry: () => (entries < cfg.maxNewEntriesPerDay ? (entries++, true) : false), releaseEntry: () => { entries--; released++; }, lastStopoutAt: () => stopout, digest: () => digest, logEntry: (e) => void logged.push(e) },
+      client, dry: () => over.dry ?? false, paused: () => false, journal: () => {}, thesisFile: thesisPath, chase: over.chase,
+      rules: { bias: () => over.bias ?? null, cfg: () => ({ ...cfg, ...over.cfg }), candles, now: () => NOW, blackout: () => blackout, events: () => events, entriesToday: () => entries, reserveEntry: () => (entries < cfg.maxNewEntriesPerDay ? (entries++, true) : false), releaseEntry: () => { entries--; released++; }, lastStopoutAt: () => stopout, digest: () => digest, logEntry: (e) => void logged.push(e) },
     }).find((x) => x.name === "open_bracket")!;
     return (i: object) => t.run(i);
   };
@@ -529,6 +530,45 @@ describe("entry rules: limits at levels, with a real stop and a reason", () => {
     await quiet({ quietEntries: true }, "quiet");
     await quiet({}, "active");
     expect(sent).toHaveLength(2);
+  });
+
+  describe("mode chase: go with the thesis, now", () => {
+    // a short chase at 6996.5 (the mid 7000 less 0.05%), its STOP anchored on the thesis' 7437, 5x so the 6% stop fits the liquidation buffer
+    const chaseShort = { asset: "xyz:SP500", side: "short", quantity: 1, stop: 7437, take_profit: 6000, level: 7437, level_source: "thesis", leverage: 5, mode: "chase", confidence: { level: "", catalyst: "", htf: "", narrative: "", rr: "" }, reason: "t" };
+    test("allowed with the journaled bias on its side: a marketable limit at the touch, structural guards only, one chase registered, one slot", async () => {
+      const store = createChaseStore(null);
+      await open(series(), fakeClient(), { bias: "short", chase: store })(chaseShort);
+      expect(chasePrice("short", 7000, 0.05)).toBe(6996.5);
+      const placed = sent.find((x) => x.tool === "bracket")!;
+      expect(placed.args).toMatchObject({ side: "short", entryPrice: 6996.5, stop: 7437, takeProfit: 6000, upkeep: true });
+      expect(store.all()).toMatchObject([{ asset: "xyz:SP500", side: "short", firstPx: 6996.5, px: 6996.5, stop: 7437, leverage: 5, entryId: "o1" }]);
+      expect(entries).toBe(1);
+    });
+    test("refused against the bias, with no bias journaled, or on flat; the level-mode rules still apply to mode level", async () => {
+      const run = (bias: "long" | "short" | "flat" | null) => open(series(), fakeClient(), { bias, chase: createChaseStore(null) })(chaseShort);
+      await expect(run("long")).rejects.toThrow("a chase must go with the current thesis bias: the journaled BIAS is long");
+      await expect(run(null)).rejects.toThrow("BIAS is missing");
+      await expect(run("flat")).rejects.toThrow("BIAS is flat");
+      await expect(open(series(), fakeClient(), { bias: "short" })({ ...chaseShort, mode: "level" })).rejects.toThrow("must be limit orders"); // level mode keeps its rules
+      expect(sent).toEqual([]);
+    });
+    test("needs a catalyst and the minimum confidence; the stop must sit on a real level", async () => {
+      await expect(open(series(), fakeClient(), { bias: "short", chase: createChaseStore(null), cfg: { catalystHorizonH: 0.01 } })(chaseShort)).rejects.toThrow("a chase needs a catalyst");
+      await expect(open(series(), fakeClient(), { bias: "short", chase: createChaseStore(null), cfg: { minConfidence: 5 } })(chaseShort)).rejects.toThrow("below the minimum 5");
+      await expect(open(series(), fakeClient(), { bias: "short", chase: createChaseStore(null) })({ ...chaseShort, stop: 7440, level: 7500 })).rejects.toThrow("not within");
+      await expect(open(series(), fakeClient(), { bias: "short", chase: createChaseStore(null) })({ ...chaseShort, level_source: "event" })).rejects.toThrow("must be thesis, 4h or 1d");
+      await expect(open(series(), fakeClient(), { bias: "short", chase: createChaseStore(null) })({ ...chaseShort, take_profit: 6900 })).rejects.toThrow("reward:risk");
+      expect(sent).toEqual([]);
+    });
+    test("replaces cancels the stale resting entry in the same step, then places the chase; one slot", async () => {
+      const w = world({ orders: shortBracket() });
+      const store = createChaseStore(null);
+      await open(series(), w.client, { bias: "short", chase: store })({ ...chaseShort, replaces: "7424.9" });
+      expect(sent.map((x) => x.tool === "setLeverage" ? `lev ${x.args.leverage}` : x.tool)).toEqual(["cancel", "lev 5", "bracket"]); // the old entry (its legs went with it), the leverage on the now clear asset, the chase
+      expect(sent[0]!.args.orderId).toBe("e1");
+      expect(entries).toBe(1);
+      await expect(open(series(), world({ orders: shortBracket() }).client, { bias: "short", chase: store })({ ...chaseShort, replaces: "7000" })).rejects.toThrow('no resting short entry on xyz:SP500 matches "7000"');
+    });
   });
 
   test("the entry slot goes back if the leverage change that precedes the entry fails", async () => {

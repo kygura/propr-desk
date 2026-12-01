@@ -16,10 +16,11 @@ import { eventLine, parseEvents } from "./events.js";
 import { detectStopouts, snapshotSeen } from "./entries.js";
 import { decide } from "./decide.js";
 import { nextSessions } from "./sessions.js";
-import { anyActive, quietAssets, regimeLine, regimes } from "./regime.js";
+import { anyActive, justOpened, quietAssets, regimeLine, regimes } from "./regime.js";
+import { createChaser, createChaseStore, parseBias, type ChaseStore } from "./chase.js";
 import { levelsInReach, thesisLevels } from "./levels.js";
 import { applyTune, TUNE_KEYS, TUNES_PER_DAY, type TuneCfg } from "./tune.js";
-import { createUpkeep } from "./upkeep.js";
+import { createUpkeep, findBrackets } from "./upkeep.js";
 import { notify, positionAlert, setNotifyDry } from "./notify.js";
 import { buildSnapshot, parseScreen, triggers } from "./screen.js";
 import { capReached, createSoftGate } from "./soft.js";
@@ -103,6 +104,9 @@ const gate = createSoftGate();
 const escalationTimes: number[] = []; // when the LLM was last woken, for the hourly cap
 let breakevens!: BreakevenStore; // set in main()
 let upkeep!: ReturnType<typeof createUpkeep>; // set in main()
+let chases!: ChaseStore; // set in main()
+let chaser!: ReturnType<typeof createChaser>; // set in main()
+const missedAt = new Map<string, number>(); // resting entry -> when its "missed fill" last woke us
 
 /** The entry rules, read live from the desk config and the ledger. */
 const entryRules = (): EntryRules => ({
@@ -115,6 +119,7 @@ const entryRules = (): EntryRules => ({
   lastStopoutAt: (asset) => ledger.state.stopouts[asset] ?? null,
   digest: () => ledger.state.news?.text ?? null,
   logEntry: (e) => ledger.logEntry(e),
+  bias: () => (existsSync(JOURNAL) ? parseBias(readFileSync(JOURNAL, "utf8")) : null),
   regime: (asset: AssetId) => regimeNow()[asset],
 });
 
@@ -203,7 +208,7 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
   const left = END.getTime() - nowMs;
   const header = `Competition ends in ${Math.floor(left / 86_400_000)}d ${Math.floor((left % 86_400_000) / 3_600_000)}h. Escalated because: ${why}\n\n${settingsText(cfg)}\n\n${snapshotText}\n\n` +
     `Full thesis (THESIS.md, may be stale):\n${loadThesis(playbook)}\n\nRecent journal:\n${tail(15)}\n`;
-  const baseTools = (seed?: typeof state) => makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS, seed, breakeven: breakevens, rules: entryRules(), tune: ONCE ? undefined : tuneCtx(desk) })
+  const baseTools = (seed?: typeof state) => makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS, seed, breakeven: breakevens, rules: entryRules(), chase: chases, tune: ONCE ? undefined : tuneCtx(desk) })
     .map((t) => betaZodTool({ name: t.name, description: t.description, inputSchema: t.inputSchema, run: t.run }));
   const run = await runTier(anthropic, {
     tier, cfg, system: systemPrompt(playbook), header, pay, journal, state,
@@ -293,12 +298,13 @@ async function waitForWake(desk: DeskClient, last: Snap): Promise<Wake> {
         ledger.setSeen(snapshotSeen(full, orders, mids));
       }
       await breakevenPass(desk, { positions: full, orders }, mids); // code, not LLM: a crossed breakeven moves the stop to the entry
+      try { await chaser(); } catch (e) { console.error("chase pass failed:", (e as Error).message); } // code, not LLM: re-price or abandon the chases in flight
       try { await upkeep({ positions: full, orders }); } catch (e) { console.error("upkeep pass failed:", (e as Error).message); } // code, not LLM: stops and entries inside the liquidation buffer
       const { activeTickSeconds, quietTickSeconds, movePct, moveAtr, approachAtr, nearPct, minGapSeconds: minGapSec } = ctl.cfg;
       const reg = regimeNow(), atr = await atrs();
       const quiet = quietAssets(reg, [...full, ...orders]);
       const tickSec = anyActive(reg) ? activeTickSeconds : quietTickSeconds; // scheduled backstop: often while a market is active, rarely when all are quiet
-      const reason = wakeReason({ tickSec, movePct, moveAtr, approachAtr, nearPct, minGapSec }, last, { at, mids, positions }, [...levels, ...thesis], { atr, quiet, armed });
+      const reason = wakeReason({ tickSec, movePct, moveAtr, approachAtr, nearPct, minGapSec }, last, { at, mids, positions }, [...levels, ...thesis], { atr, quiet, armed, brackets: findBrackets(orders).map((b) => ({ orderId: b.entryId, asset: b.asset, side: b.side, price: b.price })), missed: missedAt, justOpened: justOpened(at, ledger.state.events) });
       if (reason) {
         const alert = positionAlert(reason, mids, full, lastPnl); // opened / closed / changed: a phone alert from what this poll already holds
         if (alert) notify(alert);
@@ -328,6 +334,8 @@ async function main() {
   breakevens = createBreakevenStore(join(STATE_DIR, "breakeven.json"));
   ctl = createControl(desk, ENV_DRY, { stateFile: CONFIG_FILE, offline: ONCE, journal, budget: () => ledger.info(ctl.cfg.dailyBudgetUsd), recentEntries: () => ledger.state.entryLog.slice(-5), sessions: () => nextSessions(Date.now(), 4), regime: () => regimeLine(regimeNow()), events: () => ledger.upcoming(5).map((e) => ({ at: new Date(e.t).toISOString().slice(0, 16) + "Z", name: e.name.slice(0, 100), markets: e.markets.slice(0, 100) })) });
   const moveStop = makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS }).find((t) => t.name === "move_stop")!;
+  chases = createChaseStore(join(STATE_DIR, "chases.json"));
+  chaser = createChaser({ client: desk, store: chases, cfg: () => ctl.cfg, journal, fail: noteIssue });
   upkeep = createUpkeep({ client: desk, moveStop: (a) => moveStop.run(a), dry: ctl.dry, paused: () => ctl.paused, journal, fail: noteIssue, breakeven: breakevens, escalate: (why) => { upkeepWake ??= `upkeep: ${why}`; } });
   setNotifyDry(() => ctl.dry());
   console.log(`config source: ${await ctl.start()}`); // desk down: saved config, else paused

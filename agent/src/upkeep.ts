@@ -101,7 +101,7 @@ export function liqLines(s: Book, levs: LeverageEntry[]): string[] {
 export const bracketsText = (bs: Bracket[]) => bs.map((b) => `${b.side} ${b.qty} @ ${b.price} SL ${b.stop} TP ${b.tp}`).join("; ");
 
 /** A cancel that finds the order already gone (cancelled with its parent entry, filled, expired) is a success. */
-async function cancelQuiet(client: Pick<DeskClient, "cancel">, id: string, note: string): Promise<void> {
+export async function cancelQuiet(client: Pick<DeskClient, "cancel">, id: string, note: string): Promise<void> {
   try {
     const r = await client.cancel({ orderId: id, note });
     const bad = r.failed?.find((f) => !GONE.test(f.error));
@@ -132,7 +132,7 @@ export function pickBracket(brackets: Bracket[], side: Side, entryPrice: number)
  * After a relever went wrong (an entry filled, or a step failed): look at the account as it is NOW. A position without a stop gets an emergency stop at the stop of the bracket it
  * came from; if the price has already crossed that stop, the position is closed at market instead (reduce-only). Brackets that are resting or filled are not "not placed".
  */
-async function afterTrouble(d: ReleverDeps, fix: EntryFix, placed: Set<string>, note: string): Promise<{ notPlaced: Bracket[]; emergency: string[] }> {
+export async function afterTrouble(d: ReleverDeps, fix: EntryFix, placed: Set<string>, note: string): Promise<{ notPlaced: Bracket[]; emergency: string[] }> {
   const label = labelOf(fix.asset), id = fix.asset as keyof typeof ASSETS;
   try {
     const cur = await d.client.state(), emergency: string[] = [];
