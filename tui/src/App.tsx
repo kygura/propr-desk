@@ -1,7 +1,7 @@
 import { Box, Text, useApp, useInput, useWindowSize } from "ink";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import type { AgentView, DeskClient, MutationResult, Order, Position, State } from "../../client/src/index.js";
-import { ago, todayCost } from "../../frontend/src/agent-lib.js";
+import { ago, health, todayCost } from "../../frontend/src/agent-lib.js";
 import { closeQty, DECIMALS } from "../../frontend/src/qty.js";
 import { ASSETS, emptyTicket, FIELDS, labelOf, money, num, preview, signed, stopError, windowed, type Field, type Ticket } from "./lib.js";
 
@@ -18,7 +18,7 @@ type Mode =
   | { k: "ticket"; t: Ticket; field: Field }
   | { k: "stop"; p: Position; text: string }
   | { k: "confirm"; prompt: string; run: () => Promise<MutationResult> }
-  | { k: "aconfirm"; prompt: string; run: () => Promise<unknown> }; // agent controls: nothing to format, just done / failed
+  | { k: "aconfirm"; label: string; prompt: string; run: () => Promise<unknown> }; // agent controls: nothing to format, just done / failed
 interface Toast { text: string; err: boolean; dim: boolean }
 
 function Spinner() {
@@ -174,12 +174,11 @@ export function App({ client }: { client: DeskClient }) {
     if (help) return setHelp(false);
 
     if (mode.k === "confirm" || mode.k === "aconfirm") {
-      const label = mode.prompt.split("?")[0]!;
       const m = mode;
       setMode({ k: "nav" });
       if (input !== "y") say("Cancelled");
-      else if (m.k === "confirm") act(label, m.run);
-      else agentAct(label, m.run);
+      else if (m.k === "confirm") act(m.prompt.split("?")[0]!, m.run);
+      else agentAct(m.label, m.run);
       return;
     }
 
@@ -243,11 +242,11 @@ export function App({ client }: { client: DeskClient }) {
       const c = agent?.config;
       if (!c) return;
       if (input === "p") {
-        if (c.paused) return setMode({ k: "aconfirm", prompt: "Resume agent? It may trade on its next tick (y/n)", run: () => client.agentConfig({ paused: false }) });
+        if (c.paused) return setMode({ k: "aconfirm", label: "Resume", prompt: "Resume agent? It may trade on its next tick (y/n)", run: () => client.agentConfig({ paused: false }) });
         return void agentAct("Pause", () => client.agentConfig({ paused: true }));
       }
       if (input === "d") {
-        if (c.dryRun) return setMode({ k: "aconfirm", prompt: "Dry-run OFF: agent places REAL orders (y/n)", run: () => client.agentConfig({ dryRun: false }) });
+        if (c.dryRun) return setMode({ k: "aconfirm", label: "Go live", prompt: "Dry-run OFF: agent places REAL orders (y/n)", run: () => client.agentConfig({ dryRun: false }) });
         return void agentAct("Dry-run on", () => client.agentConfig({ dryRun: true }));
       }
       if (input === "t") return c.paused ? say("Resume first", true) : void agentAct("Tick now", () => client.agentTickNow());
@@ -420,12 +419,15 @@ function AgentPanel({ view, error, rows }: { view: AgentView | null; error: stri
   const { config, status, ticks, stale } = view;
   const recent = ticks.slice(0, 5);
   const thesis = (status?.thesis ?? "").split("\n");
-  const room = Math.max(3, rows - 10); // status 2, two titles, tick header + 5 rows
+  const room = Math.max(3, rows - 12); // status 2, banners 2, two titles, tick header + 5 rows
   const cost = todayCost(ticks);
+  const h = health(view);
   return (
     <Box flexDirection="column">
+      {status?.conflict && !stale && <Text color="red" bold wrap="truncate">TWO AGENTS: {status.conflict.hosts.join(" + ")} (both pause). Stop one, restart the other.</Text>}
+      {h.state === "degraded" && <Text color="yellow" wrap="truncate">Degraded: {h.why}</Text>}
       <Text wrap="truncate">
-        <Text color={stale ? "red" : "green"} bold>● {!status ? "never seen" : stale ? "STALE" : "live"}</Text>
+        <Text color={{ never: "red", stale: "red", degraded: "yellow", live: "green" }[h.state]} bold>● {h.state === "never" ? "never seen" : h.state === "live" ? "live" : h.state.toUpperCase()}</Text>
         {status && <Text>  host <Text bold>{status.host}</Text> v{status.version}  <Text dimColor>beat {ago(status.receivedAt)} ago</Text></Text>}
         {config.paused && <Text color="yellow" bold>  PAUSED</Text>}
         {config.dryRun && <Text color="cyan" bold>  DRY</Text>}

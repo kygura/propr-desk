@@ -3,16 +3,18 @@ import { betaZodTool } from "@anthropic-ai/sdk/helpers/beta/zod";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { clientFromEnv, type DeskClient, type Heartbeat } from "../../client/src/index.js";
+import { TEXT_MAX } from "../../backend/src/limits.js";
 import { BEAT_MS, createControl, estimateCost, type Control } from "./control.js";
 import { journalTo, makeTools } from "./tools.js";
 import { fetchDesk, fetchMids, wakeReason, type Level, type Snap } from "./wake.js";
 
 // THESIS.md and journal.md live here: set AGENT_STATE_DIR to a persistent volume on hosts with an ephemeral disk.
 const STATE_DIR = process.env.AGENT_STATE_DIR ?? new URL("..", import.meta.url).pathname;
-mkdirSync(STATE_DIR, { recursive: true });
 const JOURNAL = join(STATE_DIR, "journal.md");
 const THESIS = join(STATE_DIR, "THESIS.md"); // gitignored, rewritten by update_thesis
 const PLAYBOOK = new URL("../../PLAYBOOK.md", import.meta.url).pathname;
+const CONFIG_FILE = join(STATE_DIR, "agent-config.json"); // last config received from the desk
+const ONCE = process.argv.includes("--once");
 const ENV_DRY = process.env.DRY_RUN === "1";
 const STATE_MS = 120_000; // desk state (positions + working orders) is polled at most this often
 const IDLE_MS = 5_000; // while waiting, config changes (pause, tick now) are noticed this fast
@@ -70,7 +72,7 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
     fallbacks: "default",
     system: [{ type: "text", text: SYSTEM.replace("{playbook}", playbook), cache_control: { type: "ephemeral" } }],
     tools: [
-      ...makeTools({ client: desk, dry: ctl.dry, journal, thesisFile: THESIS }).map((t) => betaZodTool({ name: t.name, description: t.description, inputSchema: t.inputSchema, run: t.run })),
+      ...makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS }).map((t) => betaZodTool({ name: t.name, description: t.description, inputSchema: t.inputSchema, run: t.run })),
       { type: "web_search_20260209", name: "web_search", max_uses: 5 }, // server tool: the runner resumes pause_turn itself (sdk >= 0.121)
     ],
     messages: [{ role: "user", content: user }],
@@ -95,12 +97,13 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
   console.log(`${now.toISOString()} wake="${wake}" stop=${last?.stop_reason} iterations=${iterations} in=${input + cacheWrite} cache_read=${cached} out=${output} searches=${searches} thesis_updates=${thesisUpdates}`);
   const tokens = { in: input, out: output, cacheRead: cached, cacheWrite };
   return {
+    at: new Date().toISOString(), // when the tick finished, so a resent report is recognisable
     wake,
-    decision: last?.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("\n").trim().slice(0, 1000),
+    decision: last?.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("\n").trim().slice(0, TEXT_MAX.decision),
     stopReason: last?.stop_reason ?? null,
     tokens, searches, thesisUpdates,
-    thesis: loadThesis(playbook).slice(0, 12_000),
-    journalTail: tail(40).slice(-12_000),
+    thesis: loadThesis(playbook).slice(0, TEXT_MAX.thesis),
+    journalTail: tail(40).slice(-TEXT_MAX.journalTail),
     costUsd: Math.round(estimateCost(tokens, searches) * 1e4) / 1e4,
   };
 }
@@ -125,8 +128,8 @@ async function waitForWake(desk: DeskClient, last: Snap): Promise<string> {
   let positions = last.positions, levels: Level[] = [], stateAt = 0, polledAt = Date.now();
   for (;;) {
     await sleep(IDLE_MS);
-    if (ctl.cfg.paused) continue; // heartbeats keep flowing; on resume the old baseline reports what moved meanwhile
-    if (ctl.manualWake()) return "manual";
+    if (ctl.manualWake()) return "manual"; // drops a request seen while paused
+    if (ctl.paused) continue; // heartbeats keep flowing; on resume the old baseline reports what moved meanwhile
     if (Date.now() - polledAt < ctl.cfg.pollSeconds * 1000) continue;
     polledAt = Date.now();
     try {
@@ -144,35 +147,37 @@ async function waitForWake(desk: DeskClient, last: Snap): Promise<string> {
   }
 }
 
-/** Liveness for hosts that pause idle servers: an external pinger keeps the VM awake. Exposes no account data. */
-const health = { startedAt: new Date().toISOString(), lastTickAt: null as string | null, lastWake: null as string | null };
-if (process.env.PORT && !process.argv.includes("--once")) {
-  Bun.serve({ port: Number(process.env.PORT), hostname: "0.0.0.0", fetch: () => Response.json({ ok: true, ...health }) });
+/** Liveness for hosts that pause idle servers: an external pinger keeps the VM awake. Answers {ok:true} only, no account data. */
+function serveHealth() {
+  if (!process.env.PORT || ONCE) return;
+  Bun.serve({ port: Number(process.env.PORT), hostname: "0.0.0.0", fetch: () => Response.json({ ok: true }) });
   // ponytail: self-ping through the public URL so the host sees traffic; drop if the host gets an always-on option
   const self = process.env.PUBLIC_URL;
-  if (self) setInterval(() => fetch(self).catch(() => {}), 25_000);
+  if (self) setInterval(() => fetch(self, { signal: AbortSignal.timeout(10_000) }).catch(() => {}), 25_000);
 }
 
 async function main() {
+  mkdirSync(STATE_DIR, { recursive: true });
+  serveHealth();
   const anthropic = new Anthropic();
   const desk = clientFromEnv(); // one client, so one login for the whole process
-  ctl = createControl(desk, ENV_DRY);
-  await ctl.beat({}, true); // first config before the first tick; desk down = env defaults
-  setInterval(() => void ctl.beat(), BEAT_MS / 3); // throttled to BEAT_MS; keeps the card live through long ticks
-  let wake: string | null = ctl.cfg.paused ? null : "startup";
+  ctl = createControl(desk, ENV_DRY, { stateFile: CONFIG_FILE, offline: ONCE, journal });
+  console.log(`config source: ${await ctl.start()}`); // desk down: saved config, else paused
+  setInterval(() => void ctl.beat(), BEAT_MS / 3).unref(); // throttled to BEAT_MS; keeps the card live through long ticks
+  let wake: string | null = "startup";
   while (Date.now() < END.getTime()) {
-    if (wake) {
-      health.lastTickAt = new Date().toISOString();
-      health.lastWake = wake;
+    if (wake && !ctl.paused) { // checked right before the tick: a pause that landed while waiting wins
       try {
         await ctl.beat(await tick(anthropic, desk, wake), true);
       } catch (e) {
         // Keep the loop alive; exchange-side SL/TP protect positions meanwhile.
-        journal(`tick error: ${(e as Error).name}: ${String((e as Error).message).slice(0, 200)}`);
-        console.error("tick error:", (e as Error).message);
+        const msg = `${(e as Error).name}: ${String((e as Error).message).slice(0, 200)}`;
+        try { journal(`tick error: ${msg}`); } catch { /* unwritable state dir */ }
+        console.error("tick error:", msg);
+        await ctl.beat({ at: new Date().toISOString(), wake, stopReason: `error: ${msg}`.slice(0, TEXT_MAX.stopReason) }, true);
       }
     }
-    if (process.argv.includes("--once")) return;
+    if (ONCE) return;
     wake = await waitForWake(desk, await snapshot(desk));
   }
 }

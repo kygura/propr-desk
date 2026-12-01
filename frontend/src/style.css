@@ -60,3 +60,6 @@ td.actions input { width: 90px; padding: 5px 8px; }
 pre.doc { margin: 0; max-height: 320px; overflow: auto; white-space: pre-wrap; word-break: break-word; font: .8rem/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; }
 td.wrap { white-space: normal; min-width: 220px; }
 header .seg { flex-shrink: 0; }
+.dot.degraded { background: #d29922; }
+.banner { background: var(--neg); color: #0e1116; font-weight: 600; border-radius: 6px; padding: 8px 10px; }
+.warn { color: #d29922; }

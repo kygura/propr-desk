@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { CONFIG_BOUNDS } from "./limits.js";
+import { CONFIG_BOUNDS, TEXT_MAX } from "./limits.js";
 import { DECIMALS } from "./propr.js";
 
 export const asset = z.enum(["xyz:SP500", "xyz:XYZ100"]);
@@ -49,11 +49,11 @@ export function qtyError(a: z.infer<typeof asset>, qty: number): string | null {
   return Math.abs(qty * d - Math.round(qty * d)) < 1e-6 ? null : `quantity: ${a} allows at most ${DECIMALS[a]} decimals`;
 }
 
-export { CONFIG_BOUNDS, MAX_HEARTBEAT_BYTES, MAX_TICKS, STALE_MS } from "./limits.js";
+export { CONFIG_BOUNDS, MAX_HEARTBEAT_BYTES, MAX_TICKS, STALE_MS, TEXT_MAX } from "./limits.js";
 
 // --- Agent control center -------------------------------------------------------------------------------------------
 
-const bounded = (k: keyof typeof CONFIG_BOUNDS) => z.number().min(CONFIG_BOUNDS[k][0]).max(CONFIG_BOUNDS[k][1]);
+const bounded = (k: keyof typeof CONFIG_BOUNDS) => z.number().min(CONFIG_BOUNDS[k].min).max(CONFIG_BOUNDS[k].max);
 
 export const configSchema = z.object({
   paused: z.boolean(),
@@ -66,34 +66,43 @@ export const configSchema = z.object({
 });
 /** PUT body: any subset of the settings. tickNowAt is only set by POST /agent/tick-now. */
 export const configPatchSchema = configSchema.partial().strict().refine((p) => Object.keys(p).length > 0, { message: "no settings given" });
-export type AgentConfig = z.infer<typeof configSchema> & { tickNowAt: string | null };
+/** The whole config as stored and as the agent receives it. */
+export const agentConfigSchema = configSchema.extend({ tickNowAt: z.string().nullable() });
+export type AgentConfig = z.infer<typeof agentConfigSchema>;
 export const DEFAULT_CONFIG: AgentConfig = {
   paused: false, dryRun: false, tickNowAt: null,
-  tickSeconds: CONFIG_BOUNDS.tickSeconds[2], movePct: CONFIG_BOUNDS.movePct[2], nearPct: CONFIG_BOUNDS.nearPct[2],
-  minGapSeconds: CONFIG_BOUNDS.minGapSeconds[2], pollSeconds: CONFIG_BOUNDS.pollSeconds[2],
+  ...(Object.fromEntries(Object.entries(CONFIG_BOUNDS).map(([k, b]) => [k, b.def])) as Record<keyof typeof CONFIG_BOUNDS, number>),
 };
 
+// Heartbeat text can derive from web search results and ends up in terminals: drop control characters (keeps \n and \t).
+const CONTROL_CHARS = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
+const text = (max: number) => z.string().max(max).transform((s) => s.replace(CONTROL_CHARS, ""));
 const count = z.number().int().nonnegative();
 export const heartbeatSchema = z.object({
-  at: z.iso.datetime(),
-  host: z.string().min(1).max(100),
-  version: z.string().max(40),
-  wake: z.string().max(300).optional(), // present = this heartbeat carries a finished tick
-  decision: z.string().max(2000).optional(),
-  stopReason: z.string().max(60).nullish(),
+  at: z.iso.datetime(), // for a tick: when it finished, so a resent report is recognisable
+  host: text(TEXT_MAX.host).pipe(z.string().min(1)),
+  version: text(TEXT_MAX.version),
+  wake: text(TEXT_MAX.wake).optional(), // present = this heartbeat carries a finished tick
+  decision: text(TEXT_MAX.decision).optional(),
+  stopReason: text(TEXT_MAX.stopReason).nullish(),
   tokens: z.object({ in: count, out: count, cacheRead: count, cacheWrite: count.optional() }).optional(),
   searches: count.optional(),
   thesisUpdates: count.optional(),
-  thesis: z.string().max(20_000).optional(),
-  journalTail: z.string().max(20_000).optional(),
+  thesis: text(TEXT_MAX.thesis).optional(),
+  journalTail: text(TEXT_MAX.journalTail).optional(),
   costUsd: z.number().nonnegative().max(1000).optional(),
 });
 export type Heartbeat = z.infer<typeof heartbeatSchema>;
 
-export type AgentTick = Omit<Heartbeat, "version" | "thesis" | "journalTail"> & { wake: string };
-/** Latest heartbeat. `receivedAt` is the desk's clock (liveness never trusts the agent's); tick fields persist across light beats. */
-export interface AgentStatus {
-  receivedAt: string; at: string; host: string; version: string;
-  lastTick?: AgentTick; thesis?: string; journalTail?: string;
-}
-export interface AgentView { config: AgentConfig; status: AgentStatus | null; ticks: AgentTick[]; stale: boolean }
+export const tickSchema = heartbeatSchema.omit({ version: true, thesis: true, journalTail: true, wake: true }).extend({ wake: z.string() });
+export type AgentTick = z.infer<typeof tickSchema>;
+/** Liveness, written by every heartbeat (agent/live.json). `receivedAt` is the desk's clock; the agent's is never trusted. */
+export const liveSchema = z.object({
+  receivedAt: z.string(), at: z.string(), host: z.string(), version: z.string(),
+  conflict: z.object({ hosts: z.array(z.string()), since: z.string() }).optional(), // two hosts are beating at once
+});
+/** The last finished tick, written only by tick heartbeats (agent/status.json). */
+export const tickStatusSchema = z.object({ lastTick: tickSchema.optional(), thesis: z.string().optional(), journalTail: z.string().optional() });
+export type AgentStatus = z.infer<typeof liveSchema> & z.infer<typeof tickStatusSchema>;
+/** `errors` lists the stored docs that could not be read, so the rest still shows. */
+export interface AgentView { config: AgentConfig; status: AgentStatus | null; ticks: AgentTick[]; stale: boolean; errors?: string[] }

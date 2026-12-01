@@ -1,20 +1,18 @@
+import { readFileSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
+import { z } from "zod";
+import { agentConfigSchema, DEFAULT_CONFIG } from "../../backend/src/schema.js";
 import type { AgentConfig, DeskClient, Heartbeat } from "../../client/src/index.js";
-import { CONFIG_BOUNDS, DEFAULT_CONFIG } from "../../backend/src/schema.js";
 import pkg from "../package.json" with { type: "json" };
 
 export const BEAT_MS = 30_000; // heartbeats are throttled to this unless forced
 export const host = () => process.env.AGENT_HOST ?? hostname();
 
-const env = (k: string, d: number) => Number(process.env[k]) || d;
+const ENV_KEYS = { tickSeconds: "TICK_SECONDS", movePct: "MOVE_PCT", nearPct: "NEAR_PCT", minGapSeconds: "MIN_GAP_SECONDS", pollSeconds: "POLL_SECONDS" } as const;
 /** Env values are only the fallback until the first heartbeat reply; after that the desk's config rules. */
 export const envConfig = (): AgentConfig => ({
   ...DEFAULT_CONFIG,
-  tickSeconds: env("TICK_SECONDS", CONFIG_BOUNDS.tickSeconds[2]),
-  movePct: env("MOVE_PCT", CONFIG_BOUNDS.movePct[2]),
-  nearPct: env("NEAR_PCT", CONFIG_BOUNDS.nearPct[2]),
-  minGapSeconds: env("MIN_GAP_SECONDS", CONFIG_BOUNDS.minGapSeconds[2]),
-  pollSeconds: env("POLL_SECONDS", CONFIG_BOUNDS.pollSeconds[2]),
+  ...Object.fromEntries(Object.entries(ENV_KEYS).map(([k, env]) => [k, Number(process.env[env]) || DEFAULT_CONFIG[k as keyof typeof ENV_KEYS]])),
 });
 
 /** Opus 5.5 list prices per million tokens, plus $0.01 per web search. */
@@ -22,36 +20,111 @@ export function estimateCost(t: { in: number; out: number; cacheRead: number; ca
   return (t.in * 4 + t.out * 20 + t.cacheRead * 0.2 + (t.cacheWrite ?? 0) * 5) / 1e6 + searches * 0.01;
 }
 
+const replySchema = z.object({ config: agentConfigSchema, conflict: z.boolean().optional() });
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+export interface ControlOptions {
+  /** Last config the desk sent is kept here, so a restart with the desk down still knows the operator's settings. */
+  stateFile?: string;
+  /** No desk at all (--once): env config, no heartbeats, so a debug run cannot disturb the live agent's status. */
+  offline?: boolean;
+  journal?: (line: string) => void;
+  startTries?: number; // first-heartbeat attempts at startup (default 12 x 5s, about a minute)
+  retryMs?: number;
+}
+
 /** Live settings fed by heartbeat replies. Desk down = keep the last known config (exchange-side SL/TP still protect). */
-export function createControl(desk: Pick<DeskClient, "agentHeartbeat">, envDry: boolean) {
+export function createControl(desk: Pick<DeskClient, "agentHeartbeat">, envDry: boolean, opts: ControlOptions = {}) {
   let cfg = envConfig();
+  let localPause = false; // set on a two-agent conflict; sticky until restart
   let seenTickNow: string | null = null; // null until the first config arrives, so an old click never fires on startup
   let lastBeat = 0;
   let pending: Partial<Heartbeat> | null = null; // a tick report the desk has not acknowledged yet
+  let saved = "";
+  let queue: Promise<unknown> = Promise.resolve(); // heartbeats go out one at a time, so replies apply in order
+  let waiting = 0;
+  const log = (line: string) => { try { opts.journal?.(line); } catch { /* an unwritable state dir must not stop the agent */ } };
+
+  function persist() {
+    const json = JSON.stringify(cfg);
+    if (!opts.stateFile || json === saved) return;
+    try { writeFileSync(opts.stateFile, json); saved = json; } catch (e) { console.error("could not save config:", (e as Error).message); }
+  }
+
+  async function send(extra?: Partial<Heartbeat>): Promise<boolean> {
+    lastBeat = Date.now();
+    const body = { at: new Date().toISOString(), host: host(), version: pkg.version, ...(extra ?? pending) } as Heartbeat;
+    try {
+      const reply = replySchema.safeParse(await desk.agentHeartbeat(body));
+      if (!reply.success) throw new Error("unexpected heartbeat reply");
+      cfg = reply.data.config;
+      persist();
+      pending = null;
+      seenTickNow ??= cfg.tickNowAt ?? "";
+      if (reply.data.conflict && !localPause) {
+        localPause = true;
+        console.error("another host is beating: pausing this agent");
+        log("PAUSED: another agent host is beating at the same time. Stop one of them, then restart this agent to resume.");
+      }
+      return true;
+    } catch (e) {
+      if (extra?.wake) pending = extra; // resend with the next beat
+      console.error("heartbeat failed, keeping last config:", (e as Error).message);
+      return false;
+    }
+  }
+
+  /** Send a heartbeat; true when the desk answered. Never throws. */
+  function beat(extra?: Partial<Heartbeat>, force = false): Promise<boolean> {
+    if (opts.offline || (!force && (waiting > 0 || Date.now() - lastBeat < BEAT_MS))) return Promise.resolve(false);
+    waiting++;
+    const p = queue.then(() => send(extra)).finally(() => waiting--);
+    queue = p;
+    return p;
+  }
+
+  function loadSaved(): AgentConfig | null {
+    try {
+      const parsed = agentConfigSchema.safeParse(JSON.parse(readFileSync(opts.stateFile!, "utf8")));
+      return parsed.success ? parsed.data : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** First config before the first tick. Desk down: the saved config, else paused (never trade on guessed settings). */
+  async function start(): Promise<"desk" | "saved" | "paused" | "offline"> {
+    if (opts.offline) return "offline";
+    for (let i = 0; i < (opts.startTries ?? 12); i++) {
+      if (i) await sleep(opts.retryMs ?? 5000);
+      if (await beat({}, true)) return "desk";
+    }
+    const last = opts.stateFile ? loadSaved() : null;
+    seenTickNow ??= last?.tickNowAt ?? "";
+    if (last) {
+      cfg = last;
+      log("desk unreachable at startup: using the last saved config");
+      return "saved";
+    }
+    cfg = { ...cfg, paused: true };
+    log("desk unreachable at startup and no saved config: starting PAUSED");
+    return "paused";
+  }
 
   return {
     get cfg() { return cfg; },
+    /** Paused by the desk, or by this agent itself after a two-agent conflict. */
+    get paused() { return cfg.paused || localPause; },
     /** DRY_RUN in the env forces dry regardless of the desk. */
     dry: () => envDry || cfg.dryRun,
-    async beat(extra?: Partial<Heartbeat>, force = false): Promise<void> {
-      if (!force && Date.now() - lastBeat < BEAT_MS) return;
-      lastBeat = Date.now();
-      const body = { at: new Date().toISOString(), host: host(), version: pkg.version, ...(extra ?? pending) } as Heartbeat;
-      try {
-        const { config } = await desk.agentHeartbeat(body);
-        cfg = { ...cfg, ...config };
-        pending = null;
-        seenTickNow ??= cfg.tickNowAt ?? "";
-      } catch (e) {
-        if (extra?.wake) pending = extra; // resend with the next beat
-        console.error("heartbeat failed, keeping last config:", (e as Error).message);
-      }
-    },
-    /** True once per new "tick now" request. */
+    start,
+    beat,
+    /** True once per new "tick now" request. A request seen while paused is dropped, so resuming never fires a stale one. */
     manualWake(): boolean {
-      if (seenTickNow === null || !cfg.tickNowAt || cfg.tickNowAt <= seenTickNow) return false;
-      seenTickNow = cfg.tickNowAt;
-      return true;
+      const t = cfg.tickNowAt;
+      if (seenTickNow === null || !t || t <= seenTickNow) return false;
+      seenTickNow = t;
+      return !(cfg.paused || localPause);
     },
   };
 }

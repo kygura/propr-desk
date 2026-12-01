@@ -103,8 +103,8 @@ export function createClient({ baseUrl, password }: ClientOptions) {
     agent: () => call<AgentView>("/agent"),
     agentConfig: (patch: ConfigPatch) => call<{ config: AgentConfig }>("/agent/config", patch, "PUT"),
     agentTickNow: () => call<{ config: AgentConfig }>("/agent/tick-now", {}),
-    /** The agent's report; the reply is the live config. */
-    agentHeartbeat: (b: Heartbeat) => call<{ config: AgentConfig }>("/agent/heartbeat", b),
+    /** The agent's report; the reply is the live config, and `conflict` when another host is beating too. */
+    agentHeartbeat: (b: Heartbeat) => call<{ config: AgentConfig; conflict: boolean }>("/agent/heartbeat", b),
   };
 }
 

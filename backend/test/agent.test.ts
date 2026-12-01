@@ -33,7 +33,7 @@ const call = (method: string, path: string, cookie: string | null, body?: unknow
     body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body),
   });
 const beat = (o: object = {}) => ({ at: new Date().toISOString(), host: "test-host", version: "1", ...o });
-const tickBeat = (n: number, o: object = {}) => beat({ wake: `wake-${n}`, decision: `d${n}`, ...o });
+const tickBeat = (n: number, o: object = {}) => beat({ at: new Date(Date.UTC(2026, 11, 2, 0, 0, n)).toISOString(), wake: `wake-${n}`, decision: `d${n}`, ...o });
 
 describe("auth", () => {
   test("every agent route needs a session", async () => {
@@ -70,7 +70,7 @@ describe("GET /api/agent", () => {
     const c = await login();
     await call("POST", "/agent/heartbeat", c, beat());
     expect((await (await call("GET", "/agent", c)).json()).stale).toBe(false);
-    docs.set("agent/status.json", { ...(docs.get("agent/status.json") as object), receivedAt: new Date(Date.now() - 6 * 60_000).toISOString() });
+    docs.set("agent/live.json", { ...(docs.get("agent/live.json") as object), receivedAt: new Date(Date.now() - 6 * 60_000).toISOString() });
     expect((await (await call("GET", "/agent", c)).json()).stale).toBe(true);
   });
 });
@@ -79,7 +79,7 @@ describe("PUT /api/agent/config", () => {
   test("bounds: each edge passes, just outside fails", async () => {
     const c = await login();
     const put = async (k: string, v: number) => (await call("PUT", "/agent/config", c, { [k]: v })).status;
-    for (const [k, [lo, hi]] of Object.entries(CONFIG_BOUNDS)) {
+    for (const [k, { min: lo, max: hi }] of Object.entries(CONFIG_BOUNDS)) {
       expect(await put(k, lo)).toBe(200);
       expect(await put(k, hi)).toBe(200);
       expect(await put(k, lo * 0.9)).toBe(400);
@@ -98,6 +98,13 @@ describe("PUT /api/agent/config", () => {
     expect((await call("PUT", "/agent/config", c, {})).status).toBe(400);
   });
 
+  test("tick-now is refused (409) while paused", async () => {
+    const c = await login();
+    await call("PUT", "/agent/config", c, { paused: true });
+    expect((await call("POST", "/agent/tick-now", c, {})).status).toBe(409);
+    expect((docs.get("agent/config.json") as any).tickNowAt ?? null).toBeNull();
+  });
+
   test("tick-now stamps tickNowAt and the heartbeat reply carries it", async () => {
     const c = await login();
     const t = (await (await call("POST", "/agent/tick-now", c, {})).json()).config.tickNowAt;
@@ -113,26 +120,27 @@ describe("POST /api/agent/heartbeat", () => {
     const res = await call("POST", "/agent/heartbeat", c, beat());
     expect(res.status).toBe(200);
     expect((await res.json()).config).toMatchObject({ dryRun: true });
-    expect(docs.get("agent/status.json")).toMatchObject({ host: "test-host", version: "1" });
+    expect(docs.get("agent/live.json")).toMatchObject({ host: "test-host", version: "1" });
+    expect(docs.has("agent/status.json")).toBe(false); // tick fields are written by tick beats only
     expect(docs.has("agent/ticks.json")).toBe(false); // a light beat is not a tick
   });
 
   test("a tick updates status and ticks; later light beats keep thesis and last tick", async () => {
     const c = await login();
     await call("POST", "/agent/heartbeat", c, tickBeat(1, { thesis: "bearish", journalTail: "- note", costUsd: 0.42, tokens: { in: 1, out: 2, cacheRead: 3 } }));
-    await call("POST", "/agent/heartbeat", c, beat({ host: "other" }));
+    await call("POST", "/agent/heartbeat", c, beat({ host: "test-host" }));
     const r = await (await call("GET", "/agent", c)).json();
-    expect(r.status).toMatchObject({ host: "other", thesis: "bearish", journalTail: "- note", lastTick: { wake: "wake-1", costUsd: 0.42 } });
+    expect(r.status).toMatchObject({ host: "test-host", thesis: "bearish", journalTail: "- note", lastTick: { wake: "wake-1", costUsd: 0.42 } });
     expect(r.ticks).toHaveLength(1);
   });
 
-  test("size cap: over 64KB is refused and nothing is stored; at the cap is fine", async () => {
+  test("size cap: over 128KB is refused and nothing is stored; at the cap is fine", async () => {
     const c = await login();
     const pad = (n: number) => JSON.stringify(beat({ decision: "x".repeat(n) }));
     const big = await call("POST", "/agent/heartbeat", c, pad(MAX_HEARTBEAT_BYTES));
     expect(big.status).toBe(413);
     expect(docs.size).toBe(0);
-    const ok = pad(1900);
+    const ok = pad(900);
     expect(Buffer.byteLength(ok)).toBeLessThan(MAX_HEARTBEAT_BYTES);
     expect((await call("POST", "/agent/heartbeat", c, ok)).status).toBe(200);
   });
@@ -152,5 +160,87 @@ describe("POST /api/agent/heartbeat", () => {
     expect(ticks).toHaveLength(MAX_TICKS);
     expect(ticks[0].wake).toBe(`wake-${MAX_TICKS + 5}`);
     expect(ticks.at(-1).wake).toBe("wake-6");
+  });
+});
+
+describe("two agents", () => {
+  const live = async (c: string, host: string) => (await call("POST", "/agent/heartbeat", c, beat({ host }))).json();
+
+  test("a second host beating inside the stale window is flagged to both sides, then clears once only one is left", async () => {
+    const c = await login();
+    expect((await live(c, "ample")).conflict).toBe(false);
+    expect((await live(c, "ample")).conflict).toBe(false); // same host is fine
+    expect((await live(c, "fly")).conflict).toBe(true);
+    expect((await live(c, "ample")).conflict).toBe(true); // they alternate: the old one learns too
+    const { status, stale } = await (await call("GET", "/agent", c)).json();
+    expect(status.conflict.hosts.sort()).toEqual(["ample", "fly"]);
+    expect(stale).toBe(false);
+    const since = status.conflict.since;
+    await live(c, "fly");
+    expect((await (await call("GET", "/agent", c)).json()).status.conflict.since).toBe(since);
+    // "ample" went away: after the stale window the remaining host beats alone and the flag clears
+    docs.set("agent/live.json", { ...(docs.get("agent/live.json") as object), receivedAt: new Date(Date.now() - STALE_MS - 1000).toISOString() });
+    expect((await live(c, "fly")).conflict).toBe(false);
+    expect((await (await call("GET", "/agent", c)).json()).status.conflict).toBeUndefined();
+  });
+
+  test("a different host after the old one went stale is a normal move, not a conflict", async () => {
+    const c = await login();
+    await live(c, "ample");
+    docs.set("agent/live.json", { ...(docs.get("agent/live.json") as object), receivedAt: new Date(Date.now() - STALE_MS - 1000).toISOString() });
+    expect((await live(c, "fly")).conflict).toBe(false);
+  });
+});
+
+describe("robustness", () => {
+  test("heartbeat text loses terminal control characters but keeps newlines and tabs", async () => {
+    const c = await login();
+    await call("POST", "/agent/heartbeat", c, tickBeat(1, { host: "h\x1b]0;x\x07", decision: "a\x1b[31mred\x00\x9b b\n\tc\r", stopReason: "end\x07", thesis: "## T\x1b[2J\nbear", journalTail: "- x\x08y" }));
+    const { status, ticks } = await (await call("GET", "/agent", c)).json();
+    expect(ticks[0]).toMatchObject({ host: "h]0;x", decision: "a[31mred b\n\tc", stopReason: "end" });
+    expect(status).toMatchObject({ thesis: "## T[2J\nbear", journalTail: "- xy" });
+  });
+
+  test("the same tick report sent twice is stored once", async () => {
+    const c = await login();
+    const b = tickBeat(1);
+    await call("POST", "/agent/heartbeat", c, b);
+    await call("POST", "/agent/heartbeat", c, b);
+    expect((await (await call("GET", "/agent", c)).json()).ticks).toHaveLength(1);
+    await call("POST", "/agent/heartbeat", c, tickBeat(2));
+    expect((await (await call("GET", "/agent", c)).json()).ticks).toHaveLength(2);
+  });
+
+  test("a corrupt config falls back to paused defaults, and a PUT repairs it", async () => {
+    const c = await login();
+    docs.set("agent/config.json", { tickSeconds: "soon", paused: 7 });
+    const got = await (await call("GET", "/agent", c)).json();
+    expect(got.config).toEqual({ ...DEFAULT_CONFIG, paused: true });
+    expect((await (await call("POST", "/agent/heartbeat", c, beat())).json()).config.paused).toBe(true); // the agent is told to stay put
+    const put = await call("PUT", "/agent/config", c, { paused: false });
+    expect(put.status).toBe(200);
+    expect((await put.json()).config).toEqual(DEFAULT_CONFIG);
+    expect(docs.get("agent/config.json")).toEqual(DEFAULT_CONFIG);
+  });
+
+  test("an unreadable or invalid doc leaves the rest of GET intact and is listed in errors", async () => {
+    const c = await login();
+    await call("POST", "/agent/heartbeat", c, tickBeat(1, { thesis: "bear" }));
+    docs.set("agent/ticks.json", { not: "an array" });
+    const base = memStore();
+    setStore({ ...base, read: async (n) => { if (n === "agent/status.json") throw new Error("blob outage"); return base.read(n); } });
+    const res = await call("GET", "/agent", c);
+    expect(res.status).toBe(200);
+    const r = await res.json();
+    expect(r.errors.sort()).toEqual(["status", "ticks"]);
+    expect(r.ticks).toEqual([]);
+    expect(r.status).toMatchObject({ host: "test-host" }); // liveness still shows
+    expect(r.status.thesis).toBeUndefined();
+  });
+
+  test("an outage on the config doc fails the heartbeat (5xx) instead of telling the agent defaults", async () => {
+    const c = await login();
+    setStore({ read: async () => { throw new Error("blob outage"); }, write: async () => {} });
+    expect((await call("POST", "/agent/heartbeat", c, beat())).status).toBe(500);
   });
 });

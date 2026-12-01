@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import type { AgentConfig, AgentView } from "../../backend/src/schema";
 import { CONFIG_BOUNDS } from "../../backend/src/limits";
 import { api, Unauthorized } from "./api";
-import { ago, todayCost } from "./agent-lib";
+import { ago, health, todayCost } from "./agent-lib";
 
 const KEYS = Object.keys(CONFIG_BOUNDS) as (keyof typeof CONFIG_BOUNDS)[];
 const LABELS: Record<(typeof KEYS)[number], string> = {
@@ -49,6 +49,7 @@ export function AgentTab({ onUnauthorized }: { onUnauthorized: () => void }) {
 
   if (!view) return <section><p className="muted">{error || "Loading…"}</p></section>;
   const { config, status, ticks, stale } = view;
+  const h = health(view);
   const cost = todayCost(ticks);
   const last = status?.lastTick;
 
@@ -57,15 +58,20 @@ export function AgentTab({ onUnauthorized }: { onUnauthorized: () => void }) {
       <section>
         <h2>Agent</h2>
         <div className="agent-status">
-          <span className={`dot ${stale ? "stale" : "live"}`} aria-hidden="true" />
-          <b>{!status ? "never seen" : stale ? "stale" : "live"}</b>
+          <span className={`dot ${h.state}`} aria-hidden="true" />
+          <b>{h.state === "never" ? "never seen" : h.state}</b>
           {status && <span>host <b>{status.host}</b> v{status.version}</span>}
           <span className="muted">heartbeat {ago(status?.receivedAt)} ago</span>
           <span className="muted">last tick {last ? `${ago(last.at)} ago (${last.wake})` : "-"}</span>
           {config.paused && <span className="badge warn">paused</span>}
           {config.dryRun && <span className="badge">dry-run</span>}
         </div>
+        {status?.conflict && !stale && (
+          <p className="banner" role="alert">Two agents are running ({status.conflict.hosts.join(" and ")}, since {when(status.conflict.since)}). Both pause themselves. Stop one, then restart the other.</p>
+        )}
         {stale && <p className="neg">No heartbeat for over 5 minutes: the agent may be down. Exchange-side stops still protect open positions.</p>}
+        {h.state === "degraded" && <p className="warn">Degraded: {h.why}.</p>}
+        {view.errors && <p className="muted">Some stored data could not be read: {view.errors.join(", ")}.</p>}
         {error && <p className="neg">Refresh failed: {error}</p>}
         <div className="actions row">
           <button onClick={() => (!config.paused || confirm("Resume the agent? It may trade on its next tick.")) && patch(config.paused ? "Resume" : "Pause", { paused: !config.paused })}>
@@ -135,7 +141,7 @@ function Thresholds({ config, save }: { config: AgentConfig; save: (b: Partial<A
       <div className="fields">
         {KEYS.map((k) => (
           <label key={k}>{LABELS[k]}
-            <input type="number" inputMode="decimal" step="any" min={CONFIG_BOUNDS[k][0]} max={CONFIG_BOUNDS[k][1]} value={f[k]}
+            <input type="number" inputMode="decimal" step="any" min={CONFIG_BOUNDS[k].min} max={CONFIG_BOUNDS[k].max} value={f[k]}
               onChange={(e) => { setDirty(true); setF({ ...f, [k]: e.target.value }); }} />
           </label>
         ))}

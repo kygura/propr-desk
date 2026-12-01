@@ -23,8 +23,8 @@ function fakeClient(s: State = state()): DeskClient {
   return { state: async () => s, bracket: rec("bracket"), reduce: rec("reduce"), moveStop: rec("moveStop"), close: rec("close"), cancel: rec("cancel") } as DeskClient;
 }
 
-const tool = (client: DeskClient, dry: boolean, name: string) => {
-  const t = makeTools({ client, dry, journal: (l) => journal.push(l), thesisFile }).find((x) => x.name === name)!;
+const tool = (client: DeskClient, dry: boolean, name: string, paused = false) => {
+  const t = makeTools({ client, dry: () => dry, paused: () => paused, journal: (l) => journal.push(l), thesisFile }).find((x) => x.name === name)!;
   return (input: object) => t.run(input);
 };
 const bracket = { asset: "xyz:SP500", side: "long", quantity: 1, stop: 6900, take_profit: 7200, reason: "t" };
@@ -133,5 +133,26 @@ describe("update_thesis", () => {
     expect(existsSync(thesisFile)).toBe(true);
     expect(sent).toEqual([]);
     expect(fetched).toEqual([]);
+  });
+});
+
+describe("paused", () => {
+  test("every mutating tool refuses to send, even when not dry, and says so", async () => {
+    const calls: [string, object][] = [
+      ["open_bracket", bracket],
+      ["reduce_position", { position_id: "p1", asset: "xyz:SP500", position_side: "long", quantity: 1, order_type: "market", reason: "t" }],
+      ["move_stop", { position_id: "p1", asset: "xyz:SP500", position_side: "long", quantity: 1, trigger_price: 6900, reason: "t" }],
+      ["close_position", { position_id: "p1", asset: "xyz:SP500", position_side: "long", quantity: 1, reason: "t" }],
+      ["cancel_order", { order_id: "o1", reason: "t" }],
+    ];
+    for (const [name, input] of calls) {
+      expect(await tool(fakeClient(), false, name, true)(input)).toStartWith("PAUSED");
+    }
+    expect(sent).toEqual([]);
+    expect(journal.filter((l) => l.startsWith("PAUSED, not sent"))).toHaveLength(calls.length);
+  });
+  test("the same call goes through when not paused", async () => {
+    await tool(fakeClient(), false, "cancel_order")({ order_id: "o1", reason: "t" });
+    expect(sent).toHaveLength(1);
   });
 });
