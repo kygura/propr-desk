@@ -9,6 +9,7 @@ export const CONFIG_BOUNDS = {
   moveAtr: { min: 0.1, max: 5, def: 1 }, // wake when price moved this many 1h ATRs since the last snapshot (movePct is the fallback without an ATR); doubled in the quiet regime
   approachAtr: { min: 0.1, max: 3, def: 0.5 }, // wake when price closes to within this many 1h ATRs of a key level
   activeTickSeconds: { min: 60, max: 86400, def: 900 }, // scheduled backstop tick while any market is in an active regime (session window or event)
+  maxIdleMin: { min: 10, max: 720, def: 60 }, // a scheduled tick with nothing materially changed skips the LLM, but one runs at least this often
   chaseMaxSlipPct: { min: 0.01, max: 0.5, def: 0.05 }, // a chase limit may sit this far through the mid (marketable)
   chaseMaxPct: { min: 0.1, max: 2, def: 0.4 }, // a chase is abandoned when price has run this far from its first price, in the thesis direction
   chaseMaxMin: { min: 1, max: 120, def: 20 }, // or when it has lasted this many minutes

@@ -16,7 +16,8 @@ import { eventLine, parseEvents } from "./events.js";
 import { detectStopouts, snapshotSeen } from "./entries.js";
 import { decide } from "./decide.js";
 import { nextSessions } from "./sessions.js";
-import { anyActive, justOpened, quietAssets, regimeLine, regimes } from "./regime.js";
+import { anyActive, justOpened, quietAssets, regimeLine, regimes, sessionKey } from "./regime.js";
+import { createFingerprintStore, fingerprint, skipReason } from "./gate.js";
 import { createChaser, createChaseStore, parseBias, type ChaseStore } from "./chase.js";
 import { levelsInReach, thesisLevels } from "./levels.js";
 import { applyTune, TUNE_KEYS, TUNES_PER_DAY, type TuneCfg } from "./tune.js";
@@ -91,6 +92,8 @@ type Pay = (model: PricedModel, usage: Usage, kind?: string) => number;
 let lastMode: string = "ok";
 
 let upkeepWake: string | null = null; // set by the upkeep pass when it cannot fix a stop itself: the next poll wakes the decider
+const thesisSeen = new Map<string, string>(); // thesis level -> the session window it last woke us in
+let lastEval!: ReturnType<typeof createFingerprintStore>; // what the last LLM evaluation looked at; set in main()
 const armed = new Set<string>(); // levels already announced by an approach wake (re-armed when price moves away)
 /** 1h ATR14 per asset (candles cached 15 min). A failure shows as degraded in the heartbeat and backs the asset off for 5 min; a value older than 2h is dropped. */
 const atrIssue = (a: string) => `candles unavailable for ${labelOf(a)}: ATR wakes fall back to percent rules`;
@@ -156,7 +159,7 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
     if (mode === "exhausted") notify({ priority: "urgent", tags: ["moneybag"], title: "Daily LLM budget exhausted", body: `${spentTxt}. No decisions until midnight UTC; exchange-side stops still protect positions` });
     else if (mode === "restricted") notify({ priority: "default", tags: ["moneybag"], title: "Daily LLM budget restricted", body: `${spentTxt}. Only fills escalate now` });
   }
-  if (mode === "exhausted") { unarm(wake, armed); return { beat: null, handled: false }; } // exchange-side stops protect positions until midnight UTC
+  if (mode === "exhausted") { unarm(wake, armed, thesisSeen); return { beat: null, handled: false }; } // exchange-side stops protect positions until midnight UTC
 
   let spent = 0;
   const pay: Pay = (model, u, kind) => {
@@ -174,11 +177,19 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
       (iv) => fetchCandles(a, iv, CANDLE_HOURS[iv]).then((rows) => [iv, rows] as const, () => [iv, []] as const)))))))
   ]);
   const reg = regimeNow(), quiet = quietAssets(reg, [...state.positions, ...state.orders]); // an asset with a position or order is never quiet for triggers
+  // Nothing material changed since the last LLM evaluation (a scheduled tick), or a restart with the same orders and positions: skip the LLM and record a free tick.
+  const thesisText = loadThesis(playbook);
+  const evalFp = () => fingerprint({ now: nowMs, state, newsAt: ledger.state.news?.at ?? null, thesisText, windows: regimeLine(reg) });
+  const skip = skipReason(lastEval.get(), evalFp(), { wake, maxIdleMin: cfg.maxIdleMin, atr: await atrs(), movePct: cfg.movePct });
+  if (skip) {
+    journal(skip);
+    return { handled: true, beat: { at: new Date().toISOString(), wake, decision: skip, stopReason: null, tokens: { in: 0, out: 0, cacheRead: 0 }, costUsd: 0 } };
+  }
   const stale = staleSetups(state.orders, state.mids, state.positions, nowMs, { ...cfg, tickSeconds: anyActive(reg) ? cfg.activeTickSeconds : cfg.quietTickSeconds }, flaggedStale, quiet).map((s) => ({ orderId: s.orderId, asset: s.asset, text: staleLine(s) }));
   if (mode === "ok") await refreshNews(anthropic, wake, nowMs, pay);
 
   const last = ledger.state.lastEscalationAt;
-  const trig = triggers({ wake, mode, state, stale, lastEscalationAt: last, now: nowMs, maxQuietHours: cfg.maxQuietHours, nearPct: cfg.nearPct, flip: ledger.state.pendingFlip, quiet });
+  const trig = triggers({ wake, mode, state, stale, lastEscalationAt: last, now: nowMs, maxQuietHours: cfg.maxQuietHours, nearPct: cfg.nearPct, flip: ledger.state.pendingFlip, quiet, restingEntry: new Set(state.orders.filter((o) => o.reduceOnly !== true && o.type === "limit").map((o) => o.asset)) });
   if (mode === "ok") ledger.clearFlip(); // one shot: whatever decides this wake-up, the flip has been seen
   const hardNow = trig.some((t) => t.tier === "hard");
   const gateAllowed = mode === "ok" && !capReached(escalationTimes, nowMs, cfg.maxEscalationsPerHour) && !hardNow;
@@ -194,10 +205,11 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
 
   const d = decide({ triggers: trig, mode, escalationTimes, now: nowMs, maxPerHour: cfg.maxEscalationsPerHour, gate: soft });
   let { tier, why } = d;
-  if (d.dropped || mode !== "ok") unarm(wake, armed); // an approach that reached no model is announced again
+  if (d.dropped || mode !== "ok") unarm(wake, armed, thesisSeen); // an approach that reached no model is announced again
   if (d.dropped) console.log(`${new Date(nowMs).toISOString()} wake="${wake}" hourly cap (${cfg.maxEscalationsPerHour}) reached: not escalating (${why})`);
   if (!tier && d.needsScreen) {
     const v = await screen(anthropic, snapshotText, pay);
+    lastEval.set(evalFp()); // the screener looked at this state
     if (v?.escalate) { tier = "manager"; why = `screener: ${v.reason}`; }
     else console.log(`${new Date(nowMs).toISOString()} wake="${wake}" screener: hold${v?.reason ? ` (${v.reason})` : ""}`);
   }
@@ -217,6 +229,7 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
     // only a big move gets the live web on the senior run; otherwise the news digest is enough
     seniorExtra: isBigMove(wake) ? [{ type: "web_search_20260209" as const, name: "web_search" as const, max_uses: 2 }] : [],
   });
+  lastEval.set(evalFp());
   ledger.escalated(); // only now: a run that threw above leaves lastEscalationAt and the count alone
   const { final, iterations, input, cacheWrite, cached, output, searches, thesisUpdates } = run;
   if (final?.stop_reason === "refusal") journal(`tick refused: ${JSON.stringify(final.stop_details)}`);
@@ -304,7 +317,7 @@ async function waitForWake(desk: DeskClient, last: Snap): Promise<Wake> {
       const reg = regimeNow(), atr = await atrs();
       const quiet = quietAssets(reg, [...full, ...orders]);
       const tickSec = anyActive(reg) ? activeTickSeconds : quietTickSeconds; // scheduled backstop: often while a market is active, rarely when all are quiet
-      const reason = wakeReason({ tickSec, movePct, moveAtr, approachAtr, nearPct, minGapSec }, last, { at, mids, positions }, [...levels, ...thesis], { atr, quiet, armed, brackets: findBrackets(orders).map((b) => ({ orderId: b.entryId, asset: b.asset, side: b.side, price: b.price })), missed: missedAt, justOpened: justOpened(at, ledger.state.events) });
+      const reason = wakeReason({ tickSec, movePct, moveAtr, approachAtr, nearPct, minGapSec }, last, { at, mids, positions }, [...levels, ...thesis], { atr, quiet, armed, thesisSeen, sessionOf: (a) => sessionKey(at, a, ledger.state.events), brackets: findBrackets(orders).map((b) => ({ orderId: b.entryId, asset: b.asset, side: b.side, price: b.price })), missed: missedAt, justOpened: justOpened(at, ledger.state.events) });
       if (reason) {
         const alert = positionAlert(reason, mids, full, lastPnl); // opened / closed / changed: a phone alert from what this poll already holds
         if (alert) notify(alert);
@@ -334,6 +347,7 @@ async function main() {
   breakevens = createBreakevenStore(join(STATE_DIR, "breakeven.json"));
   ctl = createControl(desk, ENV_DRY, { stateFile: CONFIG_FILE, offline: ONCE, journal, budget: () => ledger.info(ctl.cfg.dailyBudgetUsd), recentEntries: () => ledger.state.entryLog.slice(-5), sessions: () => nextSessions(Date.now(), 4), regime: () => regimeLine(regimeNow()), events: () => ledger.upcoming(5).map((e) => ({ at: new Date(e.t).toISOString().slice(0, 16) + "Z", name: e.name.slice(0, 100), markets: e.markets.slice(0, 100) })) });
   const moveStop = makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS }).find((t) => t.name === "move_stop")!;
+  lastEval = createFingerprintStore(join(STATE_DIR, "last-eval.json"));
   chases = createChaseStore(join(STATE_DIR, "chases.json"));
   chaser = createChaser({ client: desk, store: chases, cfg: () => ctl.cfg, journal, fail: noteIssue, escalate: (why) => { upkeepWake ??= why; } });
   upkeep = createUpkeep({ client: desk, moveStop: (a) => moveStop.run(a), dry: ctl.dry, paused: () => ctl.paused, journal, fail: noteIssue, breakeven: breakevens, escalate: (why) => { upkeepWake ??= `upkeep: ${why}`; } });

@@ -47,6 +47,7 @@ const wireConfig = agentConfigSchema.extend({
   activeTickSeconds: shape.activeTickSeconds.default(CONFIG_BOUNDS.activeTickSeconds.def),
   quietTickSeconds: shape.quietTickSeconds.default(CONFIG_BOUNDS.quietTickSeconds.def),
   quietEntries: shape.quietEntries.default(DEFAULT_CONFIG.quietEntries),
+  maxIdleMin: shape.maxIdleMin.default(CONFIG_BOUNDS.maxIdleMin.def),
   chaseMaxSlipPct: shape.chaseMaxSlipPct.default(CONFIG_BOUNDS.chaseMaxSlipPct.def),
   chaseMaxPct: shape.chaseMaxPct.default(CONFIG_BOUNDS.chaseMaxPct.def),
   chaseMaxMin: shape.chaseMaxMin.default(CONFIG_BOUNDS.chaseMaxMin.def),

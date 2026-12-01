@@ -38,3 +38,12 @@ export function justOpened(now: number, events: EventRec[], windows: SessionWind
   const occ = occurrences(now, windows);
   return new Set(ASSET_IDS.filter((a) => occ.some(({ window: w, t }) => (!w.markets || w.markets.includes(a)) && now >= t && now < t + 30 * MIN) || events.some((e) => eventMatches(e, a) && now >= e.t && now < e.t + 30 * MIN)));
 }
+
+/** The session window (or event) an asset is in right now, as one key; "off" outside every one. A thesis level wakes once per such window. */
+export function sessionKey(now: number, asset: string, events: EventRec[], windows: SessionWindow[] = SESSIONS): string {
+  for (const { window: w, t } of occurrences(now, windows)) {
+    if ((!w.markets || w.markets.includes(asset as AssetId)) && now >= t - (w.pre ?? 0) * MIN && now < t + Math.max(w.active ?? 0, (w.post ?? 0) + REACT_MARGIN_MIN) * MIN) return `${w.id}|${t}`;
+  }
+  const e = events.find((x) => eventMatches(x, asset as AssetId) && now >= x.t - PRE_MIN * MIN && now < x.t + EVENT_ACTIVE_AFTER_MIN * MIN);
+  return e ? `event|${e.t}|${e.name}` : "off";
+}

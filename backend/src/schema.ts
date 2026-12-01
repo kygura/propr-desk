@@ -157,6 +157,7 @@ export const configSchema = z.object({
   approachAtr: bounded("approachAtr"),
   activeTickSeconds: bounded("activeTickSeconds").int(),
   quietTickSeconds: bounded("quietTickSeconds").int(),
+  maxIdleMin: bounded("maxIdleMin").int(),
   chaseMaxSlipPct: bounded("chaseMaxSlipPct"),
   chaseMaxPct: bounded("chaseMaxPct"),
   chaseMaxMin: bounded("chaseMaxMin").int(),

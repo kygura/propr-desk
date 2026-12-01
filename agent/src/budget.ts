@@ -18,13 +18,16 @@ export interface Usage {
   input_tokens: number; output_tokens: number;
   cache_creation_input_tokens?: number | null; cache_read_input_tokens?: number | null;
   server_tool_use?: { web_search_requests?: number } | null;
+  /** The cache writes by lifetime: 1 hour writes cost 2x the input price, 5 minute writes 1.25x. */
+  cache_creation?: { ephemeral_5m_input_tokens?: number | null; ephemeral_1h_input_tokens?: number | null } | null;
 }
 
 /** What one API call cost, from its usage (output_tokens already includes thinking). */
 export function callCost(model: PricedModel, u: Usage): number {
   const w = u.cache_creation_input_tokens ?? 0, r = u.cache_read_input_tokens ?? 0;
   const p = model === "claude-haiku-5-5" && u.input_tokens + w + r > 100_000 ? HAIKU_LONG : PRICES[model];
-  return (u.input_tokens * p.in + u.output_tokens * p.out + r * p.read + w * p.write) / 1e6 + (u.server_tool_use?.web_search_requests ?? 0) * SEARCH_USD;
+  const w1h = Math.min(w, u.cache_creation?.ephemeral_1h_input_tokens ?? 0); // priced at 2x input, the rest at the 5 minute write price
+  return (u.input_tokens * p.in + u.output_tokens * p.out + r * p.read + (w - w1h) * p.write + w1h * 2 * p.in) / 1e6 + (u.server_tool_use?.web_search_requests ?? 0) * SEARCH_USD;
 }
 
 export type Mode = BudgetInfo["mode"];

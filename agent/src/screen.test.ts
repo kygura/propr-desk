@@ -182,3 +182,13 @@ test("a chase-ended wake is a hard trigger, exempt from the hourly cap", () => {
   expect(triggers({ ...base, wake: w })[0]).toMatchObject({ tier: "hard", kind: "chase" });
   expect(exemptFromCap(triggers({ ...base, wake: w }))).toBe(true);
 });
+
+test("a move on an asset with a resting entry goes to the screener (no soft trigger); a big move and other assets still escalate", () => {
+  const resting = new Set(["xyz:SP500"]);
+  expect(triggers({ ...base, wake: "SP500 +0.5% (1.2 ATR) in 7m", restingEntry: resting })).toEqual([]);
+  expect(triggers({ ...base, wake: "NASDAQ +0.5% (1.2 ATR) in 7m", restingEntry: resting })[0]).toMatchObject({ tier: "soft", kind: "move" });
+  expect(tiers({ ...base, wake: "SP500 +0.9% in 7m", restingEntry: resting })).toEqual(["hard:bigmove"]);
+  expect(triggers({ ...base, wake: "missed fill: SP500 short limit 7424.9 now 2.3 ATR away, thesis moving without us", restingEntry: resting })[0]).toMatchObject({ tier: "hard", kind: "missed" });
+  const d = decide({ triggers: triggers({ ...base, wake: "SP500 +0.5% (1.2 ATR) in 7m", restingEntry: resting }), mode: "ok", escalationTimes: [], now: NOW, maxPerHour: 4, gate: createSoftGate().evaluate([], NOW, { softPersist: 3, softCooldownMin: 120 }) });
+  expect(d).toMatchObject({ tier: null, needsScreen: true });
+});

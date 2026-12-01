@@ -13,8 +13,12 @@ export interface WakeCfg { movePct: number; nearPct: number; minGapSec: number; 
 export interface WakeCtx {
   atr: Record<string, number | null | undefined>; quiet: ReadonlySet<string>; armed: Set<string>;
   /** Resting entry brackets, with the time each last woke us as "missed fill" (once per order per hour; mutated), and the assets within 30 min after a session / event T+0. */
+  /** A thesis level wakes at most once per session window per asset (level -> the window it last woke in), and not at all with our own order or stop within THESIS_COVER_ATR of it. `sessionOf` names the window an asset is in now. */
+  thesisSeen?: Map<string, string>; sessionOf?: (asset: string) => string;
   brackets?: { orderId: string; asset: string; side: "long" | "short"; price: number }[]; missed?: Map<string, number>; justOpened?: ReadonlySet<string>;
 }
+/** A thesis level with one of our own orders or stops this close (in ATRs) is covered by that order's own approach wake. */
+export const THESIS_COVER_ATR = 0.3;
 export const MISSED_ATR = 1, MISSED_OPEN_ATR = 0.5, MISSED_EVERY_MS = 60 * 60_000;
 
 /** Resting entries whose price is running away from them in the direction of their own thesis side (a short above a falling price, a long below a rising one) by 1 ATR since the last review, or 0.5 ATR just after an open; once per order per hour. */
@@ -49,6 +53,11 @@ export function approaching(levels: Level[], last: Mids, cur: Mids, ctx: WakeCtx
     const key = `${asset}|${kind}|${px}`, d = Math.abs(to - px);
     if (d > REARM_ATR * a) ctx.armed.delete(key);
     else if (!ctx.armed.has(key) && d <= approachAtr * a && from && d < Math.abs(from - px)) {
+      if (kind === "thesis") {
+        if (levels.some((l) => l.asset === asset && l.kind !== "thesis" && Math.abs(l.px - px) <= THESIS_COVER_ATR * a)) continue; // our own order or stop sits there: its approach covers it
+        const win = ctx.sessionOf?.(asset);
+        if (win !== undefined) { if (ctx.thesisSeen?.get(key) === win) continue; ctx.thesisSeen?.set(key, win); }
+      }
       ctx.armed.add(key);
       out.push(`${short(asset)} ${to} approaching ${kind} level ${px} (${(d / a).toFixed(1)} ATR)`);
     }
@@ -57,10 +66,10 @@ export function approaching(levels: Level[], last: Mids, cur: Mids, ctx: WakeCtx
 }
 
 /** Forget the approaches in this wake (it was not delivered to a model: budget or hourly cap), so the next poll announces them again. */
-export function unarm(wake: string, armed: Set<string>): void {
+export function unarm(wake: string, armed: Set<string>, thesisSeen?: Map<string, string>): void {
   for (const w of classifyWake(wake)) {
     const px = w.kind === "approach" ? w.text.match(/ level (\S+) \(/)?.[1] : undefined;
-    if (px) armed.delete(`${idOf(w.label!)}|${w.level}|${Number(px)}`);
+    if (px) { armed.delete(`${idOf(w.label!)}|${w.level}|${Number(px)}`); thesisSeen?.delete(`${idOf(w.label!)}|${w.level}|${Number(px)}`); }
   }
 }
 

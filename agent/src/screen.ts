@@ -44,6 +44,8 @@ export interface TriggerIn {
   flip?: string | null;
   /** Assets in the quiet regime: their soft triggers and approach wakes are not escalated (the screener still sees the wake). */
   quiet?: ReadonlySet<string>;
+  /** Assets with a resting entry: a (soft) move there goes to the screener first. */
+  restingEntry?: ReadonlySet<string>;
 }
 /**
  * Everything that wants the LLM this wake-up. Exhausted budget: nothing. From 80% only a fill (position opened / changed / closed) counts, soft
@@ -70,7 +72,7 @@ export function triggers(i: TriggerIn): Trigger[] {
   }
   for (const o of i.stale) out.push({ tier: "soft", kind: "stale", key: `stale:${o.orderId}`, reason: o.text, asset: o.asset });
   const move = !big && wakes.find((w) => w.kind === "move");
-  if (move) out.push({ tier: "soft", kind: "move", key: `move:${move.label}`, reason: move.text, asset: idOf(move.label!) });
+  if (move && !i.restingEntry?.has(idOf(move.label!))) out.push({ tier: "soft", kind: "move", key: `move:${move.label}`, reason: move.text, asset: idOf(move.label!) });
   // Approach to a key level: active market = hard (a level with an order or stop on it goes to the senior, a thesis level to the manager); quiet = screener only.
   for (const w of wakes) if (w.kind === "approach" && !i.quiet?.has(idOf(w.label!))) out.push({ tier: "hard", kind: "approach", key: `approach:${w.text}`, reason: w.text, asset: idOf(w.label!), ...(w.level === "thesis" && { to: "manager" as const }) });
   if (i.lastEscalationAt !== null && i.now - i.lastEscalationAt >= i.maxQuietHours * HOUR) out.push({ tier: "soft", kind: "quiet", key: "quiet", reason: `quiet for ${i.maxQuietHours}h` });

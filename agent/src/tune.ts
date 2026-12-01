@@ -9,6 +9,7 @@ export const TUNE_BOUNDS = {
   quietTickSeconds: { min: 1800, max: 14400, int: true },
   softPersist: { min: 1, max: 6, int: true },
   softCooldownMin: { min: 30, max: 360, int: true },
+  maxIdleMin: { min: 30, max: 180, int: true },
 } as const;
 export type TuneKey = keyof typeof TUNE_BOUNDS;
 export const TUNE_KEYS = Object.keys(TUNE_BOUNDS) as TuneKey[];

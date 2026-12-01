@@ -3,7 +3,7 @@ import { planTune, TUNE_BOUNDS, TUNE_KEYS, TUNES_PER_DAY, type TuneCfg } from ".
 import { makeTools } from "./tools";
 import type { DeskClient } from "../../client/src/index";
 
-const cfg: TuneCfg = { moveAtr: 1, approachAtr: 0.5, nearPct: 0.15, activeTickSeconds: 900, quietTickSeconds: 7200, softPersist: 3, softCooldownMin: 120 };
+const cfg: TuneCfg = { moveAtr: 1, approachAtr: 0.5, nearPct: 0.15, activeTickSeconds: 900, quietTickSeconds: 7200, softPersist: 3, softCooldownMin: 120, maxIdleMin: 60 };
 const ok = { usedToday: 0, anyActive: true };
 const why = { reason: "oil wakes were noise" };
 

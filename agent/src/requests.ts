@@ -28,7 +28,7 @@ export function newsParams(now: number, previous?: { at: number; text: string } 
 }
 
 /**
- * The decider's tool-runner request. Cache layout, stable to volatile: tools, then the system prompt (marker on its last block, so tools + system
+ * The decider's tool-runner request. Cache layout, stable to volatile: tools, then the system prompt (a 1 hour marker on its last block, so tools + system
  * are one cache entry shared by every escalation while the config is unchanged), then the messages, which carry everything that changes per tick
  * and get the top-level marker (caching the growing conversation across the loop's turns). Full history is sent each turn (`thread: false`).
  */
@@ -42,7 +42,8 @@ export function deciderParams<T>(o: { model: string; effort: "low" | "medium" | 
     betas: ["server-side-fallback-2026-07-01"],
     fallbacks: "default" as const,
     cache_control: { type: "ephemeral" as const },
-    system: [{ type: "text" as const, text: o.system, cache_control: { type: "ephemeral" as const } }],
+    // tools + system (the playbook included) are the static prefix: a 1 hour breakpoint, so ticks 15+ minutes apart read it (0.1x) instead of rewriting it (1.25x) each time; the 1 hour entry must come BEFORE the 5 minute one
+    system: [{ type: "text" as const, text: o.system, cache_control: { type: "ephemeral" as const, ttl: "1h" as const } }],
     tools: o.tools,
     messages: [{ role: "user" as const, content: o.user }],
   };

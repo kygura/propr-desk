@@ -35,8 +35,8 @@ function fakeApi() {
 
 test("the stable prefix (tools + system) carries the cache marker and is above the model's cache minimum", () => {
   const p = params({ user: "UNIQUE-PER-TICK-TEXT" });
-  expect(p.system.at(-1)!.cache_control).toEqual({ type: "ephemeral" });
-  expect(p.cache_control).toEqual({ type: "ephemeral" }); // the growing conversation
+  expect(p.system.at(-1)!.cache_control).toEqual({ type: "ephemeral", ttl: "1h" }); // the static prefix lives an hour, so ticks 15 minutes apart read it
+  expect(p.cache_control).toEqual({ type: "ephemeral" }); // the growing conversation: the short one comes after the long one
   expect(estTokens(JSON.stringify(p.tools) + p.system[0]!.text)).toBeGreaterThan(MIN_CACHEABLE * 2);
   expect(p.messages).toHaveLength(1);
   expect(p.system[0]!.text).not.toContain("UNIQUE-PER-TICK-TEXT"); // nothing per-tick in the prefix
@@ -163,4 +163,29 @@ test("the confidence thresholds are in the settings header, not the cached prefi
   expect(h).toContain("at least 4/5 to enter; size at 3/4/5 = 50% / 70% / 90% of the margin-allowed size");
   expect(h).toContain("within 12h");
   expect(systemPrompt(playbook)).not.toContain("50% / 70% / 90%");
+});
+
+test("the static prefix is byte-identical across ticks with different prices; only the user message changes; each model has its own prefix", () => {
+  const a = params({ user: "SP500 7424.9 WTI 61.2 12:00Z uPnL 0" }), b = params({ user: "SP500 7391.1 WTI 62.8 12:15Z uPnL -41" });
+  expect(JSON.stringify([a.tools, a.system])).toBe(JSON.stringify([b.tools, b.system]));
+  expect(a.messages).not.toEqual(b.messages);
+  const sonnet = params({ model: "claude-sonnet-5-5", user: "x" });
+  expect(JSON.stringify([sonnet.tools, sonnet.system])).toBe(JSON.stringify([a.tools, a.system])); // the same bytes, but the API keys the entry by model: see fakeApi
+  const api = fakeApi();
+  api(a);
+  expect(api(b).cache_read_input_tokens).toBeGreaterThan(0); // the second tick reads the first tick's prefix
+  expect(api(sonnet).cache_read_input_tokens).toBe(0); // and Sonnet writes its own
+  expect(api(params({ model: "claude-sonnet-5-5", user: "y" })).cache_read_input_tokens).toBeGreaterThan(0);
+});
+
+test("1 hour cache writes are priced at 2x input, 5 minute ones at 1.25x; the 1h prefix is cheaper than a 5m one rewritten every tick of a 15 minute cadence", () => {
+  const mk = (w1h: number, w5: number) => ({ input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: w1h + w5, cache_read_input_tokens: 0, cache_creation: { ephemeral_1h_input_tokens: w1h, ephemeral_5m_input_tokens: w5 } });
+  expect(callCost("claude-opus-5-5", mk(1e6, 0))).toBeCloseTo(8); // 2 x 4
+  expect(callCost("claude-opus-5-5", mk(0, 1e6))).toBeCloseTo(5);
+  expect(callCost("claude-sonnet-5-5", mk(1e6, 1e6))).toBeCloseTo(4 + 2.5);
+  const prefix = estTokens(JSON.stringify(tools()) + systemPrompt(playbook));
+  const before = 4 * (callCost("claude-opus-5-5", mk(0, prefix)) / 4); // every tick rewrites the prefix at 5m prices (the 5 minute entry expired between ticks)
+  const hourly = callCost("claude-opus-5-5", mk(prefix, 0)), read = (prefix * 0.2) / 1e6;
+  const after = (hourly + 3 * read) / 4; // four 15 minute ticks an hour: one write, three reads
+  expect(after).toBeLessThan(before / 2);
 });

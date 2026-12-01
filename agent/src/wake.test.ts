@@ -189,3 +189,33 @@ describe("missed fill: the thesis moves away from a resting entry", () => {
     expect(classifyWake(w)[0]!.kind).toBe("missed");
   });
 });
+
+describe("thesis-level approaches are quieter", () => {
+  const lvl = (px: number, kind: "thesis" | "order") => ({ asset: "xyz:SP500", px, kind });
+  const ctx = (win: () => string, o: Partial<WakeCtx> = {}): WakeCtx => ({ atr: { "xyz:SP500": 10 }, quiet: new Set(), armed: new Set(), thesisSeen: new Map(), sessionOf: win, ...o });
+  const toward = (c: WakeCtx, lv: ReturnType<typeof lvl>[], from = 7012, to = 7021) => approaching(lv, { "xyz:SP500": from }, { "xyz:SP500": to }, c, 0.5);
+  test("a thesis level with our own order or stop within 0.3 ATR is covered by that order's own approach", () => {
+    const c = ctx(() => "us-open|1");
+    expect(toward(c, [lvl(7025, "thesis"), lvl(7024, "order")])).toHaveLength(1); // only the order's
+    expect(toward(ctx(() => "us-open|1"), [lvl(7025, "thesis"), lvl(7029, "order")], 7012, 7027)).toHaveLength(2); // 0.4 ATR apart: both
+    expect(toward(ctx(() => "us-open|1"), [lvl(7025, "thesis"), lvl(7025, "order")])[0]).toContain("approaching order level");
+  });
+  test("a thesis level wakes once per session window per asset, even after price left and came back; a new window wakes again", () => {
+    let win = "us-open|1";
+    const c = ctx(() => win), lv = [lvl(7025, "thesis")];
+    expect(toward(c, lv)).toHaveLength(1);
+    expect(toward(c, lv, 7040, 7050)).toEqual([]); // 2.5 ATR away: re-armed
+    expect(toward(c, lv)).toEqual([]); // back again, same window: quiet
+    win = "us-close|2";
+    expect(toward(c, lv)).toHaveLength(1);
+  });
+  test("an order level is not deduped by window, and unarm lets a dropped thesis wake come again", () => {
+    const c = ctx(() => "w");
+    expect(toward(c, [lvl(7025, "order")])).toHaveLength(1);
+    const lv = [lvl(7060, "thesis")];
+    const wake = toward(c, lv, 7050, 7056).join(" | ");
+    expect(wake).toContain("thesis level 7060");
+    unarm(wake, c.armed, c.thesisSeen);
+    expect(toward(c, lv, 7050, 7056)).toHaveLength(1);
+  });
+});
