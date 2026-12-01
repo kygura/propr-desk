@@ -109,7 +109,7 @@ export interface UpkeepDeps {
 
 const okLevs = (l: LeverageEntry[]) => l.filter(leverageOk);
 /** A cancel that finds the order already gone (cancelled with its parent, filled, expired) is a success. */
-const GONE = /not.?found|already|cancell?ed|no such|does not exist|unknown order|filled|closed|expired|404/i;
+const GONE = /order_status_invalid|13092|not.?found|already|cancell?ed|no such|does not exist|unknown order|filled|closed|expired|404/i;
 
 /**
  * The autonomous upkeep pass, in code (like the breakeven pass), called every poll with the cached desk state. It only touches the desk when the cached state
@@ -192,6 +192,7 @@ export function createUpkeep(d: UpkeepDeps) {
       const msg = `upkeep on ${label} failed: ${(e as Error).message}`;
       d.journal(`UPKEEP FAILED: ${msg}. The entries may be gone (flat is the safe state): check get_state and re-enter by hand if still wanted.`);
       d.fail(msg.slice(0, 100));
+      d.escalate?.(`${msg}; re-place if still wanted: ${fix.brackets.map((b) => `${b.side} ${b.qty} @ ${b.price} SL ${b.stop} TP ${b.tp}`).join("; ")} at <= ${fix.to}x`);
       return false;
     }
   }
