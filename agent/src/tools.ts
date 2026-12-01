@@ -4,11 +4,12 @@ import { z } from "zod";
 import { ASSET_IDS, ASSET_LIST, ASSETS, isAsset, targetFor, type AssetId } from "../../backend/src/assets.js";
 import { closedOnly, type Candle } from "../../backend/src/candles.js";
 import { entryGuardError, looserStopError, levelError, limitEntryError, SWING_BARS, swingLevels, thesisPrices, type LevelSource } from "../../backend/src/guards.js";
+import { factorsLine, FACTORS, marginQty, scoreEntry, scoreTag, sizeFraction, type Claims, type Confidence } from "./confidence.js";
 import { breakevenError, currentStop, planFromOrder, planFromPosition, type BreakevenStore } from "./breakeven.js";
 import { BLACKOUT_AFTER_MIN, BLACKOUT_BEFORE_MIN, eventForAsset, type EventRec } from "./events.js";
 import { candleLines, fetchCandles } from "./context.js";
 import { MAX_LEVERAGE } from "../../backend/src/limits.js";
-import { bracketError, capError, exposureUsd, leverageError, leverageGuardError, qtyError, triggerError } from "../../backend/src/schema.js";
+import { bracketError, capError, exposureUsd, leverageError, leverageGuardError, qtyError, triggerError, type EntryRecord } from "../../backend/src/schema.js";
 import { leverageOk, type DeskClient, type LeverageEntry, type MutationResult, type State } from "../../client/src/index.js";
 
 export const MAX_MARGIN_FRAC = 0.8; // total initial margin incl. the new order must stay under this share of balance
@@ -17,7 +18,7 @@ export const MAX_ENTRY_NOTIONAL = 600_000; // per new entry
 
 /** What the entry rules need from the outside: the live settings, candles, the event blackout and the day's entry / stop-out record. Unset = the rules are not applied (tests). */
 export interface EntryRules {
-  cfg: () => { minEntryOffsetPct: number; levelTolerancePct: number; minStopAtr: number; minRR: number; maxNewEntriesPerDay: number; reentryCooldownMin: number };
+  cfg: () => { minEntryOffsetPct: number; levelTolerancePct: number; minStopAtr: number; minRR: number; maxNewEntriesPerDay: number; reentryCooldownMin: number; minConfidence: number; catalystHorizonH: number; confidenceSize: { 3: number; 4: number; 5: number } };
   candles?: (asset: string, interval: string, hours: number) => Promise<Candle[]>;
   now?: () => number;
   blackout: () => { name: string } | null;
@@ -28,6 +29,10 @@ export interface EntryRules {
   reserveEntry: () => boolean;
   releaseEntry: () => void;
   lastStopoutAt: (asset: string) => number | null;
+  /** The current news digest: a narrative claim must quote one of its NARRATIVE lines. */
+  digest: () => string | null;
+  /** An entry was placed: keep its score for the Agent tab and the TUI. */
+  logEntry: (e: EntryRecord) => void;
 }
 
 export interface Ctx {
@@ -59,10 +64,11 @@ export function journalTo(file: string, dry: () => boolean) {
   };
 }
 
-const HALF = MAX_ENTRY_NOTIONAL / 2;
+/** What the entry rules looked at, kept for the confidence score. */
+interface Verified { now: number; closed4h: Candle[]; closed1d: Candle[]; thesisText: string }
 
 /** The entry rules that need more than the order itself: the event blackout, the daily and re-entry limits, and (shared with the server) the limit / RR / ATR / extreme guard, then the level anchor. */
-async function checkEntryRules(r: EntryRules, thesisFile: string, a: { asset: string; side: "long" | "short"; stop: number; take_profit: number; entry_price?: number; level?: number; level_source?: LevelSource; aligned?: boolean }, mid: number, notional: number): Promise<void> {
+async function checkEntryRules(r: EntryRules, thesisFile: string, a: { asset: string; side: "long" | "short"; stop: number; take_profit: number; entry_price?: number; level?: number; level_source?: LevelSource }, mid: number): Promise<Verified> {
   const c = r.cfg(), now = r.now?.() ?? Date.now(), id = a.asset as AssetId;
   const ev = r.blackout();
   if (ev) throw new Error(`no new entries from ${BLACKOUT_BEFORE_MIN} minutes before to ${BLACKOUT_AFTER_MIN} minutes after ${ev.name}`);
@@ -76,20 +82,20 @@ async function checkEntryRules(r: EntryRules, thesisFile: string, a: { asset: st
   const get = r.candles ?? fetchCandles;
   let c5: Candle[], c4h: Candle[], c1d: Candle[];
   try {
-    [c5, c4h, c1d] = await Promise.all([get(id, "5m", 2), get(id, "4h", 200), get(id, "1d", 400)]);
+    [c5, c4h, c1d] = await Promise.all([get(id, "5m", 2), get(id, "4h", 200), get(id, "1d", 720)]);
   } catch (e) {
     throw new Error(`cannot verify the entry: candles unavailable (${(e as Error).message})`);
   }
   const guard = entryGuardError({ side: a.side, entry: a.entry_price, mid, stop: a.stop, tp: a.take_profit, cfg: c, now, candles5m: c5, candles4h: c4h });
   if (guard) throw new Error(guard);
-  let thesis = "";
-  try { thesis = readFileSync(thesisFile, "utf8"); } catch { /* no thesis file yet */ }
+  let thesisText = "";
+  try { thesisText = readFileSync(thesisFile, "utf8"); } catch { /* no thesis file yet */ }
   const lvl = levelError({
-    entry: a.entry_price!, level: a.level, source: a.level_source, tolerancePct: c.levelTolerancePct, thesis: thesisPrices(thesis),
+    entry: a.entry_price!, level: a.level, source: a.level_source, tolerancePct: c.levelTolerancePct, thesis: thesisPrices(thesisText),
     swings4h: swingLevels(closedOnly(c4h, "4h", now), SWING_BARS["4h"]), swings1d: swingLevels(closedOnly(c1d, "1d", now), SWING_BARS["1d"]),
   });
   if (lvl) throw new Error(lvl);
-  if (a.aligned === false && notional > HALF) throw new Error(`a counter-thesis entry is capped at half the normal size (notional ${HALF}); this one is ${Math.round(notional)}`);
+  return { now, closed4h: closedOnly(c4h, "4h", now), closed1d: closedOnly(c1d, "1d", now), thesisText };
 }
 
 function guardAsset(asset: string): void {
@@ -180,11 +186,17 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, targ
         entry_price: z.number().positive().optional().describe("limit price; omit for a market order"),
         level: z.number().positive().describe("the price level this entry is anchored to; the limit must sit within the level tolerance of it"),
         level_source: z.enum(["thesis", "4h", "1d", "event"]).describe("where the level comes from: a price in the THESIS Levels table, a swing high/low of the last 20 closed 4h or 10 daily candles, or an event plan"),
-        aligned: z.boolean().describe("true when the trade agrees with the thesis' swing bias; false = counter-thesis, size capped at half"),
+        confidence: z.object({
+          level: z.string().max(200).describe("evidence the level is real (a thesis level, or a swing touched twice); \"\" = not claimed"),
+          catalyst: z.string().max(200).describe("the event or session window within the horizon; \"\" = none"),
+          htf: z.string().max(200).describe("4h and 1d trend on the trade's side; \"\" = not claimed"),
+          narrative: z.string().max(300).describe("a current NARRATIVE line of the digest, QUOTED VERBATIM, that supports the trade; \"\" = none"),
+          rr: z.string().max(200).describe("reward:risk to the take profit; \"\" = not claimed"),
+        }).describe("one short piece of evidence per factor; the code scores them (only the narrative depends on your quote)"),
         breakeven_at: z.number().positive().optional().describe("optional: once the price crosses this (between entry and take profit) the stop is moved to the entry, by code, without waking you"),
         reason,
       }),
-      run: async (a: { asset: string; side: "long" | "short"; quantity: number; stop: number; take_profit: number; entry_price?: number; level?: number; level_source?: LevelSource; aligned?: boolean; breakeven_at?: number; reason: string }) => {
+      run: async (a: { asset: string; side: "long" | "short"; quantity: number; stop: number; take_profit: number; entry_price?: number; level?: number; level_source?: LevelSource; confidence?: Claims; breakeven_at?: number; reason: string }) => {
         guardAsset(a.asset);
         const bad = qtyError(a.asset as AssetId, a.quantity);
         if (bad) throw new Error(bad);
@@ -198,12 +210,8 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, targ
           if (be) throw new Error(be);
           if (a.side === "long" ? a.breakeven_at >= a.take_profit : a.breakeven_at <= a.take_profit) throw new Error("breakeven_at must be before the take profit");
         }
-        const notional = a.quantity * px;
-        if (rules) await checkEntryRules(rules, thesisFile, a, mid(s, a.asset), notional);
-        if (notional > MAX_ENTRY_NOTIONAL) throw new Error(`notional ${Math.round(notional)} exceeds cap ${MAX_ENTRY_NOTIONAL}`);
         const id = a.asset as AssetId;
-        const capErr = capError(id, exposureUsd(id, s.positions, s.orders, s.mids), notional); // the market's tournament cap covers everything already there
-        if (capErr) throw new Error(capErr);
+        const verified = rules ? await checkEntryRules(rules, thesisFile, a, mid(s, a.asset)) : null;
         const cfg = (await client.leverage()).find((l) => l.asset === a.asset);
         if (!cfg || !leverageOk(cfg)) throw new Error(`no leverage known for ${a.asset}${cfg && !leverageOk(cfg) ? `: ${cfg.error}` : ""}`);
         const lev = cfg.leverage;
@@ -213,6 +221,25 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, targ
         }
         const guard = leverageGuardError({ asset: id, side: a.side, ref: px, stop: a.stop, leverage: lev, marginMode: cfg.marginMode });
         if (guard) throw new Error(guard);
+        // Confidence: scored in code, gates the entry and sizes it as a share of what the margin cap allows.
+        let qty = a.quantity, conf: Confidence | null = null, sizeNote = "";
+        if (rules && verified) {
+          const c = rules.cfg();
+          conf = scoreEntry({
+            asset: id, side: a.side, now: verified.now, entry: px, stop: a.stop, tp: a.take_profit, level: a.level!, tolerancePct: c.levelTolerancePct, horizonH: c.catalystHorizonH,
+            claims: { level: "", catalyst: "", htf: "", narrative: "", rr: "", ...(a.confidence ?? {}) }, thesisText: verified.thesisText, closed4h: verified.closed4h, closed1d: verified.closed1d, events: rules.events(), digest: rules.digest(),
+          });
+          const lines = FACTORS.map((f) => `${f}: ${conf!.factors[f].ok ? "yes" : "NO"} (${conf!.factors[f].why})`).join("; ");
+          if (conf.score < c.minConfidence) throw new Error(`confidence ${conf.score}/5 is below the minimum ${c.minConfidence}: ${lines}`);
+          const dec = ASSETS[id].szDecimals, d = 10 ** dec;
+          const allowed = Math.floor(marginQty(Number(s.account.balance), Number(s.account.totalInitialMargin), MAX_MARGIN_FRAC, lev, px, dec) * sizeFraction(conf.score, c.confidenceSize) * d + 1e-9) / d;
+          if (allowed < 1 / d) throw new Error(`confidence ${conf.score}/5 allows no size: ${Math.round(sizeFraction(conf.score, c.confidenceSize) * 100)}% of the margin room is under one size tick (${lines})`);
+          if (a.quantity > allowed) { qty = allowed; sizeNote = ` size cut from ${a.quantity} to ${allowed} (${Math.round(sizeFraction(conf.score, c.confidenceSize) * 100)}% of the margin-allowed size)`; }
+        }
+        const notional = qty * px;
+        if (notional > MAX_ENTRY_NOTIONAL) throw new Error(`notional ${Math.round(notional)} exceeds cap ${MAX_ENTRY_NOTIONAL}`);
+        const capErr = capError(id, exposureUsd(id, s.positions, s.orders, s.mids), notional); // the market's tournament cap covers everything already there
+        if (capErr) throw new Error(capErr);
         const margin = Number(s.account.totalInitialMargin) + notional / lev;
         if (margin > MAX_MARGIN_FRAC * Number(s.account.balance)) {
           throw new Error(`margin would be ${Math.round(margin)}, over ${MAX_MARGIN_FRAC * 100}% of balance (at ${lev}x leverage)`);
@@ -221,9 +248,10 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, targ
         let placed: MutationResult | undefined;
         let out: string;
         try {
+          const tag = conf ? `[${scoreTag(conf)}] ` : "";
           out = await mutate(
-            `OPEN ${a.side} ${a.asset} qty=${a.quantity} entry=${a.entry_price ?? "MKT"} SL=${a.stop} TP=${a.take_profit}${a.breakeven_at ? ` BE@${a.breakeven_at}` : ""} | ${a.reason}`,
-            async () => (placed = await client.bracket({ asset: a.asset as AssetId, side: a.side, quantity: a.quantity, stop: a.stop, takeProfit: a.take_profit, entryPrice: a.entry_price, note: a.reason })),
+            `OPEN ${a.side} ${a.asset} qty=${qty} entry=${a.entry_price ?? "MKT"} SL=${a.stop} TP=${a.take_profit}${a.breakeven_at ? ` BE@${a.breakeven_at}` : ""} ${tag}| ${a.reason}`,
+            async () => (placed = await client.bracket({ asset: a.asset as AssetId, side: a.side, quantity: qty, stop: a.stop, takeProfit: a.take_profit, entryPrice: a.entry_price, note: `${tag}${a.reason}`.slice(0, 500) })),
           );
         } catch (e) {
           rules?.releaseEntry();
@@ -231,11 +259,12 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, targ
         }
         if (!placed) { rules?.releaseEntry(); return out; } // paused or dry: nothing was placed, the slot goes back
         const entryId = placed.orderIds[0]; // the bracket is entry, stop, take profit, in that order
+        if (conf && entryId) rules?.logEntry({ orderId: entryId, asset: a.asset, side: a.side, score: conf.score, factors: FACTORS.filter((f) => conf!.factors[f].ok).join(","), qty, at: new Date().toISOString() });
         if (a.breakeven_at !== undefined) {
           if (entryId) breakeven!.add(planFromOrder({ orderId: entryId, asset: a.asset, side: a.side, at: a.breakeven_at }, s.positions));
           else journal(`BREAKEVEN not armed for ${a.asset}: the order response had no entry order id`);
         }
-        return out;
+        return conf ? `${out}\nconfidence ${conf.score}/5 (${factorsLine(conf)});${sizeNote || ` size ${qty}`}` : out;
       },
     },
     {

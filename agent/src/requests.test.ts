@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { z } from "zod";
+import { RR_FACTOR } from "./confidence";
 import { EXTREME_PCT, SWING_BARS } from "../../backend/src/guards";
 import { STOP_LIQ_SHARE } from "../../backend/src/limits";
 import { DEFAULT_CONFIG } from "../../backend/src/schema";
@@ -144,4 +145,22 @@ test("the cached prefix quotes the code's constants, so the text cannot drift fr
   expect(p).toContain(`at most ${DECIDER_MAX_TURNS} model turns`);
   expect(p).toContain(`event T-${PRE_MIN}`);
   expect(p).toContain(`${STOP_LIQ_SHARE * 100}% of that distance`);
+});
+
+test("the prompt explains the confidence score in a few lines and the old counter-thesis half-size rule is gone", () => {
+  const p = systemPrompt(playbook);
+  expect(p).toContain('takes a "confidence" object');
+  for (const f of ["level", "catalyst", "htf", "narrative", "rr"]) expect(p).toContain(f);
+  expect(p).toContain(`reward:risk of at least ${RR_FACTOR}`);
+  expect(p).toContain("QUOTE a current NARRATIVE line verbatim");
+  expect(p).not.toContain("aligned");
+  expect(p).not.toContain("capped at half");
+  expect(p.split("\n").filter((l) => /confidence/i.test(l)).length).toBeLessThanOrEqual(4);
+});
+
+test("the confidence thresholds are in the settings header, not the cached prefix", () => {
+  const h = settingsText({ ...DEFAULT_CONFIG, minConfidence: 4, catalystHorizonH: 12, confidenceSize: { 3: 50, 4: 70, 5: 90 } });
+  expect(h).toContain("at least 4/5 to enter; size at 3/4/5 = 50% / 70% / 90% of the margin-allowed size");
+  expect(h).toContain("within 12h");
+  expect(systemPrompt(playbook)).not.toContain("50% / 70% / 90%");
 });

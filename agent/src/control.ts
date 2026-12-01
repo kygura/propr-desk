@@ -2,7 +2,7 @@ import { readState, stateIssues, writeAtomic } from "./atomic.js";
 import { hostname } from "node:os";
 import { z } from "zod";
 import { CONFIG_BOUNDS } from "../../backend/src/limits.js";
-import { agentConfigSchema, DEFAULT_CONFIG, type BudgetInfo } from "../../backend/src/schema.js";
+import { agentConfigSchema, DEFAULT_CONFIG, type BudgetInfo, type EntryRecord } from "../../backend/src/schema.js";
 import type { AgentConfig, DeskClient, Heartbeat } from "../../client/src/index.js";
 import pkg from "../package.json" with { type: "json" };
 
@@ -38,6 +38,10 @@ const wireConfig = agentConfigSchema.extend({
   minRR: shape.minRR.default(CONFIG_BOUNDS.minRR.def),
   maxNewEntriesPerDay: shape.maxNewEntriesPerDay.default(CONFIG_BOUNDS.maxNewEntriesPerDay.def),
   reentryCooldownMin: shape.reentryCooldownMin.default(CONFIG_BOUNDS.reentryCooldownMin.def),
+  manualEntryRules: shape.manualEntryRules.default(DEFAULT_CONFIG.manualEntryRules),
+  minConfidence: shape.minConfidence.default(CONFIG_BOUNDS.minConfidence.def),
+  catalystHorizonH: shape.catalystHorizonH.default(CONFIG_BOUNDS.catalystHorizonH.def),
+  confidenceSize: shape.confidenceSize.default({ ...DEFAULT_CONFIG.confidenceSize }),
 });
 const replySchema = z.object({ config: wireConfig, conflict: z.boolean().optional() });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -54,6 +58,8 @@ export interface ControlOptions {
   events?: () => { at: string; name: string; markets: string }[];
   /** The next session windows (US open, London open ...), same shape. */
   sessions?: () => { at: string; name: string; markets: string }[];
+  /** The last entries placed (score and factors), for the Agent tab. */
+  recentEntries?: () => EntryRecord[];
   startTries?: number; // first-heartbeat attempts at startup (default 12 x 5s, about a minute)
   retryMs?: number;
 }
@@ -78,7 +84,7 @@ export function createControl(desk: Pick<DeskClient, "agentHeartbeat">, envDry: 
 
   async function send(extra?: Partial<Heartbeat>): Promise<boolean> {
     lastBeat = Date.now();
-    const body = { at: new Date().toISOString(), host: host(), version: pkg.version, ...(opts.budget && { budget: opts.budget() }), ...(opts.events && { events: opts.events() }), ...(opts.sessions && { sessions: opts.sessions() }), ...(stateIssues() && { degraded: stateIssues() }), ...(extra ?? pending) } as Heartbeat;
+    const body = { at: new Date().toISOString(), host: host(), version: pkg.version, ...(opts.budget && { budget: opts.budget() }), ...(opts.events && { events: opts.events() }), ...(opts.sessions && { sessions: opts.sessions() }), ...(opts.recentEntries && { recentEntries: opts.recentEntries() }), ...(stateIssues() && { degraded: stateIssues() }), ...(extra ?? pending) } as Heartbeat;
     try {
       const reply = replySchema.safeParse(await desk.agentHeartbeat(body));
       if (!reply.success) throw new Error("unexpected heartbeat reply");

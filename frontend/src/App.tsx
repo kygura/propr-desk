@@ -122,7 +122,7 @@ export function App() {
           </Panel>
 
           {error && <ErrorBlock message={`Refresh failed: ${error}`} />}
-          {tab === "agent" ? <AgentTab onUnauthorized={unauthorized} levs={levs} /> : (
+          {tab === "agent" ? <AgentTab onUnauthorized={unauthorized} levs={levs} orders={state.orders} /> : (
             <div className="grid gap-[var(--gutter)] xl:grid-cols-[minmax(0,26rem)_minmax(0,1fr)] items-start">
               <div className="flex flex-col gap-[var(--gutter)]">
                 <Ticket mids={state.mids} levs={levs} run={run} />

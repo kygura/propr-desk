@@ -97,6 +97,8 @@ const entryRules = (): EntryRules => ({
   reserveEntry: () => ledger.reserveEntry(ctl.cfg.maxNewEntriesPerDay),
   releaseEntry: () => ledger.releaseEntry(),
   lastStopoutAt: (asset) => ledger.state.stopouts[asset] ?? null,
+  digest: () => ledger.state.news?.text ?? null,
+  logEntry: (e) => ledger.logEntry(e),
 });
 
 export interface TickResult {
@@ -159,6 +161,7 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
   if (!tier) return { beat: null, handled: !d.dropped };
   escalationTimes.push(nowMs);
 
+  const tickStart = new Date().toISOString();
   const left = END.getTime() - nowMs;
   const header = `Competition ends in ${Math.floor(left / 86_400_000)}d ${Math.floor((left % 86_400_000) / 3_600_000)}h. Escalated because: ${why}\n\n${settingsText(cfg)}\n\n${snapshotText}\n\n` +
     `Full thesis (THESIS.md, may be stale):\n${loadThesis(playbook)}\n\nRecent journal:\n${tail(15)}\n`;
@@ -187,6 +190,7 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
       thesis: loadThesis(playbook).slice(0, TEXT_MAX.thesis),
       journalTail: tail(40).slice(-TEXT_MAX.journalTail),
       costUsd: Math.round(spent * 1e4) / 1e4,
+      entries: ledger.state.entryLog.filter((e) => e.at >= tickStart),
     },
   };
 }
@@ -263,7 +267,7 @@ async function main() {
   const desk = clientFromEnv(); // one client, so one login for the whole process
   ledger = createLedger(join(STATE_DIR, "spend.json"));
   breakevens = createBreakevenStore(join(STATE_DIR, "breakeven.json"));
-  ctl = createControl(desk, ENV_DRY, { stateFile: CONFIG_FILE, offline: ONCE, journal, budget: () => ledger.info(ctl.cfg.dailyBudgetUsd), sessions: () => nextSessions(Date.now(), 4), events: () => ledger.upcoming(5).map((e) => ({ at: new Date(e.t).toISOString().slice(0, 16) + "Z", name: e.name.slice(0, 100), markets: e.markets.slice(0, 100) })) });
+  ctl = createControl(desk, ENV_DRY, { stateFile: CONFIG_FILE, offline: ONCE, journal, budget: () => ledger.info(ctl.cfg.dailyBudgetUsd), recentEntries: () => ledger.state.entryLog.slice(-5), sessions: () => nextSessions(Date.now(), 4), events: () => ledger.upcoming(5).map((e) => ({ at: new Date(e.t).toISOString().slice(0, 16) + "Z", name: e.name.slice(0, 100), markets: e.markets.slice(0, 100) })) });
   console.log(`config source: ${await ctl.start()}`); // desk down: saved config, else paused
   setInterval(() => void ctl.beat(), BEAT_MS / 3).unref(); // throttled to BEAT_MS; keeps the card live through long ticks
   let next: Wake | null = { wake: "startup", keys: [] };

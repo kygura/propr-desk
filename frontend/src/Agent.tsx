@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import type { AgentConfig, AgentTick, AgentView } from "../../backend/src/schema";
 import { AGGRESSIVENESS, CONFIG_BOUNDS, DECIDER_EFFORTS, DECIDER_MODELS } from "../../backend/src/limits";
-import { api, Unauthorized, type LeverageInfo } from "./api";
+import { api, Unauthorized, type LeverageInfo, type Order } from "./api";
+import { labelOf } from "../../backend/src/assets";
 import { ago, health, todayCost } from "./agent-lib";
 import { BLACKOUT_AFTER_MIN, BLACKOUT_BEFORE_MIN, POST_MIN, PRE_MIN } from "../../agent/src/events";
 import { Badge, Button, DataTable, EmptyBlock, ErrorBlock, NoteBlock, Panel, Stat, StatusDot, type Column } from "./ui/components";
@@ -12,12 +13,13 @@ const LABELS: Record<(typeof KEYS)[number], string> = {
   newsEveryMinutes: "News search every (min)", staleSetupHours: "Stale entry after (h)", maxEntryDistancePct: "Max entry distance (%)",
   dailyBudgetUsd: "Daily LLM budget ($)", maxQuietHours: "Max quiet hours",
   minEntryOffsetPct: "Min entry offset from mid (%)", levelTolerancePct: "Level tolerance (%)", minStopAtr: "Min stop (x 4h ATR)", minRR: "Min reward:risk",
+  minConfidence: "Min confidence score (0-5)", catalystHorizonH: "Catalyst horizon (h)",
   maxNewEntriesPerDay: "Max new entries per day", reentryCooldownMin: "Re-entry cooldown after stop-out (min)",
   softPersist: "Soft trigger persists (wakes)", softCooldownMin: "Soft trigger cooldown (min)", maxEscalationsPerHour: "Max escalations per hour",
 };
 const when = (iso: string) => new Date(iso).toLocaleString("en-GB", { hour12: false, month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 
-export function AgentTab({ onUnauthorized, levs }: { onUnauthorized: () => void; levs: LeverageInfo[] }) {
+export function AgentTab({ onUnauthorized, levs, orders }: { onUnauthorized: () => void; levs: LeverageInfo[]; orders: Order[] }) {
   const [view, setView] = useState<AgentView | null>(null);
   const [error, setError] = useState("");
   const [msg, setMsg] = useState("");
@@ -66,6 +68,7 @@ export function AgentTab({ onUnauthorized, levs }: { onUnauthorized: () => void;
     { key: "time", label: "Time", render: (t) => when(t.at) },
     { key: "wake", label: "Wake", render: (t) => t.wake },
     { key: "decision", label: "Decision", className: "!whitespace-normal min-w-[16rem] py-2", render: (t) => <span title={t.decision}>{(t.decision ?? "-").slice(0, 140)}</span> },
+    { key: "entries", label: "Entries", render: (t) => (t.entries?.length ? t.entries.map((e) => `${labelOf(e.asset)} ${e.side} ${e.score}/5`).join(", ") : "-") },
     { key: "tokens", label: "Tokens in/out/cache", align: "right", render: (t) => (t.tokens ? `${t.tokens.in}/${t.tokens.out}/${t.tokens.cacheRead}` : "-") },
     { key: "cost", label: "Cost", align: "right", render: (t) => (t.costUsd === undefined ? "-" : `$${t.costUsd.toFixed(3)}`) },
   ];
@@ -111,6 +114,19 @@ export function AgentTab({ onUnauthorized, levs }: { onUnauthorized: () => void;
         </div>
       </Panel>
 
+      <Panel title="Recent entries (confidence score)">
+        {status?.recentEntries?.length ? (
+          <div className="p-[var(--panel-pad)] flex flex-col gap-1">
+            {[...status.recentEntries].reverse().map((e) => (
+              <span key={e.orderId} className="text-sm tabular">
+                {when(e.at)} <b className="font-medium">{labelOf(e.asset)} {e.side}</b> <Badge tone={e.score >= 5 ? "green" : e.score >= 4 ? "green" : e.score >= 3 ? "amber" : "red"}>{e.score}/5</Badge> qty {e.qty}{" "}
+                <span className="text-text-secondary">{e.factors || "no factor"} · {orders.some((o) => o.orderId === e.orderId) ? "working" : "filled, cancelled or closed"}</span>
+              </span>
+            ))}
+          </div>
+        ) : <EmptyBlock label="No entries placed yet." />}
+      </Panel>
+
       <Panel title="Upcoming events and session windows">
         {status?.events?.length || status?.sessions?.length ? (
           <div className="p-[var(--panel-pad)] grid gap-4 md:grid-cols-2">
@@ -149,12 +165,13 @@ function Thresholds({ config, levs, save }: { config: AgentConfig; levs: Leverag
   const [f, setF] = useState(from(config));
   const picks = (c: AgentConfig) => ({ aggressiveness: c.aggressiveness, deciderModel: c.deciderModel, deciderEffort: c.deciderEffort, managerModel: c.managerModel, manualEntryRules: c.manualEntryRules });
   const [pick, setPick] = useState(picks(config));
+  const [size, setSize] = useState(config.confidenceSize); // % of the margin-allowed size at confidence 3, 4, 5
   const [dirty, setDirty] = useState(false);
-  useEffect(() => { if (!dirty) { setF(from(config)); setPick(picks(config)); } }, [config, dirty]);
+  useEffect(() => { if (!dirty) { setF(from(config)); setPick(picks(config)); setSize(config.confidenceSize); } }, [config, dirty]);
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (await save({ ...Object.fromEntries(KEYS.map((k) => [k, Number(f[k])])), ...pick })) setDirty(false);
+    if (await save({ ...Object.fromEntries(KEYS.map((k) => [k, Number(f[k])])), ...pick, confidenceSize: { 3: Number(size[3]), 4: Number(size[4]), 5: Number(size[5]) } })) setDirty(false);
   };
   return (
     <form onSubmit={submit} className="p-[var(--panel-pad)] flex flex-col gap-4">
@@ -170,6 +187,11 @@ function Thresholds({ config, levs, save }: { config: AgentConfig; levs: Leverag
           <label key={k} className="field"><span className="label">{LABELS[k]}</span>
             <input type="number" inputMode="decimal" step="any" min={CONFIG_BOUNDS[k].min} max={CONFIG_BOUNDS[k].max} value={f[k]}
               onChange={(e) => { setDirty(true); setF({ ...f, [k]: e.target.value }); }} />
+          </label>
+        ))}
+        {([3, 4, 5] as const).map((n) => (
+          <label key={n} className="field"><span className="label">Size at confidence {n} (% of margin-allowed)</span>
+            <input type="number" inputMode="decimal" step="any" min={1} max={100} value={size[n]} onChange={(e) => { setDirty(true); setSize({ ...size, [n]: e.target.value as unknown as number }); }} />
           </label>
         ))}
       </div>

@@ -24,8 +24,10 @@ type Mode =
   | { k: "lev"; target: boolean; label: Label; text: string } // target = the agent's target leverage, else an asset's real one
   | { k: "confirm"; prompt: string; run: () => Promise<MutationResult> }
   | { k: "aconfirm"; label: string; prompt: string; run: () => Promise<unknown> }; // agent controls: nothing to format, just done / failed
-const SETTINGS = { n: ["newsEveryMinutes", "News search every (min)"], s: ["staleSetupHours", "Stale entry after (h)"], e: ["maxEntryDistancePct", "Max entry distance (%)"], b: ["dailyBudgetUsd", "Daily LLM budget ($)"], h: ["maxQuietHours", "Max quiet hours"], c: ["softPersist", "Soft trigger persists (wakes)"], k: ["softCooldownMin", "Soft trigger cooldown (min)"], x: ["maxEscalationsPerHour", "Max escalations per hour"], i: ["minEntryOffsetPct", "Min entry offset from mid (%)"], l: ["levelTolerancePct", "Level tolerance (%)"], o: ["minStopAtr", "Min stop (x 4h ATR)"], u: ["minRR", "Min reward:risk"], y: ["maxNewEntriesPerDay", "Max new entries per day"], z: ["reentryCooldownMin", "Re-entry cooldown (min)"] } as const;
-type SettingKey = (typeof SETTINGS)[keyof typeof SETTINGS][0];
+const SETTINGS = { n: ["newsEveryMinutes", "News search every (min)"], s: ["staleSetupHours", "Stale entry after (h)"], e: ["maxEntryDistancePct", "Max entry distance (%)"], b: ["dailyBudgetUsd", "Daily LLM budget ($)"], h: ["maxQuietHours", "Max quiet hours"], c: ["softPersist", "Soft trigger persists (wakes)"], k: ["softCooldownMin", "Soft trigger cooldown (min)"], x: ["maxEscalationsPerHour", "Max escalations per hour"], i: ["minEntryOffsetPct", "Min entry offset from mid (%)"], l: ["levelTolerancePct", "Level tolerance (%)"], o: ["minStopAtr", "Min stop (x 4h ATR)"], u: ["minRR", "Min reward:risk"], y: ["maxNewEntriesPerDay", "Max new entries per day"], z: ["reentryCooldownMin", "Re-entry cooldown (min)"], C: ["minConfidence", "Min confidence score (0-5)"], H: ["catalystHorizonH", "Catalyst horizon (h)"] } as const;
+/** The share (%) of the margin-allowed size at confidence 3, 4 and 5: keys 3, 4, 5 in the agent view. */
+const SIZE_KEYS = { 3: "size3", 4: "size4", 5: "size5" } as const;
+type SettingKey = (typeof SETTINGS)[keyof typeof SETTINGS][0] | (typeof SIZE_KEYS)[3 | 4 | 5];
 interface Toast { text: string; err: boolean; dim: boolean }
 
 function Spinner() {
@@ -194,11 +196,13 @@ export function App({ client }: { client: DeskClient }) {
     if (mode.k === "set") {
       if (key.escape) return setMode({ k: "nav" });
       if (key.return) {
-        const n = num(mode.text), { min, max } = CONFIG_BOUNDS[mode.key];
-        if (!(n >= min && n <= max)) return say(`${mode.key} must be ${min} to ${max}`, true);
-        const { key: k } = mode;
+        const n = num(mode.text), { key: k } = mode;
+        const size = /^size([345])$/.exec(k);
+        const { min, max } = size ? { min: 1, max: 100 } : CONFIG_BOUNDS[k as keyof typeof CONFIG_BOUNDS];
+        if (!(n >= min && n <= max)) return say(`${k} must be ${min} to ${max}`, true);
         setMode({ k: "nav" });
-        return void agentAct(k, () => client.agentConfig({ [k]: n }));
+        const cs = agent?.config.confidenceSize;
+        return void agentAct(k, () => client.agentConfig(size ? { confidenceSize: { ...cs!, [Number(size[1])]: n } as NonNullable<typeof cs> } : { [k]: n }));
       }
       if (key.backspace || key.delete) return setMode({ ...mode, text: mode.text.slice(0, -1) });
       if (/^[0-9.]+$/.test(input)) setMode({ ...mode, text: mode.text + input });
@@ -298,7 +302,8 @@ export function App({ client }: { client: DeskClient }) {
       if (input === "f") return void agentAct("Decider effort", () => client.agentConfig({ deciderEffort: next(DECIDER_EFFORTS, c.deciderEffort) }));
       if (input === "M") return void agentAct("Web / TUI order rules", () => client.agentConfig({ manualEntryRules: c.manualEntryRules === "strict" ? "structural" : "strict" }));
       if (input === "w") return void agentAct("Manager model", () => client.agentConfig({ managerModel: next(DECIDER_MODELS, c.managerModel) }));
-      if (input === "n" || input === "s" || input === "e" || input === "b" || input === "h" || input === "c" || input === "k" || input === "x" || input === "i" || input === "l" || input === "o" || input === "u" || input === "y" || input === "z") {
+      if (input === "3" || input === "4" || input === "5") return setMode({ k: "set", key: SIZE_KEYS[Number(input) as 3 | 4 | 5], text: String(c.confidenceSize[Number(input) as 3 | 4 | 5]) });
+      if (input === "n" || input === "s" || input === "e" || input === "b" || input === "h" || input === "c" || input === "k" || input === "x" || input === "i" || input === "l" || input === "o" || input === "u" || input === "y" || input === "z" || input === "C" || input === "H") {
         const [key] = SETTINGS[input];
         return setMode({ k: "set", key, text: String(c[key]) });
       }
@@ -377,14 +382,14 @@ export function App({ client }: { client: DeskClient }) {
       {mode.k === "ticket" && <TicketForm t={mode.t} field={mode.field} mid={mids[idOf(mode.t.label)]} />}
       {mode.k === "set" && (
         <Box borderStyle="round" borderColor="yellow" paddingX={1} height={3}>
-          <Text bold>{Object.values(SETTINGS).find(([k]) => k === mode.key)![1]} </Text><Text inverse>{mode.text || " "}</Text>
-          <Text dimColor>  {CONFIG_BOUNDS[mode.key].min} to {CONFIG_BOUNDS[mode.key].max}</Text>
+          <Text bold>{Object.values(SETTINGS).find(([k]) => k === mode.key)?.[1] ?? `Size at confidence ${mode.key.slice(4)} (% of margin-allowed)`} </Text><Text inverse>{mode.text || " "}</Text>
+          <Text dimColor>  {mode.key in CONFIG_BOUNDS ? `${CONFIG_BOUNDS[mode.key as keyof typeof CONFIG_BOUNDS].min} to ${CONFIG_BOUNDS[mode.key as keyof typeof CONFIG_BOUNDS].max}` : "1 to 100"}</Text>
         </Box>
       )}
       {mode.k === "lev" && <LeverageForm mode={mode} levs={levs} />}
       {mode.k === "stop" && <StopForm p={mode.p} text={mode.text} mid={mids[mode.p.asset]} />}
 
-      {view === "agent" ? <AgentPanel view={agent} error={agentError} rows={rows - 6} levs={levs} /> : <>
+      {view === "agent" ? <AgentPanel view={agent} error={agentError} rows={rows - 6} levs={levs} state={state} /> : <>
       <Title text="POSITIONS" focused={panel === "positions" && !form} extra={positions.length > pRows ? `${pSel + 1}/${positions.length}` : undefined} />
       <Text dimColor>{"  "}{cell("Asset", 8)}{cell("Side", 6)}{cell("Qty", 10, true)}{cell("Entry", 11, true)}{wide && cell("Mid", 11, true)}{cell("uPnL", 12, true)}{wide && cell("Liq", 11, true)}</Text>
       {!state ? <Text dimColor>  {error ? "Could not load state" : "Loading…"}</Text> : positions.length === 0 ? <Text dimColor>  No open positions</Text> : pw.rows.map((p, i) => {
@@ -495,14 +500,14 @@ function LeverageForm({ mode, levs }: { mode: Extract<Mode, { k: "lev" }>; levs:
   );
 }
 
-function AgentPanel({ view, error, rows, levs }: { view: AgentView | null; error: string; rows: number; levs: LeverageInfo[] }) {
+function AgentPanel({ view, error, rows, levs, state }: { view: AgentView | null; error: string; rows: number; levs: LeverageInfo[]; state: State | null }) {
   if (!view) return <Text dimColor>{error ? `Could not load agent: ${error}` : "Loading…"}</Text>;
   const { config, status, ticks, stale } = view;
   const limits = levs.flatMap((l) => (l.proprLimit == null ? [] : [l.proprLimit]));
   const levLimit = limits.length ? Math.min(...limits) : null;
   const recent = ticks.slice(0, 5);
   const thesis = (status?.thesis ?? "").split("\n");
-  const room = Math.max(3, rows - 13); // status 2, banners 2, two titles, tick header + 5 rows
+  const room = Math.max(3, rows - 14); // status 2, banners 2, two titles, tick header + 5 rows
   const cost = todayCost(ticks);
   const h = health(view);
   return (
@@ -524,13 +529,18 @@ function AgentPanel({ view, error, rows, levs }: { view: AgentView | null; error
           next {[...(status.events ?? []).slice(0, 2).map((e) => `${e.at.slice(5, 10)} ${e.at.slice(11)} ${e.name}`), ...(status.sessions ?? []).slice(0, 2).map((s) => `${s.at.slice(11)} ${s.name}`)].join(" · ")}
         </Text>
       ) : null}
+      {status?.recentEntries?.length ? (
+        <Text dimColor wrap="truncate">
+          entries {status.recentEntries.slice(-3).reverse().map((e) => `${labelOf(e.asset)} ${e.side} ${e.score}/5 ${state?.orders.some((o) => o.orderId === e.orderId) ? "working" : "done"}`).join(" · ")}
+        </Text>
+      ) : null}
       <Title text="THESIS" focused={false} />
       {thesis.slice(0, room).map((l, i) => <Text key={i} wrap="truncate">{l || " "}</Text>)}
       {thesis.length > room && <Text dimColor>  … {thesis.length - room} more lines</Text>}
       <Title text="TICKS" focused={false} />
       <Text dimColor>{"  "}{cell("Time", 7)}{cell("Wake", 22)}{cell("Cost", 8, true)}{"  "}Decision</Text>
       {recent.length === 0 ? <Text dimColor>  No ticks yet</Text> : recent.map((t) => (
-        <Text key={t.at} wrap="truncate">{"  "}{cell(new Date(t.at).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }), 7)}{cell(t.wake, 22)}{cell(t.costUsd === undefined ? "-" : `$${t.costUsd.toFixed(3)}`, 8, true)}{"  "}{(t.decision ?? "").replace(/\s+/g, " ")}</Text>
+        <Text key={t.at} wrap="truncate">{"  "}{cell(new Date(t.at).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }), 7)}{cell(t.wake, 22)}{cell(t.costUsd === undefined ? "-" : `$${t.costUsd.toFixed(3)}`, 8, true)}{"  "}{(t.entries?.length ? `[${t.entries.map((e) => `${e.score}/5`).join(",")}] ` : "")}{(t.decision ?? "").replace(/\s+/g, " ")}</Text>
       ))}
     </Box>
   );
@@ -548,7 +558,7 @@ function Help() {
         ["g", "toggle desk / agent view"], ["r", "refresh now (auto every 5s)"], ["?", "this help"], ["q", "quit"],
       ].map(([k, d]) => row(k!, d!))}
       <Text bold>In the agent view</Text>
-      {[["p", "pause / resume (y to confirm resume)"], ["d", "dry-run on / off (y to confirm going live)"], ["t", "tick now (not while paused)"], ["v", "agent target leverage"], ["n / s / e", "news interval (min) / stale entry age (h) / max entry distance (%)"], ["b / h", "daily LLM budget ($) / max quiet hours before a forced decision"], ["m / f / w", "cycle decider model / effort / manager model"], ["M", "toggle web / TUI order rules: strict (limit-only, reward:risk, ATR stop) / structural (account guards only)"], ["c / k / x", "soft trigger persistence (wakes) / cooldown (min) / max escalations per hour"], ["i / l / o / u", "min entry offset % / level tolerance % / min stop (4h ATR) / min reward:risk"], ["y / z", "max new entries per day / re-entry cooldown after a stop-out (min)"], ["a", "cycle aggressiveness low / normal / high (the bar for taking trades)"]].map(([k, d]) => row(k!, d!))}
+      {[["p", "pause / resume (y to confirm resume)"], ["d", "dry-run on / off (y to confirm going live)"], ["t", "tick now (not while paused)"], ["v", "agent target leverage"], ["n / s / e", "news interval (min) / stale entry age (h) / max entry distance (%)"], ["b / h", "daily LLM budget ($) / max quiet hours before a forced decision"], ["m / f / w", "cycle decider model / effort / manager model"], ["M", "toggle web / TUI order rules: strict (limit-only, reward:risk, ATR stop) / structural (account guards only)"], ["c / k / x", "soft trigger persistence (wakes) / cooldown (min) / max escalations per hour"], ["i / l / o / u", "min entry offset % / level tolerance % / min stop (4h ATR) / min reward:risk"], ["y / z", "max new entries per day / re-entry cooldown after a stop-out (min)"], ["C / H", "min confidence score / catalyst horizon (h)"], ["3 / 4 / 5", "size share (%) of the margin-allowed quantity at confidence 3 / 4 / 5"], ["a", "cycle aggressiveness low / normal / high (the bar for taking trades)"]].map(([k, d]) => row(k!, d!))}
       <Text bold>In the ticket</Text>
       {[["a", "cycle the market"], ["l / s", "long / short"], ["tab ↑↓", "next / previous field"], ["enter", "send"], ["esc", "cancel"]].map(([k, d]) => row(k!, d!))}
       <Text dimColor>a/l/s are hotkeys in number fields and plain letters in the note. Any key closes this help.</Text>

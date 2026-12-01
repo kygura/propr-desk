@@ -1,6 +1,7 @@
 import { ASSET_LIST, targetFor } from "../../backend/src/assets.js";
 import { EXTREME_PCT, SWING_BARS } from "../../backend/src/guards.js";
 import { STOP_LIQ_SHARE, type AGGRESSIVENESS } from "../../backend/src/limits.js";
+import { RR_FACTOR } from "./confidence.js";
 import { DECIDER_MAX_TURNS } from "./constants.js";
 import { BLACKOUT_AFTER_MIN, BLACKOUT_BEFORE_MIN, POST_MIN, PRE_MIN } from "./events.js";
 import { MAX_MARGIN_FRAC } from "./tools.js";
@@ -35,7 +36,8 @@ Entries: ALWAYS a limit order that rests, placed AT a level: a long below the mi
 within ${EXTREME_PCT}% of the last hour's extreme. open_bracket needs the level and its source: "thesis" (a price in the THESIS Levels table), "4h" or "1d" (a swing high/low of the last ${SWING_BARS["4h"]} closed 4h /
 ${SWING_BARS["1d"]} daily candles) or "event" (a level you plan for a scheduled event; one must be in the digest). The limit must sit within the level tolerance of it. Wait for price to come to the level: an unfilled limit is fine.
 The code refuses: stops tighter than the minimum multiple of the 4h ATR (still inside the liquidation buffer), reward:risk under the minimum, more than the daily number of entries, a re-entry on an
-asset soon after a stop-out, and any new entry from ${BLACKOUT_BEFORE_MIN} minutes before to ${BLACKOUT_AFTER_MIN} minutes after a scheduled event. Set aligned=false when the trade goes against the thesis' swing bias: its size is then capped at half.
+asset soon after a stop-out, and any new entry from ${BLACKOUT_BEFORE_MIN} minutes before to ${BLACKOUT_AFTER_MIN} minutes after a scheduled event.
+Confidence: open_bracket takes a "confidence" object with a short piece of evidence per factor (level, catalyst, htf, narrative, rr; "" = absent). The code scores each itself: level = a THESIS level or a swing touched twice; catalyst = an event or session window inside the horizon; htf = the 4h and 1d closes on the trade's side of their EMA20; narrative = you QUOTE a current NARRATIVE line verbatim; rr = reward:risk of at least ${RR_FACTOR}. A score under the minimum is refused; the size is cut to the score's share of the margin-allowed size (see Settings).
 
 Events and session windows: a hard wake before one ("event T-${PRE_MIN}", "session T-..") means plan: limits at levels for the expected flow, or reduce risk. One after ("T+${POST_MIN}")
 means react: retest limits after the move. Only events blackout new entries. The message lists upcoming events and windows, and the news digest's NARRATIVE per group.
@@ -70,12 +72,14 @@ export const systemPrompt = (playbook: string) => SYSTEM.replace("{playbook}", (
 export interface SettingsCfg {
   aggressiveness: keyof typeof BAR; staleSetupHours: number; maxEntryDistancePct: number; targetLeverage: number;
   minEntryOffsetPct: number; levelTolerancePct: number; minStopAtr: number; minRR: number; maxNewEntriesPerDay: number; reentryCooldownMin: number;
+  minConfidence: number; catalystHorizonH: number; confidenceSize: { 3: number; 4: number; 5: number };
 }
 /** The settings the guards enforce, for the top of the user message (so the cached system prompt does not change when a setting does). */
 export const settingsText = (c: SettingsCfg) =>
   `Settings: ${BAR[c.aggressiveness]}\n` +
   `Entry limits rest at least ${c.minEntryOffsetPct}% from the mid, within ${c.levelTolerancePct}% of their level; stop at least ${c.minStopAtr} x the 4h ATR from the entry; reward:risk at least ${c.minRR}; ` +
   `at most ${c.maxNewEntriesPerDay} new entries per UTC day; ${c.reentryCooldownMin} min without a re-entry after a stop-out on that asset.\n` +
+  `Confidence: at least ${c.minConfidence}/5 to enter; size at 3/4/5 = ${c.confidenceSize[3]}% / ${c.confidenceSize[4]}% / ${c.confidenceSize[5]}% of the margin-allowed size; the catalyst point needs an event or session window within ${c.catalystHorizonH}h.\n` +
   `Stale entry: older than ${c.staleSetupHours}h or farther than ${c.maxEntryDistancePct}% from price. Target leverage ${c.targetLeverage}x, capped per market: ${targetsText(c.targetLeverage)}.`;
 
 export const SCREENER_SYSTEM = `You triage wake-ups for an autonomous index trader. Reply with ONLY a JSON object {"escalate": boolean, "reason": "<=120 chars"}.

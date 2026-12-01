@@ -5,7 +5,9 @@ import { join } from "node:path";
 import { createClient, type DeskClient, type State } from "../../client/src/index";
 import type { Candle } from "../../backend/src/candles";
 import type { EventRec } from "./events";
+import type { EntryRecord } from "../../backend/src/schema";
 import { createBreakevenStore } from "./breakeven";
+import { marginQty } from "./confidence";
 import { makeTools, MAX_ENTRY_NOTIONAL } from "./tools";
 
 const realFetch = globalThis.fetch;
@@ -344,7 +346,7 @@ describe("move_stop only tightens", () => {
 
 describe("entry rules: limits at levels, with a real stop and a reason", () => {
   const NOW = Date.UTC(2026, 11, 3, 12, 0);
-  const cfg = { minEntryOffsetPct: 0.1, levelTolerancePct: 0.15, minStopAtr: 0.5, minRR: 2, maxNewEntriesPerDay: 3, reentryCooldownMin: 120 };
+  const cfg = { minEntryOffsetPct: 0.1, levelTolerancePct: 0.15, minStopAtr: 0.5, minRR: 2, maxNewEntriesPerDay: 3, reentryCooldownMin: 120, minConfidence: 0, catalystHorizonH: 24, confidenceSize: { 3: 60, 4: 80, 5: 100 } }; // minConfidence 0: the score gate is tested in its own block
   const MS: Record<string, number> = { "5m": 300_000, "4h": 14_400_000, "1d": 86_400_000 };
   /** Calm candles around `mid`: 5m bars 0.1% tall, 4h 1%, 1d 2%; `swing(i)` may reshape bar i. */
   const bars = (interval: string, mid: number, tall: number, swing: (i: number) => Partial<Candle> = () => ({})): Candle[] =>
@@ -353,18 +355,18 @@ describe("entry rules: limits at levels, with a real stop and a reason", () => {
     async (_a: string, iv: string) => (iv === "5m" ? bars("5m", mid, 0.001, o.m5) : iv === "4h" ? bars("4h", mid, 0.01, o.h4) : bars("1d", mid, 0.02, o.d1));
   const thesisPath = join(mkdtempSync(join(tmpdir(), "thesis-rules-")), "THESIS.md");
   writeFileSync(thesisPath, "## Thesis\nbearish\n\n## Levels\n| | SP500 |\n|-|-|\n| 61.8% | 6992 |\n| Shelf | 7398-7437 |\n");
-  let entries: number, stopout: number | null, blackout: { name: string } | null, events: EventRec[], released: number;
+  let entries: number, stopout: number | null, blackout: { name: string } | null, events: EventRec[], released: number, digest: string | null, logged: EntryRecord[];
   const open = (candles = series(), client: DeskClient = fakeClient(), over: { dry?: boolean; cfg?: Partial<typeof cfg> } = {}) => {
     const t = makeTools({
       client, dry: () => over.dry ?? false, paused: () => false, journal: () => {}, thesisFile: thesisPath,
-      rules: { cfg: () => ({ ...cfg, ...over.cfg }), candles, now: () => NOW, blackout: () => blackout, events: () => events, entriesToday: () => entries, reserveEntry: () => (entries < cfg.maxNewEntriesPerDay ? (entries++, true) : false), releaseEntry: () => { entries--; released++; }, lastStopoutAt: () => stopout },
+      rules: { cfg: () => ({ ...cfg, ...over.cfg }), candles, now: () => NOW, blackout: () => blackout, events: () => events, entriesToday: () => entries, reserveEntry: () => (entries < cfg.maxNewEntriesPerDay ? (entries++, true) : false), releaseEntry: () => { entries--; released++; }, lastStopoutAt: () => stopout, digest: () => digest, logEntry: (e) => void logged.push(e) },
     }).find((x) => x.name === "open_bracket")!;
     return (i: object) => t.run(i);
   };
   // a long limit 0.14% under the 7000 mid, anchored on the thesis' 6992, 60 stop, 2.3R
-  const long = { asset: "xyz:SP500", side: "long", quantity: 1, entry_price: 6990, stop: 6930, take_profit: 7130, level: 6992, level_source: "thesis", aligned: true, reason: "t" };
+  const long = { asset: "xyz:SP500", side: "long", quantity: 1, entry_price: 6990, stop: 6930, take_profit: 7130, level: 6992, level_source: "thesis", confidence: { level: "", catalyst: "", htf: "", narrative: "", rr: "" }, reason: "t" };
   const short = { ...long, side: "short", entry_price: 7010, stop: 7070, take_profit: 6870, level: 7437, level_source: "thesis" };
-  beforeEach(() => { entries = 0; stopout = null; blackout = null; events = []; released = 0; });
+  beforeEach(() => { entries = 0; stopout = null; blackout = null; events = []; released = 0; digest = null; logged = []; });
 
   test("a limit at a thesis level passes, long and short, and counts as an entry", async () => {
     await open()(long);
@@ -477,7 +479,7 @@ describe("entry rules: limits at levels, with a real stop and a reason", () => {
     await open()(long);
     stopout = NOW - 60 * 60_000;
     const other = { ...long, asset: "xyz:XYZ100", entry_price: 26900, stop: 26700, take_profit: 27300, level: 26900, level_source: "event" };
-    const t = makeTools({ client: fakeClient(), dry: () => false, paused: () => false, journal: () => {}, thesisFile: thesisPath, rules: { cfg: () => cfg, candles: series(27000), now: () => NOW, blackout: () => null, events: () => [{ t: NOW + 3_600_000, name: "NFP", markets: "indices", pre: false, post: false }], entriesToday: () => 0, reserveEntry: () => true, releaseEntry: () => {}, lastStopoutAt: (a) => (a === "xyz:SP500" ? stopout : null) } }).find((x) => x.name === "open_bracket")!;
+    const t = makeTools({ client: fakeClient(), dry: () => false, paused: () => false, journal: () => {}, thesisFile: thesisPath, rules: { cfg: () => cfg, candles: series(27000), now: () => NOW, blackout: () => null, events: () => [{ t: NOW + 3_600_000, name: "NFP", markets: "indices", pre: false, post: false }], entriesToday: () => 0, reserveEntry: () => true, releaseEntry: () => {}, lastStopoutAt: (a) => (a === "xyz:SP500" ? stopout : null), digest: () => null, logEntry: () => {} } }).find((x) => x.name === "open_bracket")!;
     await t.run(other);
     expect(sent).toHaveLength(2);
   });
@@ -488,17 +490,106 @@ describe("entry rules: limits at levels, with a real stop and a reason", () => {
     expect(sent).toEqual([]);
   });
 
-  test("counter-thesis size: aligned=false caps the notional at half the normal entry", async () => {
-    const big = { ...long, quantity: 60 }; // 419k: fine aligned (cap 600k), too big counter-thesis (300k)
-    await open()(big);
-    await expect(open()({ ...big, aligned: false })).rejects.toThrow("capped at half the normal size (notional 300000)");
-    await open()({ ...long, aligned: false });
-    expect(sent).toHaveLength(2);
-  });
-
   test("candles that cannot be fetched refuse the entry", async () => {
     await expect(open(async () => { throw new Error("Hyperliquid candles 500"); })(long)).rejects.toThrow("cannot verify the entry: candles unavailable");
     expect(sent).toEqual([]);
+  });
+});
+
+describe("confidence score gates and sizes entries", () => {
+  const NOW = Date.UTC(2026, 11, 3, 12, 0); // a Thursday: session windows are in the next 24h
+  const MS: Record<string, number> = { "5m": 300_000, "4h": 14_400_000, "1d": 86_400_000 };
+  const NARR = "NARRATIVE: indices - rate-cut hopes - steady";
+  /** Candles around 7000: 5m and 4h/1d ranges as in the entry-rule tests; `trend` makes the closes rise (or fall) so the last close is clear of its EMA20. */
+  const mk = (trend: 1 | 0 | -1) => async (_a: string, iv: string): Promise<Candle[]> => {
+    const ms = MS[iv]!, tall = { "5m": 0.001, "4h": 0.01, "1d": 0.02 }[iv]!;
+    return Array.from({ length: 40 }, (_, i) => { const c = 7000 + trend * (i - 20) * 5; return { t: Math.floor(NOW / ms) * ms - (40 - i) * ms, o: c, h: 7000 * (1 + tall / 2), l: 7000 * (1 - tall / 2), c }; });
+  };
+  const thesisPath = join(mkdtempSync(join(tmpdir(), "thesis-conf-")), "THESIS.md");
+  writeFileSync(thesisPath, "## Levels\n| | SP500 |\n|-|-|\n| 61.8% | 6992 |\n");
+  const small = () => ({ ...state({ balance: "10000", totalInitialMargin: "0" }) });
+  let logged: EntryRecord[], entries: number, digest: string | null;
+  const cfg = { minEntryOffsetPct: 0.1, levelTolerancePct: 0.15, minStopAtr: 0.5, minRR: 2, maxNewEntriesPerDay: 9, reentryCooldownMin: 120, minConfidence: 3, catalystHorizonH: 24, confidenceSize: { 3: 60, 4: 80, 5: 100 } };
+  const open = (o: { trend?: 1 | 0 | -1; cfg?: Partial<typeof cfg>; dry?: boolean; client?: DeskClient } = {}) => {
+    const t = makeTools({
+      client: o.client ?? fakeClient(small()), dry: () => o.dry ?? false, paused: () => false, journal: (l) => journal.push(l), thesisFile: thesisPath,
+      rules: { cfg: () => ({ ...cfg, ...o.cfg }), candles: mk(o.trend ?? 0), now: () => NOW, blackout: () => null, events: () => [], entriesToday: () => entries, reserveEntry: () => true, releaseEntry: () => {}, lastStopoutAt: () => null, digest: () => digest, logEntry: (e) => void logged.push(e) },
+    }).find((x) => x.name === "open_bracket")!;
+    return (i: object) => t.run(i);
+  };
+  // level 6992 is in the thesis table (point 1); a weekday has session windows (2); the quote (3). 2.33R: no rr point, flat closes: no htf point => 3
+  const order = { asset: "xyz:SP500", side: "long", quantity: 40, entry_price: 6990, stop: 6930, take_profit: 7130, level: 6992, level_source: "thesis", confidence: { level: "thesis", catalyst: "sessions", htf: "", narrative: NARR, rr: "" }, reason: "t" };
+  const big = { ...order, take_profit: 7170 }; // 3R: + the rr point => 4
+  const frac = (n: number) => ({ 3: 0.6, 4: 0.8, 5: 1 })[n as 3 | 4 | 5]!;
+  const fullQty = marginQty(10_000, 0, 0.8, 40, 6990, 3); // what the margin cap allows for this account at this price
+  beforeEach(() => { logged = []; entries = 0; digest = `${NARR}\n09:00 FOMC minutes`; });
+
+  test("a score under the minimum is refused, with every factor and why", async () => {
+    digest = null; // no narrative: level + catalyst = 2
+    await expect(open()(order)).rejects.toThrow(/confidence 2\/5 is below the minimum 3: level: yes .*catalyst: yes .*htf: NO .*narrative: NO \(the quote is not a current NARRATIVE line of the digest\).*rr: NO \(reward:risk 2\.33/);
+    expect(sent).toEqual([]);
+    digest = `${NARR}\n09:00 FOMC minutes`; // with the quote valid it is 3
+    await expect(open({ cfg: { minConfidence: 4 } })(order)).rejects.toThrow("confidence 3/5 is below the minimum 4"); // the minimum is the user's
+    await open({ cfg: { minConfidence: 3 } })(order);
+    expect(sent).toHaveLength(1);
+  });
+
+  test("a made-up narrative quote earns nothing, so the entry falls under the gate", async () => {
+    await expect(open()({ ...order, confidence: { ...order.confidence, narrative: "NARRATIVE: gold - safe haven - strengthening" } })).rejects.toThrow("narrative: NO (the quote is not a current NARRATIVE line of the digest)");
+  });
+
+  test("size: 3 -> 60%, 4 -> 80%, 5 -> 100% of the margin-allowed quantity; the order goes out cut to that", async () => {
+    const q = { quantity: 60 }; // more than any share allows
+    await open()({ ...order, ...q }); // 3
+    await open()({ ...big, ...q }); // 4
+    await open({ trend: 1 })({ ...big, ...q }); // 5: trending up on 4h and 1d (the closes sit above their EMA20)
+    const qty = sent.map((x) => x.args.quantity);
+    expect(qty).toEqual([3, 4, 5].map((n) => Math.floor(fullQty * frac(n) * 1000 + 1e-9) / 1000));
+    expect(qty[0]).toBeLessThan(qty[1]);
+    expect(qty[1]).toBeLessThan(qty[2]);
+  });
+
+  test("the result states the score per factor and the cut; a smaller order is left alone", async () => {
+    const out = await open()({ ...big, quantity: 60 });
+    expect(out).toContain("confidence 4/5 (level yes, catalyst yes, htf NO, narrative yes, rr yes)");
+    expect(out).toContain(`size cut from 60 to ${Math.floor(fullQty * 0.8 * 1000 + 1e-9) / 1000} (80% of the margin-allowed size)`);
+    sent.length = 0;
+    const small2 = await open()({ ...big, quantity: 5 });
+    expect(small2).toContain("size 5");
+    expect(sent[0]!.args.quantity).toBe(5);
+  });
+
+  test("the size shares come from the config map", async () => {
+    await open({ cfg: { confidenceSize: { 3: 25, 4: 50, 5: 75 } } })(order);
+    expect(sent[0]!.args.quantity).toBe(Math.floor(fullQty * 0.25 * 1000) / 1000);
+  });
+
+  test("the score is recorded on the order note, the journal line and the entry log; a dry run records nothing", async () => {
+    await open()(big);
+    expect(sent[0]!.args.note).toStartWith("[conf 4/5 (level,catalyst,narrative,rr)] t");
+    expect(journal.some((l) => l.includes("OPEN long xyz:SP500") && l.includes("[conf 4/5 (level,catalyst,narrative,rr)]"))).toBe(true);
+    expect(logged).toEqual([{ orderId: "o1", asset: "xyz:SP500", side: "long", score: 4, factors: "level,catalyst,narrative,rr", qty: Math.floor(fullQty * 0.8 * 1000) / 1000, at: expect.any(String) }]);
+    logged = [];
+    expect(await open({ dry: true })(big)).toStartWith("DRY_RUN");
+    expect(logged).toEqual([]);
+  });
+
+  test("short side: the htf point needs both timeframes below their EMA", async () => {
+    const short = { ...order, side: "short", entry_price: 7010, stop: 7070, take_profit: 6830, level: 7011, level_source: "event", confidence: { ...order.confidence } };
+    writeFileSync(thesisPath, "## Levels\n| | SP500 |\n|-|-|\n| R | 7012 |\n");
+    try {
+      const cfgLow = { minConfidence: 1 };
+      const withEvents = (trend: 1 | 0 | -1) => {
+        const t = makeTools({ client: fakeClient(small()), dry: () => false, paused: () => false, journal: () => {}, thesisFile: thesisPath, rules: { cfg: () => ({ ...cfg, ...cfgLow }), candles: mk(trend), now: () => NOW, blackout: () => null, events: () => [{ t: NOW + 3_600_000, name: "NFP", markets: "indices", pre: false, post: false }], entriesToday: () => 0, reserveEntry: () => true, releaseEntry: () => {}, lastStopoutAt: () => null, digest: () => digest, logEntry: (e) => void logged.push(e) } }).find((x) => x.name === "open_bracket")!;
+        return (i: object) => t.run(i);
+      };
+      expect(await withEvents(-1)(short)).toContain("htf yes"); // falling closes: a short is with the trend
+      expect(await withEvents(1)(short)).toContain("htf NO");
+    } finally { writeFileSync(thesisPath, "## Levels\n| | SP500 |\n|-|-|\n| 61.8% | 6992 |\n"); }
+  });
+
+  test("an allowed size under one tick refuses the entry", async () => {
+    await expect(open({ client: fakeClient(state({ balance: "10000", totalInitialMargin: "7999.99" })) })(order)).rejects.toThrow("allows no size");
   });
 });
 

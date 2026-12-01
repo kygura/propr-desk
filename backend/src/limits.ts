@@ -22,6 +22,8 @@ export const CONFIG_BOUNDS = {
   minRR: { min: 1, max: 5, def: 2 }, // reward to risk of a bracket
   maxNewEntriesPerDay: { min: 1, max: 20, def: 3 }, // entry orders placed per UTC day
   reentryCooldownMin: { min: 10, max: 1440, def: 120 }, // quiet time on an asset after a stop-out
+  minConfidence: { min: 1, max: 5, def: 3 }, // confidence score (0-5) an entry needs
+  catalystHorizonH: { min: 1, max: 72, def: 24 }, // an event or session window within this many hours gives the catalyst point
   targetLeverage: { min: 1, max: 40, def: 40 }, // the leverage the agent aims for; the competition cap is 40x
 } as const;
 /** The highest leverage of any market (each asset has its own, lower or equal, cap in assets.ts). Propr's public /leverage-limits/effective says 10x but the competition account runs 40x, so this is ours; Propr stays the authority. */
@@ -46,6 +48,8 @@ export function liquidationPrice(side: "long" | "short", entry: number, leverage
   const d = (entry / leverage) * (1 - LIQ_BUFFER);
   return side === "long" ? entry - d : entry + d;
 }
+/** Share (percent) of the margin-allowed size an entry may use at confidence 3, 4 and 5. */
+export const CONFIDENCE_SIZE_DEFAULT = { 3: 60, 4: 80, 5: 100 } as const;
 /** Models the decider may run on (alias ids), and its effort. */
 export const DECIDER_MODELS = ["claude-opus-5-5", "claude-sonnet-5-5"] as const;
 export const DECIDER_EFFORTS = ["low", "medium", "high"] as const;

@@ -72,6 +72,31 @@ describe("heartbeat events and sessions", () => {
   });
 });
 
+describe("confidence settings and recorded entries", () => {
+  test("defaults, bounds and the size map", async () => {
+    const c = await login();
+    expect(DEFAULT_CONFIG).toMatchObject({ minConfidence: 3, catalystHorizonH: 24, confidenceSize: { 3: 60, 4: 80, 5: 100 }, manualEntryRules: "strict" });
+    const put = async (b: object) => (await call("PUT", "/agent/config", c, b)).status;
+    expect([await put({ minConfidence: 1 }), await put({ minConfidence: 5 }), await put({ minConfidence: 0 }), await put({ minConfidence: 6 }), await put({ minConfidence: 2.5 })]).toEqual([200, 200, 400, 400, 400]);
+    expect([await put({ catalystHorizonH: 1 }), await put({ catalystHorizonH: 72 }), await put({ catalystHorizonH: 73 })]).toEqual([200, 200, 400]);
+    expect([await put({ confidenceSize: { 3: 50, 4: 70, 5: 90 } }), await put({ confidenceSize: { 3: 0, 4: 70, 5: 90 } }), await put({ confidenceSize: { 3: 50, 4: 70 } }), await put({ confidenceSize: { 3: 50, 4: 70, 5: 101 } })]).toEqual([200, 400, 400, 400]);
+    expect((await (await call("GET", "/agent", c)).json()).config.confidenceSize).toEqual({ 3: 50, 4: 70, 5: 90 });
+    expect([await put({ manualEntryRules: "structural" }), await put({ manualEntryRules: "loose" })]).toEqual([200, 400]);
+  });
+
+  test("a tick keeps the entries it placed; the live status keeps the last few", async () => {
+    const c = await login();
+    const e = { orderId: "o1", asset: "xyz:SP500", side: "long", score: 4, factors: "level,catalyst,narrative,rr", qty: 1.5, at: "2026-12-03T12:00:00.000Z" };
+    expect((await call("POST", "/agent/heartbeat", c, tickBeat(1, { entries: [e], recentEntries: [e] }))).status).toBe(200);
+    const view = await (await call("GET", "/agent", c)).json();
+    expect(view.ticks[0].entries).toEqual([e]);
+    expect(view.ticks[0]).not.toHaveProperty("recentEntries");
+    expect(view.status.recentEntries).toEqual([e]);
+    expect((await call("POST", "/agent/heartbeat", c, beat({ recentEntries: [{ ...e, score: 6 }] }))).status).toBe(400);
+    expect((await call("POST", "/agent/heartbeat", c, beat({ recentEntries: Array(9).fill(e) }))).status).toBe(400);
+  });
+});
+
 describe("auth", () => {
   test("every agent route needs a session", async () => {
     for (const [m, p, b] of [["GET", "/agent"], ["PUT", "/agent/config", { paused: true }], ["POST", "/agent/tick-now", {}], ["POST", "/agent/heartbeat", beat()]] as const) {

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { AGGRESSIVENESS, CONFIG_BOUNDS, DECIDER_EFFORTS, DECIDER_MODELS, leverageError, liquidationPrice, MAX_LEVERAGE, STOP_LIQ_SHARE, TEXT_MAX } from "./limits.js";
+import { AGGRESSIVENESS, CONFIDENCE_SIZE_DEFAULT, CONFIG_BOUNDS, DECIDER_EFFORTS, DECIDER_MODELS, leverageError, liquidationPrice, MAX_LEVERAGE, STOP_LIQ_SHARE, TEXT_MAX } from "./limits.js";
 import { ASSET_IDS, ASSETS, type AssetId } from "./assets.js";
 
 export const asset = z.enum(ASSET_IDS);
@@ -132,6 +132,9 @@ export const configSchema = z.object({
   reentryCooldownMin: bounded("reentryCooldownMin").int(),
   /** What POST /bracket (web and TUI orders) enforces: "strict" = limit-only, reward:risk, 4h-ATR stop floor, anti-chase; "structural" = only isolated, liquidation, margin, leverage and caps. The agent is always strict. */
   manualEntryRules: z.enum(["strict", "structural"]),
+  minConfidence: bounded("minConfidence").int(),
+  catalystHorizonH: bounded("catalystHorizonH"),
+  confidenceSize: z.object({ 3: z.number().min(1).max(100), 4: z.number().min(1).max(100), 5: z.number().min(1).max(100) }),
 });
 /** PUT body: any subset of the settings. tickNowAt is only set by POST /agent/tick-now. */
 export const configPatchSchema = configSchema.partial().strict().refine((p) => Object.keys(p).length > 0, { message: "no settings given" });
@@ -139,7 +142,7 @@ export const configPatchSchema = configSchema.partial().strict().refine((p) => O
 export const agentConfigSchema = configSchema.extend({ tickNowAt: z.string().nullable() });
 export type AgentConfig = z.infer<typeof agentConfigSchema>;
 export const DEFAULT_CONFIG: AgentConfig = {
-  paused: false, dryRun: false, tickNowAt: null, aggressiveness: "high", manualEntryRules: "strict", deciderModel: "claude-opus-5-5", deciderEffort: "medium", managerModel: "claude-sonnet-5-5",
+  paused: false, dryRun: false, tickNowAt: null, aggressiveness: "high", manualEntryRules: "strict", confidenceSize: { ...CONFIDENCE_SIZE_DEFAULT }, deciderModel: "claude-opus-5-5", deciderEffort: "medium", managerModel: "claude-sonnet-5-5",
   ...(Object.fromEntries(Object.entries(CONFIG_BOUNDS).map(([k, b]) => [k, b.def])) as Record<keyof typeof CONFIG_BOUNDS, number>),
 };
 
@@ -155,7 +158,12 @@ export const budgetSchema = z.object({
 export type BudgetInfo = z.infer<typeof budgetSchema>;
 /** Scheduled catalysts the agent knows about (next few), for display. */
 export const eventsSchema = z.array(z.object({ at: z.string().max(30), name: z.string().max(100), markets: z.string().max(100) })).max(8);
+/** An entry the agent placed, with its confidence score and which factors earned a point. */
+export const entrySchema = z.object({ orderId: z.string().max(100), asset: z.string().max(30), side: z.enum(["long", "short"]), score: z.number().int().min(0).max(5), factors: z.string().max(200), qty: z.number(), at: z.string().max(30) });
+export type EntryRecord = z.infer<typeof entrySchema>;
 export const heartbeatSchema = z.object({
+  entries: z.array(entrySchema).max(8).optional(), // placed during this tick (kept in the tick)
+  recentEntries: z.array(entrySchema).max(8).optional(), // the last few overall (live status)
   degraded: z.string().max(200).optional(), // e.g. "state file corrupt: spend.json"
   budget: budgetSchema.optional(),
   events: eventsSchema.optional(),
@@ -175,7 +183,7 @@ export const heartbeatSchema = z.object({
 });
 export type Heartbeat = z.infer<typeof heartbeatSchema>;
 
-export const tickSchema = heartbeatSchema.omit({ version: true, thesis: true, journalTail: true, wake: true, budget: true, events: true, sessions: true, degraded: true }).extend({ wake: z.string() });
+export const tickSchema = heartbeatSchema.omit({ version: true, thesis: true, journalTail: true, wake: true, budget: true, events: true, sessions: true, degraded: true, recentEntries: true }).extend({ wake: z.string() });
 export type AgentTick = z.infer<typeof tickSchema>;
 /** Liveness, written by every heartbeat (agent/live.json). `receivedAt` is the desk's clock; the agent's is never trusted. */
 export const liveSchema = z.object({
@@ -185,6 +193,7 @@ export const liveSchema = z.object({
   events: eventsSchema.optional(),
   sessions: eventsSchema.optional(),
   degraded: z.string().max(200).optional(),
+  recentEntries: z.array(entrySchema).max(8).optional(),
 });
 /** The last finished tick, written only by tick heartbeats (agent/status.json). */
 export const tickStatusSchema = z.object({ lastTick: tickSchema.optional(), thesis: z.string().optional(), journalTail: z.string().optional() });

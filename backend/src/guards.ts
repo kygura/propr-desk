@@ -121,3 +121,34 @@ export function tightestStop(side: Side, triggers: number[]): number | null {
   const t = triggers.filter((n) => n > 0);
   return t.length ? (side === "long" ? Math.max(...t) : Math.min(...t)) : null;
 }
+
+// --- Confidence score inputs ------------------------------------------------------------------------------------------------------------------------
+
+export const EMA_BARS = 20;
+
+/** The EMA of the closes (seeded with the simple average of the first `n`); null with fewer than `n` candles. */
+export function ema(closed: Candle[], n = EMA_BARS): number | null {
+  if (closed.length < n) return null;
+  const k = 2 / (n + 1);
+  let e = closed.slice(0, n).reduce((s, c) => s + c.c, 0) / n;
+  for (const c of closed.slice(n)) e = c.c * k + e * (1 - k);
+  return e;
+}
+
+/** The higher timeframes agree with the side: the last close is above its EMA20 on both 4h and 1d for a long, below on both for a short. */
+export function htfAgrees(side: Side, closed4h: Candle[], closed1d: Candle[]): { ok: boolean; why: string } {
+  const one = (name: string, rows: Candle[]) => {
+    const e = ema(rows), last = rows.at(-1)?.c;
+    if (e === null || last === undefined) return { ok: false, why: `${name}: fewer than ${EMA_BARS} closed candles` };
+    const ok = side === "long" ? last > e : last < e;
+    return { ok, why: `${name} close ${last.toFixed(2)} ${last > e ? "above" : "below"} EMA${EMA_BARS} ${e.toFixed(2)}` };
+  };
+  const a = one("4h", closed4h), b = one("1d", closed1d);
+  return { ok: a.ok && b.ok, why: `${a.why}; ${b.why}` };
+}
+
+/** How many candles of the window touched `level`: their high or low within `tolPct` of it. */
+export function levelTouches(closed: Candle[], bars: number, level: number, tolPct: number): number {
+  const tol = (level * tolPct) / 100;
+  return closed.slice(-bars).filter((k) => Math.abs(k.h - level) <= tol || Math.abs(k.l - level) <= tol).length;
+}
