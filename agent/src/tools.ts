@@ -1,6 +1,7 @@
 import { appendFileSync, writeFileSync } from "node:fs";
 import { z } from "zod";
 import { ASSET_IDS, ASSET_LIST, ASSETS, isAsset, targetFor, type AssetId } from "../../backend/src/assets.js";
+import { beKey, breakevenError, type BreakevenStore } from "./breakeven.js";
 import { candleLines, fetchCandles } from "./context.js";
 import { MAX_LEVERAGE } from "../../backend/src/limits.js";
 import { bracketError, capError, exposureUsd, leverageError, leverageGuardError, qtyError, triggerError } from "../../backend/src/schema.js";
@@ -18,6 +19,8 @@ export interface Ctx {
   thesisFile: string;
   /** The operator's target leverage: a bracket is refused while an asset sits below min(target, its max). Unset = no such check. */
   target?: () => number;
+  /** Where breakeven plans live (the wake loop acts on them). Unset = the breakeven options are refused. */
+  breakeven?: BreakevenStore;
   /** A desk state fetched at the start of the tick: the first get_state reuses it (briefly, and never after a mutation). */
   seed?: State;
 }
@@ -63,7 +66,7 @@ const mid = (s: State, a: string): number => {
 const summary = (r: MutationResult) =>
   JSON.stringify({ ok: r.ok, orderIds: r.orderIds, cancelled: r.cancelled, failed: r.failed, warning: r.warning });
 
-export function makeTools({ client, dry, paused, journal, thesisFile, seed, target }: Ctx): ToolSpec[] {
+export function makeTools({ client, dry, paused, journal, thesisFile, seed, target, breakeven }: Ctx): ToolSpec[] {
   const seededAt = Date.now();
   const takeSeed = () => { const s = seed && Date.now() - seededAt < SEED_MS ? seed : undefined; seed = undefined; return s; };
   // get_state shows leverage from a per-tick cache (makeTools runs per tick); open_bracket never trusts it and re-reads right before its guard.
@@ -122,9 +125,10 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, targ
         stop: price("stop-loss trigger; must be on the losing side of entry"),
         take_profit: price("take-profit trigger; must be on the winning side of entry"),
         entry_price: z.number().positive().optional().describe("limit price; omit for a market order"),
+        breakeven_at: z.number().positive().optional().describe("optional: once the price crosses this (between entry and take profit) the stop is moved to the entry, by code, without waking you"),
         reason,
       }),
-      run: async (a: { asset: string; side: "long" | "short"; quantity: number; stop: number; take_profit: number; entry_price?: number; reason: string }) => {
+      run: async (a: { asset: string; side: "long" | "short"; quantity: number; stop: number; take_profit: number; entry_price?: number; breakeven_at?: number; reason: string }) => {
         guardAsset(a.asset);
         const bad = qtyError(a.asset as AssetId, a.quantity);
         if (bad) throw new Error(bad);
@@ -132,6 +136,12 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, targ
         const px = a.entry_price ?? mid(s, a.asset);
         const err = bracketError(a.side, px, a.stop, a.take_profit);
         if (err) throw new Error(err);
+        if (a.breakeven_at !== undefined) {
+          if (!breakeven) throw new Error("breakeven_at is not available here");
+          const be = breakevenError(a.side, px, a.breakeven_at);
+          if (be) throw new Error(be);
+          if (a.side === "long" ? a.breakeven_at >= a.take_profit : a.breakeven_at <= a.take_profit) throw new Error("breakeven_at must be before the take profit");
+        }
         const notional = a.quantity * px;
         if (notional > MAX_ENTRY_NOTIONAL) throw new Error(`notional ${Math.round(notional)} exceeds cap ${MAX_ENTRY_NOTIONAL}`);
         const id = a.asset as AssetId;
@@ -150,10 +160,29 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, targ
         if (margin > MAX_MARGIN_FRAC * Number(s.account.balance)) {
           throw new Error(`margin would be ${Math.round(margin)}, over ${MAX_MARGIN_FRAC * 100}% of balance (at ${lev}x leverage)`);
         }
-        return mutate(
-          `OPEN ${a.side} ${a.asset} qty=${a.quantity} entry=${a.entry_price ?? "MKT"} SL=${a.stop} TP=${a.take_profit} | ${a.reason}`,
+        const out = await mutate(
+          `OPEN ${a.side} ${a.asset} qty=${a.quantity} entry=${a.entry_price ?? "MKT"} SL=${a.stop} TP=${a.take_profit}${a.breakeven_at ? ` BE@${a.breakeven_at}` : ""} | ${a.reason}`,
           () => client.bracket({ asset: a.asset as AssetId, side: a.side, quantity: a.quantity, stop: a.stop, takeProfit: a.take_profit, entryPrice: a.entry_price, note: a.reason }),
         );
+        if (a.breakeven_at !== undefined && !/^(PAUSED|DRY_RUN)/.test(out)) breakeven!.set(a.asset, a.side, a.breakeven_at); // only an order that was really sent
+        return out;
+      },
+    },
+    {
+      name: "set_breakeven",
+      description: "Arm a breakeven on an EXISTING position: once the price crosses `price` (above the entry for a long, below for a short) code moves the stop to the entry, without waking you. Replaces any earlier breakeven on that asset and side. A local plan, not an order.",
+      inputSchema: z.object({ asset, price: price("price that triggers the move of the stop to the entry"), reason }),
+      run: async (a: { asset: string; price: number; reason: string }) => {
+        guardAsset(a.asset);
+        if (!breakeven) throw new Error("set_breakeven is not available here");
+        const s = await client.state();
+        const p = s.positions.find((x) => x.asset === a.asset);
+        if (!p) throw new Error(`${a.asset} has no open position: use breakeven_at on open_bracket`);
+        const err = breakevenError(p.positionSide, Number(p.entryPrice), a.price, s.mids[a.asset]);
+        if (err) throw new Error(err);
+        breakeven.set(a.asset, p.positionSide, a.price);
+        journal(`BREAKEVEN armed ${beKey(a.asset, p.positionSide)} at ${a.price} | ${a.reason}`);
+        return `ok: the stop moves to ${p.entryPrice} once the price crosses ${a.price}`;
       },
     },
     {

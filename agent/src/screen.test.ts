@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import type { State } from "../../client/src/index";
 import { summarizeAsset, summarizeCandles, type Candle } from "./context";
 import { ASSET_IDS } from "../../backend/src/assets";
-import { buildSnapshot, estTokens, forcedEscalation, parseScreen, stopNear } from "./screen";
+import { buildSnapshot, estTokens, parseScreen, stopsNear, triggers } from "./screen";
 
 const NOW = Date.UTC(2026, 11, 2, 12);
 const H = 3_600_000;
@@ -12,44 +12,59 @@ const state = (over: Partial<State> = {}): State => ({
 });
 const pos = { positionId: "p1", asset: "xyz:SP500", positionSide: "long" as const, quantity: "1", entryPrice: "6990", unrealizedPnl: "10", liquidationPrice: "6800" };
 const stop = (trig: string) => ({ orderId: "urn:prp-order:s1", type: "stop_market", side: "sell", positionSide: "long", status: "open", asset: "xyz:SP500", quantity: "1", triggerPrice: trig, reduceOnly: true });
-const base = { wake: "scheduled", mode: "ok" as const, state: state(), staleCount: 0, lastEscalationAt: NOW - H, now: NOW, maxQuietHours: 6 };
+const base = { wake: "scheduled", mode: "ok" as const, state: state(), stale: [] as { orderId: string; text: string }[], lastEscalationAt: NOW - H, now: NOW, maxQuietHours: 6, nearPct: 0.15 };
+const tiers = (i: Parameters<typeof triggers>[0]) => triggers(i).map((t) => `${t.tier}:${t.key.split(":")[0]}`);
+const near = state({ positions: [pos], orders: [stop("6985")] }); // stop 0.21% from price
 
-test("a quiet scheduled tick is left to the screener", () => {
-  expect(forcedEscalation(base)).toBeNull();
+test("a quiet scheduled wake has no trigger", () => {
+  expect(triggers(base)).toEqual([]);
 });
 
-test("forced: position opened / changed / closed, manual tick, stale entries, first run, and the quiet-hours backstop", () => {
-  expect(forcedEscalation({ ...base, wake: "position opened: xyz:SP500 long - -> 1" })).toContain("position opened");
-  expect(forcedEscalation({ ...base, wake: "position closed: xyz:SP500 long 1 -> -" })).toContain("position closed");
-  expect(forcedEscalation({ ...base, wake: "manual" })).toBe("manual tick");
-  expect(forcedEscalation({ ...base, staleCount: 2 })).toBe("2 stale entries");
-  expect(forcedEscalation({ ...base, lastEscalationAt: null })).toBe("no escalation yet");
-  expect(forcedEscalation({ ...base, lastEscalationAt: NOW - 6 * H })).toContain("quiet for 6h");
-  expect(forcedEscalation({ ...base, lastEscalationAt: NOW - 5.9 * H })).toBeNull();
+test("HARD: position opened / changed / closed, manual tick, narrative flip, a move of 0.8% or more, the first run", () => {
+  expect(tiers({ ...base, wake: "position opened: xyz:SP500 long - -> 1" })).toEqual(["hard:fill"]);
+  expect(tiers({ ...base, wake: "position closed: xyz:SP500 long 1 -> -" })).toEqual(["hard:fill"]);
+  expect(tiers({ ...base, wake: "position changed: xyz:SP500 long 1 -> 2" })).toEqual(["hard:fill"]);
+  expect(triggers({ ...base, wake: "manual" })[0]).toMatchObject({ tier: "hard", reason: "manual tick" });
+  expect(triggers({ ...base, flip: "narrative flip: gold" })[0]).toMatchObject({ tier: "hard", reason: "narrative flip: gold" });
+  expect(tiers({ ...base, wake: "SP500 +0.8% in 7m" })).toEqual(["hard:bigmove"]);
+  expect(tiers({ ...base, wake: "GOLD -1.5% in 12m" })).toEqual(["hard:bigmove"]);
+  expect(triggers({ ...base, lastEscalationAt: null })[0]).toMatchObject({ tier: "hard", reason: "no escalation yet" });
 });
 
-test("forced: a stop within 0.3% of price, only with an open position", () => {
-  const near = state({ positions: [pos], orders: [stop("6985")] }); // 0.21%
-  expect(stopNear(near)).toContain("SP500 stop 6985");
-  expect(forcedEscalation({ ...base, state: near })).toContain("stop 6985");
-  expect(forcedEscalation({ ...base, state: state({ positions: [pos], orders: [stop("6900")] }) })).toBeNull(); // 1.4% away
-  expect(forcedEscalation({ ...base, state: state({ orders: [stop("6985")] }) })).toBeNull(); // no position
+test("SOFT: a stop near price, an order level touched, a stale entry, a smaller move, the quiet backstop", () => {
+  const s = triggers({ ...base, state: near });
+  expect(s).toEqual([{ tier: "soft", key: "stop:urn:prp-order:s1:6985", reason: expect.stringContaining("SP500 stop 6985") }]);
+  const entry = { ...stop("7005"), orderId: "e1", type: "limit", side: "buy", reduceOnly: false, price: "7005", triggerPrice: undefined }; // 0.07% away
+  expect(triggers({ ...base, state: state({ orders: [entry] }) })[0]).toMatchObject({ tier: "soft", key: "level:xyz:SP500:7005" });
+  expect(triggers({ ...base, stale: [{ orderId: "e9", text: "STALE" }] })[0]).toMatchObject({ tier: "soft", key: "stale:e9" });
+  expect(triggers({ ...base, wake: "SP500 +0.5% in 7m" })[0]).toMatchObject({ tier: "soft", key: "move:SP500" });
+  expect(triggers({ ...base, lastEscalationAt: NOW - 6 * H })[0]).toMatchObject({ tier: "soft", key: "quiet" });
+  expect(triggers({ ...base, lastEscalationAt: NOW - 5.9 * H })).toEqual([]);
 });
 
-test("at 80% of the budget only fills and stop proximity escalate", () => {
+test("a stop near price is soft, not hard; one without a position, or farther than 0.3%, is nothing", () => {
+  expect(tiers({ ...base, state: near })).toEqual(["soft:stop"]);
+  expect(stopsNear(near)).toHaveLength(1);
+  expect(triggers({ ...base, state: state({ positions: [pos], orders: [stop("6900")] }) })).toEqual([]);
+  expect(triggers({ ...base, state: state({ orders: [stop("6985")] }) })).toEqual([]);
+});
+
+test("a moved stop is a new key", () => {
+  const key = (trig: string) => triggers({ ...base, state: state({ positions: [pos], orders: [stop(trig)] }) })[0]!.key;
+  expect(key("6985")).not.toBe(key("6990"));
+});
+
+test("at 80% of the budget only a fill triggers; soft triggers, manual, flips and moves do not", () => {
   const r = { ...base, mode: "restricted" as const };
-  expect(forcedEscalation({ ...r, wake: "position changed: xyz:SP500 long 1 -> 2" })).toContain("position changed");
-  expect(forcedEscalation({ ...r, state: state({ positions: [pos], orders: [stop("6985")] }) })).toContain("stop");
-  expect(forcedEscalation({ ...r, wake: "manual" })).toBeNull();
-  expect(forcedEscalation({ ...r, staleCount: 3 })).toBeNull();
-  expect(forcedEscalation({ ...r, lastEscalationAt: null })).toBeNull();
-  expect(forcedEscalation({ ...r, lastEscalationAt: NOW - 30 * H })).toBeNull();
+  expect(tiers({ ...r, wake: "position changed: xyz:SP500 long 1 -> 2" })).toEqual(["hard:fill"]);
+  expect(triggers({ ...r, state: near })).toEqual([]);
+  for (const wake of ["manual", "SP500 +1.2% in 7m"]) expect(triggers({ ...r, wake })).toEqual([]);
+  expect(triggers({ ...r, flip: "narrative flip: gold", stale: [{ orderId: "e", text: "x" }], lastEscalationAt: null })).toEqual([]);
 });
 
-test("an exhausted budget escalates nothing, whatever happens", () => {
+test("an exhausted budget triggers nothing, whatever happens", () => {
   const x = { ...base, mode: "exhausted" as const };
-  for (const wake of ["manual", "position opened: x", "scheduled"]) expect(forcedEscalation({ ...x, wake, staleCount: 5, lastEscalationAt: null })).toBeNull();
-  expect(forcedEscalation({ ...x, state: state({ positions: [pos], orders: [stop("6999")] }) })).toBeNull();
+  for (const wake of ["manual", "position opened: x", "scheduled", "SP500 +2% in 5m"]) expect(triggers({ ...x, wake, lastEscalationAt: null, state: near, flip: "narrative flip: oil" })).toEqual([]);
 });
 
 test("the snapshot stays under 2k tokens even when every section is at its limit", () => {
@@ -103,11 +118,11 @@ test("a typical five-market snapshot is well under 2k tokens, and shows every ma
   expect(estTokens(s)).toBeLessThan(1200);
 });
 
-test("a narrative flip escalates once without the screener, but never past the budget stops", () => {
-  const flip = "narrative flip: gold";
-  expect(forcedEscalation({ ...base, flip })).toBe(flip);
-  expect(forcedEscalation({ ...base, flip: null })).toBeNull();
-  expect(forcedEscalation({ ...base, mode: "restricted", flip })).toBeNull(); // only fills and stops from 80%
-  expect(forcedEscalation({ ...base, mode: "exhausted", flip })).toBeNull(); // nothing at 100%
-  expect(forcedEscalation({ ...base, wake: "position opened: x", flip })).toContain("position opened"); // a fill outranks it
+test("watch and breakeven facts reach the snapshot", () => {
+  const s = buildSnapshot({
+    now: NOW, wake: "scheduled", state: state(), candles: [], stale: [], thesis: "t", lastDecision: "d", news: null, sinceEscalationMin: 5, aggressiveness: "high",
+    watch: ["SP500 stop 6985 is 0.21% from price (1/3 wakes)"], breakevens: ["breakeven armed: xyz:SP500 long at 7050 (stop to entry when crossed)"],
+  });
+  expect(s).toContain("watching: SP500 stop 6985 is 0.21% from price (1/3 wakes)");
+  expect(s).toContain("breakeven armed: xyz:SP500 long at 7050");
 });

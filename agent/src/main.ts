@@ -2,15 +2,18 @@ import Anthropic from "@anthropic-ai/sdk";
 import { betaZodTool } from "@anthropic-ai/sdk/helpers/beta/zod";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { clientFromEnv, type DeskClient, type Heartbeat } from "../../client/src/index.js";
+import { clientFromEnv, type DeskClient, type Heartbeat, type Position } from "../../client/src/index.js";
 import { TEXT_MAX } from "../../backend/src/limits.js";
 import { callCost, createLedger, PRICES, type LedgerHandle, type PricedModel, type Usage } from "./budget.js";
 import { INTERVALS, fetchCandles, isBigMove, newsDue, staleLine, staleSetups, summarizeAsset } from "./context.js";
 import { BEAT_MS, createControl, type Control } from "./control.js";
 import { systemPrompt } from "./prompt.js";
-import { deciderParams, NEWS_MODEL, newsParams, DECIDER_MAX_TURNS, SCREENER_MODEL, screenerParams } from "./requests.js";
+import { runTier } from "./run.js";
+import { deciderParams, NEWS_MODEL, newsParams, SCREENER_MODEL, screenerParams } from "./requests.js";
 import { assembleDigest, narrativeFlips } from "./narrative.js";
-import { buildSnapshot, forcedEscalation, parseScreen } from "./screen.js";
+import { buildSnapshot, parseScreen, triggers } from "./screen.js";
+import { capReached, createSoftGate, exemptFromCap } from "./soft.js";
+import { createBreakevenStore, runBreakevens, type BreakevenStore } from "./breakeven.js";
 import { ASSET_IDS } from "../../backend/src/assets.js";
 import { journalTo, makeTools } from "./tools.js";
 import { fetchDesk, fetchMids, wakeReason, type Level, type Snap } from "./wake.js";
@@ -41,8 +44,6 @@ function loadThesis(playbook: string): string {
 const CANDLE_HOURS = { "15m": 48, "1h": 96, "4h": 336 } as const;
 const flaggedStale = new Map<string, number>(); // orderId -> when it was last flagged stale, so one order is not re-flagged every tick
 
-/** The model that priced a response: what the API says it ran (a fallback may differ), else the one we asked for. */
-const priced = (ran: string | undefined, asked: PricedModel): PricedModel => (Object.keys(PRICES) as PricedModel[]).find((m) => ran?.startsWith(m)) ?? asked;
 const text = (m: { content: { type: string; text?: string }[] }) => m.content.flatMap((b) => (b.type === "text" ? [b.text ?? ""] : [])).join("\n").trim();
 
 /** Refresh the news digest when it is due (Haiku + web search, <= 8 lines). A failure keeps the old digest. */
@@ -75,9 +76,15 @@ async function screen(anthropic: Anthropic, snapshotText: string, pay: Pay): Pro
 type Pay = (model: PricedModel, usage: Usage, kind?: string) => number;
 let lastMode: string = "ok";
 
+const gate = createSoftGate();
+const escalationTimes: number[] = []; // when the LLM was last woken, for the hourly cap
+let breakevens!: BreakevenStore; // set in main()
+
 /**
- * One wake-up. Cheap path: build a snapshot in code, ask the Haiku screener. Only an escalation (forced by a fill, a stop near price, a manual tick,
- * stale entries or a long quiet spell, or chosen by the screener) runs the decider. Returns null when nothing was decided, so no tick is reported.
+ * One wake-up. Cheap path: build a snapshot in code and ask the Haiku screener. HARD triggers (a fill, a manual tick, a narrative flip, a move of 0.8%+)
+ * run the senior decider at once. SOFT ones (stop or level near price, stale entries, small moves, the quiet backstop) are debounced and, when they fire
+ * or the screener asks, run the cheaper manager, which can hand over to the senior. At most `maxEscalationsPerHour` runs per hour except a position
+ * opening or closing. Returns null when nothing was decided, so no tick is reported.
  */
 export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "scheduled"): Promise<Partial<Heartbeat> | null> {
   const nowMs = Date.now(), cfg = ctl.cfg;
@@ -100,55 +107,53 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
     Promise.all(ASSET_IDS.map(async (a) => summarizeAsset(a, Object.fromEntries(await Promise.all(INTERVALS.map(
       (iv) => fetchCandles(a, iv, CANDLE_HOURS[iv]).then((rows) => [iv, rows] as const, () => [iv, []] as const)))))))
   ]);
-  const stale = staleSetups(state.orders, state.mids, state.positions, nowMs, cfg, flaggedStale).map(staleLine);
+  const stale = staleSetups(state.orders, state.mids, state.positions, nowMs, cfg, flaggedStale).map((s) => ({ orderId: s.orderId, text: staleLine(s) }));
   if (mode === "ok") await refreshNews(anthropic, wake, nowMs, pay);
 
   const last = ledger.state.lastEscalationAt;
-  const snapshotText = buildSnapshot({
-    now: nowMs, wake, state, candles, stale, thesis: loadThesis(playbook), lastDecision: tail(1), news: ledger.state.news?.text ?? null,
-    sinceEscalationMin: last === null ? null : Math.floor((nowMs - last) / 60_000), aggressiveness: cfg.aggressiveness,
-  });
-  let why = forcedEscalation({ wake, mode, state, staleCount: stale.length, lastEscalationAt: last, now: nowMs, maxQuietHours: cfg.maxQuietHours, flip: ledger.state.pendingFlip });
+  const trig = triggers({ wake, mode, state, stale, lastEscalationAt: last, now: nowMs, maxQuietHours: cfg.maxQuietHours, nearPct: cfg.nearPct, flip: ledger.state.pendingFlip });
   if (mode === "ok") ledger.clearFlip(); // one shot: whatever decides this wake-up, the flip has been seen
-  if (!why && mode === "ok") {
+  const hard = trig.filter((t) => t.tier === "hard");
+  const capHit = capReached(escalationTimes, nowMs, cfg.maxEscalationsPerHour);
+  const soft = gate.evaluate(trig.filter((t) => t.tier === "soft"), nowMs, cfg, mode === "ok" && !capHit && hard.length === 0);
+  const be = Object.entries(breakevens.all()).map(([k, v]) => `breakeven armed: ${k} at ${v.at} (stop to entry when crossed)`);
+  const snapshotText = buildSnapshot({
+    now: nowMs, wake, state, candles, stale: stale.map((s) => s.text), thesis: loadThesis(playbook), lastDecision: tail(1), news: ledger.state.news?.text ?? null,
+    sinceEscalationMin: last === null ? null : Math.floor((nowMs - last) / 60_000), aggressiveness: cfg.aggressiveness, watch: soft.waiting, breakevens: be,
+  });
+
+  let tier: "senior" | "manager" | null = null, why = "";
+  if (hard.length) {
+    why = hard.map((h) => h.reason).join("; ");
+    if (capHit && !hard.some((h) => exemptFromCap(h.reason))) console.log(`${new Date(nowMs).toISOString()} wake="${wake}" hourly cap (${cfg.maxEscalationsPerHour}) reached: not escalating (${why})`);
+    else tier = "senior";
+  } else if (soft.fire.length) {
+    tier = "manager";
+    why = soft.fire.map((t) => t.reason).join("; ");
+  } else if (mode === "ok" && !capHit) {
     const v = await screen(anthropic, snapshotText, pay);
-    if (v?.escalate) why = `screener: ${v.reason}`;
+    if (v?.escalate) { tier = "manager"; why = `screener: ${v.reason}`; }
     else console.log(`${new Date(nowMs).toISOString()} wake="${wake}" screener: hold${v?.reason ? ` (${v.reason})` : ""}`);
   }
-  if (!why) return null;
+  if (!tier) return null;
+  escalationTimes.push(nowMs);
   ledger.escalated();
 
   const left = END.getTime() - nowMs;
-  const user =
-    `Competition ends in ${Math.floor(left / 86_400_000)}d ${Math.floor((left % 86_400_000) / 3_600_000)}h. Escalated because: ${why}\n\n${snapshotText}\n\n` +
-    `Full thesis (THESIS.md, may be stale):\n${loadThesis(playbook)}\n\nRecent journal:\n${tail(15)}\nDecide now.`;
-  const bigMove = isBigMove(wake);
-  const runner = anthropic.beta.messages.toolRunner(deciderParams({
-    model: cfg.deciderModel, effort: cfg.deciderEffort, system: systemPrompt(cfg, playbook), user,
-    tools: [
-      ...makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS, seed: state, target: () => ctl.cfg.targetLeverage }).map((t) => betaZodTool({ name: t.name, description: t.description, inputSchema: t.inputSchema, run: t.run })),
-      ...(bigMove ? [{ type: "web_search_20260209" as const, name: "web_search" as const, max_uses: 2 }] : []), // only a big move gets the live web; otherwise the news digest is enough
-    ],
-  }));
-
-  let iterations = 0, input = 0, cacheWrite = 0, cached = 0, output = 0, searches = 0, thesisUpdates = 0;
-  let final: Anthropic.Beta.BetaMessage | undefined;
-  for await (const message of runner) {
-    iterations++;
-    input += message.usage.input_tokens;
-    cacheWrite += message.usage.cache_creation_input_tokens ?? 0;
-    cached += message.usage.cache_read_input_tokens ?? 0;
-    output += message.usage.output_tokens;
-    pay(priced(message.model, cfg.deciderModel), message.usage); // paid as each turn lands, so a later error cannot lose the spend
-    for (const b of message.content) {
-      if (b.type === "server_tool_use" && b.name === "web_search") searches++;
-      if (b.type === "tool_use" && b.name === "update_thesis") thesisUpdates++;
-    }
-    final = message;
-  }
+  const header = `Competition ends in ${Math.floor(left / 86_400_000)}d ${Math.floor((left % 86_400_000) / 3_600_000)}h. Escalated because: ${why}\n\n${snapshotText}\n\n` +
+    `Full thesis (THESIS.md, may be stale):\n${loadThesis(playbook)}\n\nRecent journal:\n${tail(15)}\n`;
+  const baseTools = (seed?: typeof state) => makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS, seed, target: () => ctl.cfg.targetLeverage, breakeven: breakevens })
+    .map((t) => betaZodTool({ name: t.name, description: t.description, inputSchema: t.inputSchema, run: t.run }));
+  const run = await runTier(anthropic, {
+    tier, cfg, system: systemPrompt(cfg, playbook), header, pay, journal, state,
+    tools: baseTools,
+    // only a big move gets the live web on the senior run; otherwise the news digest is enough
+    seniorExtra: isBigMove(wake) ? [{ type: "web_search_20260209" as const, name: "web_search" as const, max_uses: 2 }] : [],
+  });
+  const { final, iterations, input, cacheWrite, cached, output, searches, thesisUpdates } = run;
   if (final?.stop_reason === "refusal") journal(`tick refused: ${JSON.stringify(final.stop_details)}`);
-  else if (final?.stop_reason === "tool_use" || final?.stop_reason === "pause_turn") journal(`tick stopped at the ${DECIDER_MAX_TURNS}-turn cap`);
-  console.log(`${new Date(nowMs).toISOString()} wake="${wake}" escalated=${why} stop=${final?.stop_reason} turns=${iterations} in=${input + cacheWrite} cache_read=${cached} out=${output} searches=${searches} thesis_updates=${thesisUpdates} cost=$${spent.toFixed(4)}`);
+  else if (final?.stop_reason === "tool_use" || final?.stop_reason === "pause_turn") journal(`tick stopped at the turn cap`);
+  console.log(`${new Date(nowMs).toISOString()} wake="${wake}" tier=${tier} escalated=${why} stop=${final?.stop_reason} turns=${iterations} in=${input + cacheWrite} cache_read=${cached} out=${output} searches=${searches} thesis_updates=${thesisUpdates} cost=$${spent.toFixed(4)}`);
   return {
     at: new Date().toISOString(), // when the tick finished, so a resent report is recognisable
     wake,
@@ -176,9 +181,18 @@ async function snapshot(desk: DeskClient): Promise<Snap> {
   }
 }
 
+async function breakevenPass(desk: DeskClient, positions: Position[], mids: Record<string, number>) {
+  const move = makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS }).find((t) => t.name === "move_stop")!;
+  try {
+    await runBreakevens({ store: breakevens, moveStop: (a) => move.run(a), journal }, positions, mids);
+  } catch (e) {
+    console.error("breakeven pass failed:", (e as Error).message);
+  }
+}
+
 /** Cheap loop, no LLM: allMids every pollSeconds, desk state every STATE_MS. Resolves with the reason to tick. Paused = idle. */
 async function waitForWake(desk: DeskClient, last: Snap): Promise<string> {
-  let positions = last.positions, levels: Level[] = [], stateAt = 0, polledAt = Date.now();
+  let positions = last.positions, levels: Level[] = [], stateAt = 0, polledAt = Date.now(), full: Position[] = [];
   for (;;) {
     await sleep(IDLE_MS);
     if (ctl.manualWake()) return "manual"; // drops a request seen while paused
@@ -188,9 +202,10 @@ async function waitForWake(desk: DeskClient, last: Snap): Promise<string> {
     try {
       const at = polledAt, mids = await fetchMids();
       if (at - stateAt >= STATE_MS) {
-        ({ positions, levels } = await fetchDesk(desk));
+        ({ positions, levels, full } = await fetchDesk(desk));
         stateAt = at;
       }
+      await breakevenPass(desk, full, mids); // code, not LLM: a crossed breakeven moves the stop to the entry
       const { tickSeconds: tickSec, movePct, nearPct, minGapSeconds: minGapSec } = ctl.cfg;
       const reason = wakeReason({ tickSec, movePct, nearPct, minGapSec }, last, { at, mids, positions }, levels);
       if (reason) return reason;
@@ -215,6 +230,7 @@ async function main() {
   const anthropic = new Anthropic();
   const desk = clientFromEnv(); // one client, so one login for the whole process
   ledger = createLedger(join(STATE_DIR, "spend.json"));
+  breakevens = createBreakevenStore(join(STATE_DIR, "breakeven.json"));
   ctl = createControl(desk, ENV_DRY, { stateFile: CONFIG_FILE, offline: ONCE, journal, budget: () => ledger.info(ctl.cfg.dailyBudgetUsd) });
   console.log(`config source: ${await ctl.start()}`); // desk down: saved config, else paused
   setInterval(() => void ctl.beat(), BEAT_MS / 3).unref(); // throttled to BEAT_MS; keeps the card live through long ticks

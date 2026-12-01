@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createClient, type DeskClient, type State } from "../../client/src/index";
+import { createBreakevenStore } from "./breakeven";
 import { makeTools, MAX_ENTRY_NOTIONAL } from "./tools";
 
 const realFetch = globalThis.fetch;
@@ -242,6 +243,55 @@ describe("per-market leverage and position caps", () => {
     await run(fakeClient({ ...state(), orders: [{ ...entry, reduceOnly: true }] }))(sp); // a reduce-only leg adds nothing
     await run(fakeClient({ ...state(), positions: [pos("90")] }))({ ...sp, quantity: 50 }); // 630k + 350k = 980k fits
     expect(sent).toHaveLength(2);
+  });
+});
+
+describe("breakeven", () => {
+  const withStore = (client: DeskClient, name: string, dry = false, paused = false) => {
+    const store = createBreakevenStore(null);
+    const t = makeTools({ client, dry: () => dry, paused: () => paused, journal: (l) => journal.push(l), thesisFile, breakeven: store }).find((x) => x.name === name)!;
+    return { store, run: (i: object) => t.run(i) };
+  };
+  const long = { ...bracket, stop: 6950, take_profit: 7200, breakeven_at: 7050 }; // mid 7000
+  test("open_bracket stores the plan per asset and side once the order is really sent", async () => {
+    const t = withStore(fakeClient(), "open_bracket");
+    await t.run(long);
+    expect(t.store.all()).toEqual({ "xyz:SP500 long": { at: 7050, armed: false } });
+    const s = withStore(fakeClient(), "open_bracket");
+    await s.run({ ...long, side: "short", stop: 7050, take_profit: 6800, breakeven_at: 6950 });
+    expect(s.store.all()).toEqual({ "xyz:SP500 short": { at: 6950, armed: false } });
+  });
+  test("a dry run or a paused agent stores nothing", async () => {
+    const d = withStore(fakeClient(), "open_bracket", true);
+    expect(await d.run(long)).toStartWith("DRY_RUN");
+    const p = withStore(fakeClient(), "open_bracket", false, true);
+    expect(await p.run(long)).toStartWith("PAUSED");
+    expect(d.store.all()).toEqual({});
+    expect(p.store.all()).toEqual({});
+  });
+  test("the price must lie between the entry and the take profit, on the profit side", async () => {
+    const t = withStore(fakeClient(), "open_bracket");
+    await expect(t.run({ ...long, breakeven_at: 6990 })).rejects.toThrow("above the entry");
+    await expect(t.run({ ...long, breakeven_at: 7200 })).rejects.toThrow("before the take profit");
+    await expect(t.run({ ...long, side: "short", stop: 7050, take_profit: 6800, breakeven_at: 7010 })).rejects.toThrow("below the entry");
+    expect(sent).toEqual([]);
+  });
+  test("set_breakeven arms an existing position on its own side, replaces an earlier plan, and works without sending orders", async () => {
+    const pos = { positionId: "p", asset: "xyz:SP500", positionSide: "short" as const, quantity: "1", entryPrice: "7100", unrealizedPnl: "0" };
+    const t = withStore(fakeClient({ ...state(), positions: [pos] }), "set_breakeven", true);
+    await t.run({ asset: "xyz:SP500", price: 6950, reason: "t" });
+    expect(t.store.all()).toEqual({ "xyz:SP500 short": { at: 6950, armed: false } });
+    expect(sent).toEqual([]);
+    await t.run({ asset: "xyz:SP500", price: 6900, reason: "t" });
+    expect(t.store.all()["xyz:SP500 short"]!.at).toBe(6900);
+  });
+  test("set_breakeven refuses without a position, on the wrong side, or when the price already crossed", async () => {
+    const pos = { positionId: "p", asset: "xyz:SP500", positionSide: "long" as const, quantity: "1", entryPrice: "6900", unrealizedPnl: "0" };
+    await expect(withStore(fakeClient(), "set_breakeven").run({ asset: "xyz:SP500", price: 7050, reason: "t" })).rejects.toThrow("no open position");
+    const t = withStore(fakeClient({ ...state(), positions: [pos] }), "set_breakeven"); // mid 7000
+    await expect(t.run({ asset: "xyz:SP500", price: 6850, reason: "t" })).rejects.toThrow("above the entry");
+    await expect(t.run({ asset: "xyz:SP500", price: 6950, reason: "t" })).rejects.toThrow("already crossed");
+    expect(t.store.all()).toEqual({});
   });
 });
 

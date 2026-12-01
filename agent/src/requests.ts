@@ -4,6 +4,7 @@ import { NEWS_SYSTEM, SCREENER_SYSTEM } from "./prompt.js";
 export const SCREENER_MODEL = "claude-haiku-5-5" as const;
 export const NEWS_MODEL = "claude-haiku-5-5" as const;
 export const DECIDER_MAX_TURNS = 4;
+export const MANAGER_MAX_TURNS = 3;
 export const DECIDER_MAX_TOKENS = 8000;
 
 const stamp = (t: number) => new Date(t).toISOString().slice(0, 16).replace("T", " ");
@@ -31,11 +32,11 @@ export function newsParams(now: number, previous?: { at: number; text: string } 
  * are one cache entry shared by every escalation while the config is unchanged), then the messages, which carry everything that changes per tick
  * and get the top-level marker (caching the growing conversation across the loop's turns). Full history is sent each turn (`thread: false`).
  */
-export function deciderParams<T>(o: { model: string; effort: "low" | "medium" | "high"; system: string; user: string; tools: T[] }) {
+export function deciderParams<T>(o: { model: string; effort: "low" | "medium" | "high"; system: string; user: string; tools: T[]; maxTurns?: number }) {
   return {
     model: o.model,
     max_tokens: DECIDER_MAX_TOKENS,
-    max_iterations: DECIDER_MAX_TURNS,
+    max_iterations: o.maxTurns ?? DECIDER_MAX_TURNS,
     thread: false as const,
     output_config: { effort: o.effort },
     betas: ["server-side-fallback-2026-07-01"],

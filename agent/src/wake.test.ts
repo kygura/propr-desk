@@ -69,6 +69,7 @@ describe("pollers (mocked fetch)", () => {
     }) } as any;
     expect(await fetchDesk(desk)).toEqual({
       positions: { "xyz:SP500 short": "66.4" },
+      full: [expect.objectContaining({ asset: "xyz:SP500", quantity: "66.4" })],
       levels: [{ asset: "xyz:SP500", px: 7424.9 }, { asset: "xyz:SP500", px: 7506.5 }],
     });
   });

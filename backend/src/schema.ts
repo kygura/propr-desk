@@ -120,6 +120,10 @@ export const configSchema = z.object({
   maxQuietHours: bounded("maxQuietHours"),
   deciderModel: z.enum(DECIDER_MODELS),
   deciderEffort: z.enum(DECIDER_EFFORTS),
+  managerModel: z.enum(DECIDER_MODELS),
+  softPersist: bounded("softPersist").int(),
+  softCooldownMin: bounded("softCooldownMin").int(),
+  maxEscalationsPerHour: bounded("maxEscalationsPerHour").int(),
 });
 /** PUT body: any subset of the settings. tickNowAt is only set by POST /agent/tick-now. */
 export const configPatchSchema = configSchema.partial().strict().refine((p) => Object.keys(p).length > 0, { message: "no settings given" });
@@ -127,7 +131,7 @@ export const configPatchSchema = configSchema.partial().strict().refine((p) => O
 export const agentConfigSchema = configSchema.extend({ tickNowAt: z.string().nullable() });
 export type AgentConfig = z.infer<typeof agentConfigSchema>;
 export const DEFAULT_CONFIG: AgentConfig = {
-  paused: false, dryRun: false, tickNowAt: null, aggressiveness: "high", deciderModel: "claude-opus-5-5", deciderEffort: "medium",
+  paused: false, dryRun: false, tickNowAt: null, aggressiveness: "high", deciderModel: "claude-opus-5-5", deciderEffort: "medium", managerModel: "claude-sonnet-5-5",
   ...(Object.fromEntries(Object.entries(CONFIG_BOUNDS).map(([k, b]) => [k, b.def])) as Record<keyof typeof CONFIG_BOUNDS, number>),
 };
 

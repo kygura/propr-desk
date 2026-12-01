@@ -120,6 +120,16 @@ describe("PUT /api/agent/config", () => {
     expect([await put({ maxQuietHours: 48 }), await put({ maxQuietHours: 49 })]).toEqual([200, 400]);
   });
 
+  test("manager model and soft-trigger settings: defaults, bounds, enums", async () => {
+    const c = await login();
+    expect(DEFAULT_CONFIG).toMatchObject({ managerModel: "claude-sonnet-5-5", softPersist: 3, softCooldownMin: 120, maxEscalationsPerHour: 4 });
+    const put = async (b: object) => (await call("PUT", "/agent/config", c, b)).status;
+    expect([await put({ managerModel: "claude-opus-5-5" }), await put({ managerModel: "claude-haiku-5-5" })]).toEqual([200, 400]);
+    expect([await put({ softPersist: 1 }), await put({ softPersist: 10 }), await put({ softPersist: 0 }), await put({ softPersist: 11 }), await put({ softPersist: 2.5 })]).toEqual([200, 200, 400, 400, 400]);
+    expect([await put({ softCooldownMin: 10 }), await put({ softCooldownMin: 1440 }), await put({ softCooldownMin: 9 })]).toEqual([200, 200, 400]);
+    expect([await put({ maxEscalationsPerHour: 1 }), await put({ maxEscalationsPerHour: 20 }), await put({ maxEscalationsPerHour: 21 })]).toEqual([200, 200, 400]);
+  });
+
   test("scheduling bounds are wide: 60s to a day between ticks, polls from 10s, wake gap from 30s", async () => {
     const c = await login();
     const put = async (k: string, v: number) => (await call("PUT", "/agent/config", c, { [k]: v })).status;

@@ -22,7 +22,8 @@ the whole picture (account, positions with their stops, working orders, 15m/1h/4
 the recent journal), so act on it without calling get_state first; pull more candles only if you need them. You get at most 4 model turns:
 act in the first, then finish with write_journal.
 {bar}
-Stops: to move a stop use move_stop (it places the new stop, then cancels the old ones).
+Stops: to move a stop use move_stop (it places the new stop, then cancels the old ones). For "stop to entry once price reaches X" pass breakeven_at on
+open_bracket (or set_breakeven on an open position): code moves the stop, you are not woken for it. A cheaper manager model may hand a case over to you with its reason.
 Never leave a position without a stop. Tool errors from guardrails are hard limits: adjust, do not retry around them.
 
 Bias: re-derive it from the candles and news in the message. THESIS.md and the playbook levels are old notes, not orders: do not wait

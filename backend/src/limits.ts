@@ -13,6 +13,9 @@ export const CONFIG_BOUNDS = {
   maxEntryDistancePct: { min: 0.1, max: 5, def: 0.6 }, // so is one farther than this from the price
   dailyBudgetUsd: { min: 1, max: 100, def: 10 }, // hard cap on the agent's own LLM spend per UTC day
   maxQuietHours: { min: 1, max: 48, def: 6 }, // the decider runs at least this often, whatever the screener says
+  softPersist: { min: 1, max: 10, def: 3 }, // a soft trigger must persist this many consecutive wakes (or be joined by another) to wake the manager
+  softCooldownMin: { min: 10, max: 1440, def: 120 }, // and then stays quiet this long per key
+  maxEscalationsPerHour: { min: 1, max: 20, def: 4 }, // everything except a position opening or closing
   targetLeverage: { min: 1, max: 40, def: 40 }, // the leverage the agent aims for; the competition cap is 40x
 } as const;
 /** The highest leverage of any market (each asset has its own, lower or equal, cap in assets.ts). Propr's public /leverage-limits/effective says 10x but the competition account runs 40x, so this is ours; Propr stays the authority. */

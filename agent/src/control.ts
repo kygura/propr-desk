@@ -28,6 +28,10 @@ const wireConfig = agentConfigSchema.extend({
   maxQuietHours: shape.maxQuietHours.default(CONFIG_BOUNDS.maxQuietHours.def),
   deciderModel: shape.deciderModel.default(DEFAULT_CONFIG.deciderModel),
   deciderEffort: shape.deciderEffort.default(DEFAULT_CONFIG.deciderEffort),
+  managerModel: shape.managerModel.default(DEFAULT_CONFIG.managerModel),
+  softPersist: shape.softPersist.default(CONFIG_BOUNDS.softPersist.def),
+  softCooldownMin: shape.softCooldownMin.default(CONFIG_BOUNDS.softCooldownMin.def),
+  maxEscalationsPerHour: shape.maxEscalationsPerHour.default(CONFIG_BOUNDS.maxEscalationsPerHour.def),
 });
 const replySchema = z.object({ config: wireConfig, conflict: z.boolean().optional() });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));

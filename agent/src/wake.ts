@@ -1,5 +1,5 @@
 import { ASSET_IDS, labelOf } from "../../backend/src/assets.js";
-import type { DeskClient } from "../../client/src/index.js";
+import type { DeskClient, State } from "../../client/src/index.js";
 
 export type Mids = Record<string, number>;
 /** Open quantity per "asset side" key, e.g. "xyz:SP500 short" -> "66.435". */
@@ -47,10 +47,11 @@ export async function fetchMids(): Promise<Mids> {
 }
 
 /** Positions and working-order levels from the desk state (the only non-free call, so callers throttle it). */
-export async function fetchDesk(desk: DeskClient): Promise<{ positions: Positions; levels: Level[] }> {
+export async function fetchDesk(desk: DeskClient): Promise<{ positions: Positions; levels: Level[]; full: State["positions"] }> {
   const s = await desk.state();
   return {
     positions: Object.fromEntries(s.positions.map((p) => [`${p.asset} ${p.positionSide}`, p.quantity])),
+    full: s.positions,
     levels: s.orders.flatMap((o) => [o.price, o.triggerPrice].filter(Boolean).map((px) => ({ asset: o.asset, px: Number(px) }))),
   };
 }

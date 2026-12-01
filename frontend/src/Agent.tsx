@@ -10,6 +10,7 @@ const LABELS: Record<(typeof KEYS)[number], string> = {
   tickSeconds: "Tick every (s)", movePct: "Wake on move (%)", nearPct: "Wake near level (%)", minGapSeconds: "Min gap (s)", pollSeconds: "Poll every (s)", targetLeverage: "Target leverage (x)",
   newsEveryMinutes: "News search every (min)", staleSetupHours: "Stale entry after (h)", maxEntryDistancePct: "Max entry distance (%)",
   dailyBudgetUsd: "Daily LLM budget ($)", maxQuietHours: "Max quiet hours",
+  softPersist: "Soft trigger persists (wakes)", softCooldownMin: "Soft trigger cooldown (min)", maxEscalationsPerHour: "Max escalations per hour",
 };
 const when = (iso: string) => new Date(iso).toLocaleString("en-GB", { hour12: false, month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 
@@ -130,7 +131,7 @@ export function AgentTab({ onUnauthorized, levs }: { onUnauthorized: () => void;
 function Thresholds({ config, levs, save }: { config: AgentConfig; levs: LeverageInfo[]; save: (b: Partial<AgentConfig>) => Promise<boolean> }) {
   const from = (c: AgentConfig) => Object.fromEntries(KEYS.map((k) => [k, String(c[k])])) as Record<(typeof KEYS)[number], string>;
   const [f, setF] = useState(from(config));
-  const picks = (c: AgentConfig) => ({ aggressiveness: c.aggressiveness, deciderModel: c.deciderModel, deciderEffort: c.deciderEffort });
+  const picks = (c: AgentConfig) => ({ aggressiveness: c.aggressiveness, deciderModel: c.deciderModel, deciderEffort: c.deciderEffort, managerModel: c.managerModel });
   const [pick, setPick] = useState(picks(config));
   const [dirty, setDirty] = useState(false);
   useEffect(() => { if (!dirty) { setF(from(config)); setPick(picks(config)); } }, [config, dirty]);
@@ -142,7 +143,7 @@ function Thresholds({ config, levs, save }: { config: AgentConfig; levs: Leverag
   return (
     <form onSubmit={submit} className="p-[var(--panel-pad)] flex flex-col gap-4">
       <div className="field-grid">
-        {([["aggressiveness", "Aggressiveness (bar for trades)", AGGRESSIVENESS], ["deciderModel", "Decider model", DECIDER_MODELS], ["deciderEffort", "Decider effort", DECIDER_EFFORTS]] as const).map(([k, name, opts]) => (
+        {([["aggressiveness", "Aggressiveness (bar for trades)", AGGRESSIVENESS], ["deciderModel", "Decider model (hard triggers)", DECIDER_MODELS], ["managerModel", "Manager model (soft triggers)", DECIDER_MODELS], ["deciderEffort", "Decider effort", DECIDER_EFFORTS]] as const).map(([k, name, opts]) => (
           <label key={k} className="field"><span className="label">{name}</span>
             <select value={pick[k]} onChange={(e) => { setDirty(true); setPick({ ...pick, [k]: e.target.value }); }}>
               {opts.map((o) => <option key={o} value={o}>{o}</option>)}
