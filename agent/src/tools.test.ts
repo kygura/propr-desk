@@ -538,7 +538,7 @@ describe("entry rules: limits at levels, with a real stop and a reason", () => {
     test("allowed with the journaled bias on its side: a marketable limit at the touch, structural guards only, one chase registered, one slot", async () => {
       const store = createChaseStore(null);
       await open(series(), fakeClient(), { bias: "short", chase: store })(chaseShort);
-      expect(chasePrice("short", 7000, 0.05)).toBe(6996.5);
+      expect(chasePrice("short", 7000, 0.05, "xyz:SP500")).toBe(6996.5);
       const placed = sent.find((x) => x.tool === "bracket")!;
       expect(placed.args).toMatchObject({ side: "short", entryPrice: 6996.5, stop: 7437, takeProfit: 6000, upkeep: true });
       expect(store.all()).toMatchObject([{ asset: "xyz:SP500", side: "short", firstPx: 6996.5, px: 6996.5, stop: 7437, leverage: 5, entryId: "o1" }]);

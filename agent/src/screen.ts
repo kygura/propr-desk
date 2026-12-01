@@ -33,7 +33,7 @@ export function levelsNear(s: Book, nearPct: number): { key: string; asset: stri
  * HARD triggers go to the senior decider at once: a position that opened, changed or closed, a manual tick, a narrative flip, a move of 0.8% or more.
  * SOFT ones (a stop or order level near price, a stale entry, a smaller move, the quiet backstop) are debounced by their key and go to the manager.
  */
-export type TriggerKind = "fill-open-close" | "fill-change" | "event" | "session" | "flip" | "manual" | "bigmove" | "first" | "stop" | "level" | "stale" | "move" | "quiet" | "approach" | "upkeep" | "missed";
+export type TriggerKind = "fill-open-close" | "fill-change" | "event" | "session" | "flip" | "manual" | "bigmove" | "first" | "stop" | "level" | "stale" | "move" | "quiet" | "approach" | "upkeep" | "missed" | "chase";
 /** `to: "manager"`: a hard trigger that starts with the manager (which can still hand over) instead of the senior. `asset`: the market it is about (soft triggers of a quiet market are dropped). */
 export interface Trigger { tier: "hard" | "soft"; kind: TriggerKind; key: string; reason: string; asset?: string; to?: "manager" }
 
@@ -54,6 +54,7 @@ export function triggers(i: TriggerIn): Trigger[] {
   const out: Trigger[] = [];
   const wakes = classifyWake(i.wake);
   for (const w of wakes) if (w.kind === "position-open-close" || w.kind === "position-change") out.push({ tier: "hard", kind: w.kind === "position-change" ? "fill-change" : "fill-open-close", key: `fill:${w.text}`, reason: w.text });
+  for (const w of wakes) if (w.kind === "chase") out.push({ tier: "hard", kind: "chase", key: `chase:${w.text}`, reason: w.text }); // a chase ended unfilled: re-chase, re-anchor or stand down
   for (const w of wakes) if (w.kind === "missed") out.push({ tier: "hard", kind: "missed", key: `missed:${w.text}`, reason: w.text }); // the thesis is moving without a resting entry: decide to re-anchor or chase
   for (const w of wakes) if (w.kind === "upkeep") out.push({ tier: "hard", kind: "upkeep", key: `upkeep:${w.text}`, reason: w.text }); // a safety problem the code cannot fix itself
   if (i.mode === "restricted") return out;

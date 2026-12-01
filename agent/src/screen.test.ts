@@ -176,3 +176,9 @@ test("a missed-fill wake is a hard trigger, exempt from the hourly cap", () => {
   expect(triggers({ ...base, wake: w })[0]).toMatchObject({ tier: "hard", kind: "missed" });
   expect(exemptFromCap(triggers({ ...base, wake: w }))).toBe(true);
 });
+
+test("a chase-ended wake is a hard trigger, exempt from the hourly cap", () => {
+  const w = "chase ended (rejected 3 times in a row, last error: bad tick): SP500 short, thesis entry unfilled";
+  expect(triggers({ ...base, wake: w })[0]).toMatchObject({ tier: "hard", kind: "chase" });
+  expect(exemptFromCap(triggers({ ...base, wake: w }))).toBe(true);
+});

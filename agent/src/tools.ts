@@ -265,7 +265,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
         const chase = a.mode === "chase";
         if (chase && (!rules || !chases)) throw new Error("mode chase is not available here");
         if (chase && a.breakeven_at !== undefined) throw new Error("breakeven_at is not available in a chase (the entry order is re-priced): arm set_breakeven once it fills");
-        const px = chase ? chasePrice(a.side, mid(s, a.asset), rules!.cfg().chaseMaxSlipPct ?? 0.05) : (a.entry_price ?? mid(s, a.asset));
+        const px = chase ? chasePrice(a.side, mid(s, a.asset), rules!.cfg().chaseMaxSlipPct ?? 0.05, a.asset) : (a.entry_price ?? mid(s, a.asset));
         const old = a.replaces ? findBrackets(s.orders).filter((b) => b.asset === a.asset && b.side === a.side && (/^all/i.test(a.replaces!) || Math.abs(b.price - Number(a.replaces)) / b.price < 0.001)) : [];
         if (a.replaces && !old.length) throw new Error(`replaces: no resting ${a.side} entry on ${a.asset} matches "${a.replaces}"`);
         const err = bracketError(a.side, px, a.stop, a.take_profit);

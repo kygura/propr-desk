@@ -335,7 +335,7 @@ async function main() {
   ctl = createControl(desk, ENV_DRY, { stateFile: CONFIG_FILE, offline: ONCE, journal, budget: () => ledger.info(ctl.cfg.dailyBudgetUsd), recentEntries: () => ledger.state.entryLog.slice(-5), sessions: () => nextSessions(Date.now(), 4), regime: () => regimeLine(regimeNow()), events: () => ledger.upcoming(5).map((e) => ({ at: new Date(e.t).toISOString().slice(0, 16) + "Z", name: e.name.slice(0, 100), markets: e.markets.slice(0, 100) })) });
   const moveStop = makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS }).find((t) => t.name === "move_stop")!;
   chases = createChaseStore(join(STATE_DIR, "chases.json"));
-  chaser = createChaser({ client: desk, store: chases, cfg: () => ctl.cfg, journal, fail: noteIssue });
+  chaser = createChaser({ client: desk, store: chases, cfg: () => ctl.cfg, journal, fail: noteIssue, escalate: (why) => { upkeepWake ??= why; } });
   upkeep = createUpkeep({ client: desk, moveStop: (a) => moveStop.run(a), dry: ctl.dry, paused: () => ctl.paused, journal, fail: noteIssue, breakeven: breakevens, escalate: (why) => { upkeepWake ??= `upkeep: ${why}`; } });
   setNotifyDry(() => ctl.dry());
   console.log(`config source: ${await ctl.start()}`); // desk down: saved config, else paused
