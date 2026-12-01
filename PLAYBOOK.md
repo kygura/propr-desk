@@ -1,6 +1,6 @@
 # Propr competition playbook (ends ~2026-12-07)
 
-Account: urn:prp-account:KAdpEvoq2pka ($50K start). Ranking = realized P&L. Helper: `python3 propr.py` (status), `propr.bracket(...)`.
+Account: urn:prp-account:KAdpEvoq2pka ($50K start). Ranking = realized P&L. Tools: get_state, get_candles, open_bracket, reduce_position, move_stop, close_position, cancel_order, write_journal.
 
 ## Thesis
 Bearish swing. Nov 12-20 selloff (SP500 7650->6888, NDX 28586->24926); current bounce is a retracement into

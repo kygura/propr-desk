@@ -1,0 +1,210 @@
+import { appendFileSync } from "node:fs";
+import { z } from "zod";
+import { bracketError, qtyError, triggerError } from "../../backend/src/schema.js";
+import type { DeskClient, MutationResult, State } from "../../client/src/index.js";
+
+export const ASSETS = ["xyz:SP500", "xyz:XYZ100"] as const;
+export const MAX_MARGIN_FRAC = 0.8; // total initial margin incl. the new order must stay under this share of balance
+export const MAX_ENTRY_NOTIONAL = 600_000; // per new entry
+/** The deployed API exposes no margin config; these are the leverages the playbook uses (override with LEVERAGE_SP500 / LEVERAGE_XYZ100). */
+const leverage = (asset: string) => Number(process.env[`LEVERAGE_${asset.split(":")[1]}`]) || (asset === "xyz:SP500" ? 40 : 25);
+
+export interface Ctx {
+  client: DeskClient;
+  dry: boolean;
+  journal: (line: string) => void;
+}
+
+export interface ToolSpec {
+  name: string;
+  description: string;
+  inputSchema: z.ZodObject<any>;
+  run: (input: any) => Promise<string>;
+}
+
+export function journalTo(file: string, dry: boolean) {
+  return (line: string) => {
+    const ts = new Date().toISOString().slice(0, 16).replace("T", " ");
+    appendFileSync(file, `- ${ts}Z [agent${dry ? " DRY" : ""}]: ${line}\n`);
+  };
+}
+
+function guardAsset(asset: string): void {
+  if (!(ASSETS as readonly string[]).includes(asset)) throw new Error(`asset must be one of ${ASSETS.join(", ")}`);
+}
+
+const asset = z.enum(ASSETS).describe("xyz:SP500 or xyz:XYZ100");
+const side = z.enum(["long", "short"]);
+const reason = z.string().min(1).max(400).describe("one line explaining why, written to the journal and the order notification");
+const price = (what: string) => z.number().positive().describe(what);
+
+const fmt = (s: State) => {
+  const a = s.account;
+  return [
+    `balance=${a.balance} upnl=${a.totalUnrealizedPnl} avail=${a.availableBalance} margin_used=${a.totalInitialMargin} mids=${JSON.stringify(s.mids)}`,
+    ...s.positions.map((p) => `POS ${p.asset} ${p.positionSide} qty=${p.quantity} entry=${p.entryPrice} liq=${p.liquidationPrice ?? "-"} upnl=${p.unrealizedPnl} id=${p.positionId}`),
+    ...s.orders.map((o) => `ORD ${o.asset} ${o.type} ${o.side}/${o.positionSide} ${o.status} qty=${o.quantity} px=${o.price ?? "-"} trig=${o.triggerPrice ?? "-"} id=${o.orderId}`),
+  ].join("\n");
+};
+
+const mid = (s: State, a: string): number => {
+  const m = s.mids[a];
+  if (!Number.isFinite(m)) throw new Error("no live mid price available");
+  return m!;
+};
+
+const summary = (r: MutationResult) =>
+  JSON.stringify({ ok: r.ok, orderIds: r.orderIds, cancelled: r.cancelled, failed: r.failed, warning: r.warning });
+
+export function makeTools({ client, dry, journal }: Ctx): ToolSpec[] {
+  /** Every mutating tool funnels through here: DRY_RUN logs the intent and never touches the API. */
+  async function mutate(desc: string, send: () => Promise<MutationResult>): Promise<string> {
+    if (dry) {
+      journal(`DRY would: ${desc}`);
+      return `DRY_RUN: not sent. ${desc}`;
+    }
+    const r = await send();
+    journal(desc);
+    return summary(r);
+  }
+
+  return [
+    {
+      name: "get_state",
+      description: "Account balance, margin, live mid prices, open positions (with positionId) and working orders (with orderId).",
+      inputSchema: z.object({}),
+      run: async () => fmt(await client.state()),
+    },
+    {
+      name: "get_candles",
+      description: "OHLC candles from Hyperliquid, oldest first, as 'MM-DD HH:MM o h l c' lines (UTC, last 300).",
+      inputSchema: z.object({
+        asset,
+        interval: z.enum(["5m", "15m", "1h", "4h", "1d"]).default("1h"),
+        hours: z.number().int().min(1).max(2160).default(48).describe("lookback window in hours"),
+      }),
+      run: async ({ asset, interval = "1h", hours = 48 }) => {
+        guardAsset(asset);
+        const now = Date.now();
+        const res = await fetch("https://api.hyperliquid.xyz/info", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ type: "candleSnapshot", req: { coin: asset, interval, startTime: now - Math.min(hours, 2160) * 3_600_000, endTime: now } }),
+          signal: AbortSignal.timeout(20_000),
+        });
+        if (!res.ok) throw new Error(`Hyperliquid candles ${res.status}`);
+        const rows = (await res.json()) as { t: number; o: string; h: string; l: string; c: string }[];
+        return rows.slice(-300).map((k) => `${new Date(k.t).toISOString().slice(5, 16).replace("T", " ")} ${k.o} ${k.h} ${k.l} ${k.c}`).join("\n");
+      },
+    },
+    {
+      name: "open_bracket",
+      description: "Open a NEW position with attached stop-loss and take-profit (all three orders in one group). SP500 quantity allows 3 decimals, XYZ100 4.",
+      inputSchema: z.object({
+        asset, side,
+        quantity: price("contracts (index units)"),
+        stop: price("stop-loss trigger; must be on the losing side of entry"),
+        take_profit: price("take-profit trigger; must be on the winning side of entry"),
+        entry_price: z.number().positive().optional().describe("limit price; omit for a market order"),
+        reason,
+      }),
+      run: async (a: { asset: string; side: "long" | "short"; quantity: number; stop: number; take_profit: number; entry_price?: number; reason: string }) => {
+        guardAsset(a.asset);
+        const bad = qtyError(a.asset as (typeof ASSETS)[number], a.quantity);
+        if (bad) throw new Error(bad);
+        const s = await client.state();
+        const px = a.entry_price ?? mid(s, a.asset);
+        const err = bracketError(a.side, px, a.stop, a.take_profit);
+        if (err) throw new Error(err);
+        const notional = a.quantity * px;
+        if (notional > MAX_ENTRY_NOTIONAL) throw new Error(`notional ${Math.round(notional)} exceeds cap ${MAX_ENTRY_NOTIONAL}`);
+        const lev = leverage(a.asset);
+        const margin = Number(s.account.totalInitialMargin) + notional / lev;
+        if (margin > MAX_MARGIN_FRAC * Number(s.account.balance)) {
+          throw new Error(`margin would be ${Math.round(margin)}, over ${MAX_MARGIN_FRAC * 100}% of balance (assuming ${lev}x leverage)`);
+        }
+        return mutate(
+          `OPEN ${a.side} ${a.asset} qty=${a.quantity} entry=${a.entry_price ?? "MKT"} SL=${a.stop} TP=${a.take_profit} | ${a.reason}`,
+          () => client.bracket({ asset: a.asset as (typeof ASSETS)[number], side: a.side, quantity: a.quantity, stop: a.stop, takeProfit: a.take_profit, entryPrice: a.entry_price, note: a.reason }),
+        );
+      },
+    },
+    {
+      name: "reduce_position",
+      description: "Reduce-only order on an EXISTING position: close/partial now (market), or a new stop / take-profit leg. To MOVE a stop prefer move_stop.",
+      inputSchema: z.object({
+        position_id: z.string().describe("positionId from get_state"),
+        asset, position_side: side,
+        quantity: price("contracts to close (<= position size)"),
+        order_type: z.enum(["market", "stop_market", "take_profit_market"]),
+        trigger_price: z.number().positive().optional().describe("required for stop_market / take_profit_market"),
+        reason,
+      }),
+      run: async (a: { position_id: string; asset: string; position_side: "long" | "short"; quantity: number; order_type: "market" | "stop_market" | "take_profit_market"; trigger_price?: number; reason: string }) => {
+        guardAsset(a.asset);
+        const bad = qtyError(a.asset as (typeof ASSETS)[number], a.quantity);
+        if (bad) throw new Error(bad);
+        if (a.order_type !== "market") {
+          if (!a.trigger_price) throw new Error("trigger_price required");
+          const err = triggerError(a.position_side, a.order_type, a.trigger_price, mid(await client.state(), a.asset));
+          if (err) throw new Error(err);
+        }
+        return mutate(
+          `REDUCE ${a.order_type} ${a.asset} ${a.position_side} qty=${a.quantity} trig=${a.trigger_price ?? "-"} | ${a.reason}`,
+          () => client.reduce({ positionId: a.position_id, asset: a.asset as (typeof ASSETS)[number], positionSide: a.position_side, quantity: a.quantity, type: a.order_type, triggerPrice: a.trigger_price, note: a.reason }),
+        );
+      },
+    },
+    {
+      name: "move_stop",
+      description: "Move the stop of an existing position: places the new stop, confirms it is working, then cancels the old stops for that asset and side.",
+      inputSchema: z.object({
+        position_id: z.string(), asset, position_side: side,
+        quantity: price("the position size the stop protects"),
+        trigger_price: price("new stop trigger; below the mid for longs, above for shorts"),
+        reason,
+      }),
+      run: async (a: { position_id: string; asset: string; position_side: "long" | "short"; quantity: number; trigger_price: number; reason: string }) => {
+        guardAsset(a.asset);
+        const bad = qtyError(a.asset as (typeof ASSETS)[number], a.quantity);
+        if (bad) throw new Error(bad);
+        const err = triggerError(a.position_side, "stop_market", a.trigger_price, mid(await client.state(), a.asset));
+        if (err) throw new Error(err);
+        return mutate(
+          `MOVE STOP ${a.asset} ${a.position_side} to ${a.trigger_price} | ${a.reason}`,
+          () => client.moveStop({ positionId: a.position_id, asset: a.asset as (typeof ASSETS)[number], positionSide: a.position_side, quantity: a.quantity, triggerPrice: a.trigger_price, note: a.reason }),
+        );
+      },
+    },
+    {
+      name: "close_position",
+      description: "Market-close a whole position; once filled, its leftover stop / take-profit orders are cancelled.",
+      inputSchema: z.object({ position_id: z.string(), asset, position_side: side, quantity: price("the full position size"), reason }),
+      run: async (a: { position_id: string; asset: string; position_side: "long" | "short"; quantity: number; reason: string }) => {
+        guardAsset(a.asset);
+        const bad = qtyError(a.asset as (typeof ASSETS)[number], a.quantity);
+        if (bad) throw new Error(bad);
+        return mutate(
+          `CLOSE ${a.asset} ${a.position_side} qty=${a.quantity} | ${a.reason}`,
+          () => client.close({ positionId: a.position_id, asset: a.asset as (typeof ASSETS)[number], positionSide: a.position_side, quantity: a.quantity, note: a.reason }),
+        );
+      },
+    },
+    {
+      name: "cancel_order",
+      description: "Cancel a working order (e.g. a stale entry). To replace a stop use move_stop.",
+      inputSchema: z.object({ order_id: z.string().describe("orderId from get_state"), reason }),
+      run: async (a: { order_id: string; reason: string }) =>
+        mutate(`CANCEL ${a.order_id} | ${a.reason}`, () => client.cancel({ orderId: a.order_id, note: a.reason })),
+    },
+    {
+      name: "write_journal",
+      description: "Append your one-line tick summary (thesis status, what you did or why you held) to the journal.",
+      inputSchema: z.object({ note: z.string().min(1).max(1000) }),
+      run: async ({ note }: { note: string }) => {
+        journal(note);
+        return "ok";
+      },
+    },
+  ];
+}
