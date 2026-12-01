@@ -1,4 +1,4 @@
-import { appendFileSync } from "node:fs";
+import { appendFileSync, writeFileSync } from "node:fs";
 import { z } from "zod";
 import { bracketError, qtyError, triggerError } from "../../backend/src/schema.js";
 import type { DeskClient, MutationResult, State } from "../../client/src/index.js";
@@ -13,6 +13,7 @@ export interface Ctx {
   client: DeskClient;
   dry: boolean;
   journal: (line: string) => void;
+  thesisFile: string;
 }
 
 export interface ToolSpec {
@@ -56,7 +57,7 @@ const mid = (s: State, a: string): number => {
 const summary = (r: MutationResult) =>
   JSON.stringify({ ok: r.ok, orderIds: r.orderIds, cancelled: r.cancelled, failed: r.failed, warning: r.warning });
 
-export function makeTools({ client, dry, journal }: Ctx): ToolSpec[] {
+export function makeTools({ client, dry, journal, thesisFile }: Ctx): ToolSpec[] {
   /** Every mutating tool funnels through here: DRY_RUN logs the intent and never touches the API. */
   async function mutate(desc: string, send: () => Promise<MutationResult>): Promise<string> {
     if (dry) {
@@ -196,6 +197,16 @@ export function makeTools({ client, dry, journal }: Ctx): ToolSpec[] {
       inputSchema: z.object({ order_id: z.string().describe("orderId from get_state"), reason }),
       run: async (a: { order_id: string; reason: string }) =>
         mutate(`CANCEL ${a.order_id} | ${a.reason}`, () => client.cancel({ orderId: a.order_id, note: a.reason })),
+    },
+    {
+      name: "update_thesis",
+      description: "Overwrite THESIS.md (your living bias + levels, under ~60 lines) when tape or news invalidates or sharpens it. Send the FULL new markdown, not a diff.",
+      inputSchema: z.object({ thesis_markdown: z.string().min(1).max(8000), reason }),
+      run: async ({ thesis_markdown, reason }: { thesis_markdown: string; reason: string }) => {
+        writeFileSync(thesisFile, thesis_markdown.trimEnd() + "\n"); // local file, not an order: allowed under DRY_RUN
+        journal(`THESIS UPDATE: ${reason}`);
+        return "ok";
+      },
     },
     {
       name: "write_journal",

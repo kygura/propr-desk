@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createClient, type DeskClient, type State } from "../../client/src/index";
 import { makeTools, MAX_ENTRY_NOTIONAL } from "./tools";
 
@@ -6,6 +9,7 @@ const realFetch = globalThis.fetch;
 let fetched: string[]; // every URL anything tried to fetch
 let journal: string[];
 let sent: { tool: string; args: any }[]; // what reached the (fake) desk client
+const thesisFile = join(mkdtempSync(join(tmpdir(), "thesis-")), "THESIS.md");
 
 const state = (over: Partial<State["account"]> = {}): State => ({
   account: { balance: "50000", totalUnrealizedPnl: "0", availableBalance: "40000", totalInitialMargin: "10000", ...over },
@@ -20,7 +24,7 @@ function fakeClient(s: State = state()): DeskClient {
 }
 
 const tool = (client: DeskClient, dry: boolean, name: string) => {
-  const t = makeTools({ client, dry, journal: (l) => journal.push(l) }).find((x) => x.name === name)!;
+  const t = makeTools({ client, dry, journal: (l) => journal.push(l), thesisFile }).find((x) => x.name === name)!;
   return (input: object) => t.run(input);
 };
 const bracket = { asset: "xyz:SP500", side: "long", quantity: 1, stop: 6900, take_profit: 7200, reason: "t" };
@@ -113,5 +117,21 @@ describe("DRY_RUN", () => {
   test("write_journal still writes", async () => {
     expect(await tool(fakeClient(), true, "write_journal")({ note: "hold" })).toBe("ok");
     expect(journal).toEqual(["hold"]);
+  });
+});
+
+describe("update_thesis", () => {
+  const run = (dry: boolean) => tool(fakeClient(), dry, "update_thesis")({ thesis_markdown: "## Thesis\nBullish now\n", reason: "CPI hot" });
+  test("overwrites the file and journals the reason", async () => {
+    expect(await run(false)).toBe("ok");
+    expect(readFileSync(thesisFile, "utf8")).toBe("## Thesis\nBullish now\n");
+    expect(journal).toEqual(["THESIS UPDATE: CPI hot"]);
+    expect(sent).toEqual([]);
+  });
+  test("under DRY_RUN it writes the local file but sends nothing to the desk", async () => {
+    await run(true);
+    expect(existsSync(thesisFile)).toBe(true);
+    expect(sent).toEqual([]);
+    expect(fetched).toEqual([]);
   });
 });
