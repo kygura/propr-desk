@@ -8,6 +8,7 @@ import { MAX_ENTRY_NOTIONAL, MAX_MARGIN_FRAC } from "./constants.js";
 
 const MIN = 60_000;
 export const LEV_REFRESH_MS = 10 * MIN;
+export const NOSTOP_CONFIRM_MS = 30_000;
 
 type Side = "long" | "short";
 type Book = Pick<State, "positions" | "orders">;
@@ -119,7 +120,48 @@ export interface ReleverDeps {
 /** `notPlaced`: the brackets that were cancelled and are NOT back on the book (the ones to hand over, and only those). `emergency`: what was done or could not be done about a position left without a stop. */
 export type ReleverResult = { status: "ok" } | { status: "refused"; why: string } | { status: "aborted" | "failed"; why: string; notPlaced: Bracket[]; emergency: string[] };
 /** The one-line hand-over for a failed or aborted relever: what happened, and exactly what to re-place. */
-export const releverHandover = (r: Extract<ReleverResult, { notPlaced: Bracket[] }>, to: number) => `${r.why}${r.emergency.length ? ` (${r.emergency.join("; ")})` : ""}; NOT re-placed, re-place if still wanted at <= ${to}x: ${bracketsText(r.notPlaced)}`;
+export const releverHandover = (r: Extract<ReleverResult, { notPlaced: Bracket[] }>, to: number) => `${r.why}${r.emergency.length ? ` (${r.emergency.join("; ")})` : ""}; ${r.notPlaced.length ? `NOT re-placed, re-place if still wanted at <= ${to}x: ${bracketsText(r.notPlaced)}` : "nothing else to re-place (what is gone filled or rests)"}`;
+
+/** The bracket whose stop an unprotected position should get: the same side, the entry price nearest the position's own, then the tightest stop. */
+export function pickBracket(brackets: Bracket[], side: Side, entryPrice: number): Bracket | undefined {
+  return brackets.filter((b) => b.side === side).sort((a, b) => Math.abs(a.price - entryPrice) - Math.abs(b.price - entryPrice) || (side === "long" ? b.stop - a.stop : a.stop - b.stop))[0];
+}
+
+/**
+ * After a relever went wrong (an entry filled, or a step failed): look at the account as it is NOW. A position without a stop gets an emergency stop at the stop of the bracket it
+ * came from; if the price has already crossed that stop, the position is closed at market instead (reduce-only). Brackets that are resting or filled are not "not placed".
+ */
+async function afterTrouble(d: ReleverDeps, fix: EntryFix, placed: Set<string>, note: string): Promise<{ notPlaced: Bracket[]; emergency: string[] }> {
+  const label = labelOf(fix.asset), id = fix.asset as keyof typeof ASSETS;
+  try {
+    const cur = await d.client.state(), emergency: string[] = [];
+    const resting = new Set(cur.orders.map((o) => o.orderId)), mine = cur.positions.filter((x) => x.asset === fix.asset);
+    for (const p of mine) {
+      if (cur.orders.some((o) => o.asset === fix.asset && o.reduceOnly === true && /stop/.test(o.type) && o.side === (p.positionSide === "long" ? "sell" : "buy"))) continue;
+      const b = pickBracket(fix.brackets, p.positionSide, Number(p.entryPrice)), qty = Number(p.quantity), mid = cur.mids[fix.asset];
+      if (!b) { emergency.push(`the ${p.positionSide} position ${p.quantity} has NO stop and no bracket stop to copy`); continue; }
+      try {
+        if (mid !== undefined && triggerError(p.positionSide, "stop_market", b.stop, mid)) { // the price is already past the stop: it would trigger at once, so close
+          await d.client.reduce({ positionId: p.positionId, asset: id, positionSide: p.positionSide, quantity: qty, type: "market", note });
+          emergency.push(`price ${mid} was already past the stop ${b.stop}: the ${p.positionSide} position ${p.quantity} was CLOSED at market`);
+        } else {
+          await d.client.reduce({ positionId: p.positionId, asset: id, positionSide: p.positionSide, quantity: qty, type: "stop_market", triggerPrice: b.stop, note });
+          emergency.push(`emergency stop ${b.stop} placed for the ${p.positionSide} position ${p.quantity}`);
+        }
+      } catch (e) {
+        emergency.push(`the ${p.positionSide} position ${p.quantity} has NO stop and the emergency stop at ${b.stop} failed: ${(e as Error).message}`);
+      }
+    }
+    const filled = new Set<string>(); // a position means one of that side's entries filled: the one nearest its entry price
+    for (const p of mine) {
+      const c = fix.brackets.filter((b) => b.side === p.positionSide && !resting.has(b.entryId) && !placed.has(b.entryId)).sort((a, b) => Math.abs(a.price - Number(p.entryPrice)) - Math.abs(b.price - Number(p.entryPrice)))[0];
+      if (c) filled.add(c.entryId);
+    }
+    return { notPlaced: fix.brackets.filter((b) => !placed.has(b.entryId) && !resting.has(b.entryId) && !filled.has(b.entryId)), emergency };
+  } catch (e) {
+    return { notPlaced: fix.brackets.filter((b) => !placed.has(b.entryId)), emergency: [`could not re-read ${label} to check its positions for a stop: ${(e as Error).message}`] };
+  }
+}
 
 /**
  * Change an asset's leverage under its resting entry brackets, as one code-driven sequence (Propr refuses the change while any order rests on the asset, and cancelling an
@@ -151,22 +193,11 @@ export async function releverBrackets(d: ReleverDeps, fix: EntryFix, st: State, 
     const mid = await d.client.state();
     if (mid.positions.some((p) => p.asset === fix.asset) || mid.orders.some((o) => o.asset === fix.asset && o.status === "partially_filled")) {
       const why = `${who.toLowerCase()} on ${label} aborted: an entry filled (partly) meanwhile`;
-      // Propr drops a bracket's legs with its entry, so the position may now have NO stop: look, and put one back at the bracket's own stop.
-      const emergency: string[] = [];
-      for (const p of mid.positions.filter((x) => x.asset === fix.asset)) {
-        if (mid.orders.some((o) => o.asset === fix.asset && o.reduceOnly === true && /stop/.test(o.type) && o.side === (p.positionSide === "long" ? "sell" : "buy"))) continue;
-        const b = fix.brackets.find((x) => x.side === p.positionSide);
-        if (!b) { emergency.push(`the ${p.positionSide} position ${p.quantity} has NO stop and no bracket stop to copy`); continue; }
-        try {
-          await d.client.reduce({ positionId: p.positionId, asset: id, positionSide: p.positionSide, quantity: Number(p.quantity), type: "stop_market", triggerPrice: b.stop, note });
-          emergency.push(`emergency stop ${b.stop} placed for the ${p.positionSide} position ${p.quantity}`);
-        } catch (e) {
-          emergency.push(`the ${p.positionSide} position ${p.quantity} has NO stop and the emergency stop at ${b.stop} failed: ${(e as Error).message}`);
-        }
-      }
-      d.journal(`${who} ABORTED ${label}: partial fill, leverage unchanged. Cancelled and NOT re-placed: ${bracketsText(fix.brackets)}. ${emergency.length ? emergency.join("; ") : "The position still has its stop."}`);
+      // Propr drops a bracket's legs with its entry, so the position may now have NO stop: look, and put one back.
+      const { notPlaced, emergency } = await afterTrouble(d, fix, placed, note);
+      d.journal(`${who} ABORTED ${label}: partial fill, leverage unchanged. Cancelled and NOT re-placed: ${notPlaced.length ? bracketsText(notPlaced) : "none (it filled)"}. ${emergency.length ? emergency.join("; ") : "The position still has its stop."}`);
       d.fail(why.slice(0, 100));
-      return { status: "aborted", why, notPlaced: fix.brackets, emergency };
+      return { status: "aborted", why, notPlaced, emergency };
     }
     // 2. nothing filled: the legs that are still there, then the leverage, read back
     for (const b of fix.brackets) for (const leg of b.legIds) await cancelQuiet(d.client, leg, note);
@@ -194,10 +225,10 @@ export async function releverBrackets(d: ReleverDeps, fix: EntryFix, st: State, 
     return { status: "ok" };
   } catch (e) {
     const why = `${who.toLowerCase()} on ${label} failed: ${(e as Error).message}`;
-    const notPlaced = fix.brackets.filter((b) => !placed.has(b.entryId));
-    d.journal(`${who} FAILED: ${why}. Cancelled and NOT re-placed (flat is the safe state): ${bracketsText(notPlaced)}.`);
+    const { notPlaced, emergency } = await afterTrouble(d, fix, placed, note);
+    d.journal(`${who} FAILED: ${why}. Cancelled and NOT re-placed: ${bracketsText(notPlaced)}.${emergency.length ? ` ${emergency.join("; ")}.` : ""}`);
     d.fail(why.slice(0, 100));
-    return { status: "failed", why, notPlaced, emergency: [] };
+    return { status: "failed", why, notPlaced, emergency };
   }
 }
 
@@ -244,7 +275,7 @@ export function createUpkeep(d: UpkeepDeps) {
     return r.status === "ok";
   }
 
-  const noStop = new Set<string>(); // positions seen without a stop
+  const noStop = new Map<string, number>(); // position id -> when it was first seen without a stop
   const escalated = new Set<string>(); // positions whose stop could not be tightened: the decider was woken once
   async function fixStop(fix: StopFix, mid: number | undefined): Promise<boolean> {
     const p = fix.position, label = labelOf(p.asset);
@@ -281,6 +312,7 @@ export function createUpkeep(d: UpkeepDeps) {
       if (now() - levAt > LEV_REFRESH_MS) { levs = okLevs(await d.client.leverage()); levAt = now(); }
     } catch { /* the leverage is only needed for the buffer checks: a position without a stop is found without it */ }
     const first = planUpkeep(cached, levs);
+    for (const id of [...noStop.keys()]) if (!first.unprotected.some((p) => p.positionId === id)) { noStop.delete(id); until.delete(`nostop:${id}`); } // protected again (or gone)
     if (!first.entries.length && !first.stops.length && !first.unprotected.length && !first.skips.length) return 0;
     if (![...first.unprotected.map((p) => `nostop:${p.positionId}`), ...first.entries.map((e) => `entry:${e.asset}`), ...first.stops.map((s) => `stop:${s.position.positionId}`), ...first.skips.map((s) => s.key)].some(due)) return 0;
     let fresh: State;
@@ -288,16 +320,16 @@ export function createUpkeep(d: UpkeepDeps) {
     try { levs = okLevs(await d.client.leverage()); levAt = now(); } catch { /* keep the last levels */ }
     const plan = planUpkeep(fresh, levs);
     let done = 0;
-    for (const id of [...noStop]) if (!plan.unprotected.some((p) => p.positionId === id)) noStop.delete(id); // protected again (or gone)
-    for (const p of plan.unprotected) { // a position with no stop is a decider matter, at once (and again after 30 minutes if it stays so)
-      const k = `nostop:${p.positionId}`;
-      if (!due(k)) continue;
+    for (const id of [...noStop.keys()]) if (!plan.unprotected.some((p) => p.positionId === id)) { noStop.delete(id); until.delete(`nostop:${id}`); } // protected again (or gone): losing it again wakes again
+    for (const p of plan.unprotected) { // a position with no stop is a decider matter: seen on two polls at least NOSTOP_CONFIRM_MS apart (Propr may attach the legs a moment after a fill), then woken, again after 30 minutes if it stays so
+      const k = `nostop:${p.positionId}`, first = noStop.get(p.positionId);
+      if (first === undefined) { noStop.set(p.positionId, now()); continue; }
+      if (now() - first < NOSTOP_CONFIRM_MS || !due(k)) continue;
       until.set(k, now() + 30 * MIN);
       const why = `${labelOf(p.asset)} ${p.positionSide} position ${p.quantity} has NO stop order: place one now (move_stop / reduce_position stop_market)`;
-      d.journal(`UPKEEP ${why}: waking the decider`);
+      d.journal(`UPKEEP ${why}: waking the decider; the pass itself takes no action${d.paused() ? " (paused)" : d.dry() ? " (dry run)" : ""}`);
       d.fail(why.slice(0, 100));
       d.escalate?.(why);
-      noStop.add(p.positionId);
     }
     for (const s of plan.skips) if (due(s.key)) { d.journal(s.text); hold(s.key); }
     let st = fresh;

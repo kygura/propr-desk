@@ -166,8 +166,9 @@ describe("the agent chooses each trade's leverage", () => {
   });
   test("a fill while cancelling aborts: leverage untouched, the legs Propr dropped are replaced by an emergency stop, and the cancelled brackets are named", async () => {
     const w = world({ orders: shortBracket(), fillOnCancel: true });
-    await expect(setLev(w)({ asset: "xyz:SP500", leverage: 30, reason: "t" })).rejects.toThrow("NOT re-placed, re-place if still wanted at <= 30x: short 66.435 @ 7424.9 SL 7506.5 TP 6900");
+    await expect(setLev(w)({ asset: "xyz:SP500", leverage: 30, reason: "t" })).rejects.toThrow("nothing else to re-place (what is gone filled or rests)"); // the only bracket filled: not "not placed"
     expect(sent.map((x) => x.tool)).toEqual(["cancel", "reduce"]); // no leverage change, no legs cancelled
+    expect(journal.some((l) => l.startsWith("RELEVER ABORTED") && l.includes("NOT re-placed: none (it filled)"))).toBe(true);
     expect(sent[1]!.args).toMatchObject({ positionId: "p9", asset: "xyz:SP500", positionSide: "short", quantity: 5, type: "stop_market", triggerPrice: 7506.5 });
     expect(journal.some((l) => l.startsWith("RELEVER ABORTED") && l.includes("emergency stop 7506.5 placed"))).toBe(true);
   });
