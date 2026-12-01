@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentConfig } from "../../client/src/index.js";
 import { DEFAULT_CONFIG } from "../../backend/src/schema.js";
-import { BEAT_MS, createControl, envConfig, estimateCost, host } from "./control.js";
+import { BEAT_MS, createControl, envConfig, host } from "./control.js";
 
 // A fake desk: replies with `config` or throws while `down`; records every heartbeat body.
 let config: AgentConfig, down: boolean, conflict: boolean, sent: any[], lines: string[];
@@ -119,15 +119,6 @@ test("heartbeat carries host (AGENT_HOST wins) and version", async () => {
   expect(sent[0]).toMatchObject({ host: "fly-1", version: expect.any(String) });
   delete process.env.AGENT_HOST;
   expect(host()).toBeTruthy();
-});
-
-test("cost estimate: $4/M in, $20/M out, $0.20/M cache read, $5/M cache write, $0.01 per search", () => {
-  expect(estimateCost({ in: 1e6, out: 0, cacheRead: 0 }, 0)).toBeCloseTo(4);
-  expect(estimateCost({ in: 0, out: 1e6, cacheRead: 0 }, 0)).toBeCloseTo(20);
-  expect(estimateCost({ in: 0, out: 0, cacheRead: 1e6 }, 0)).toBeCloseTo(0.2);
-  expect(estimateCost({ in: 0, out: 0, cacheRead: 0, cacheWrite: 1e6 }, 0)).toBeCloseTo(5);
-  expect(estimateCost({ in: 1e6, out: 1e6, cacheRead: 1e6, cacheWrite: 1e6 }, 10)).toBeCloseTo(29.3);
-  expect(estimateCost({ in: 12_000, out: 3_000, cacheRead: 40_000 }, 2)).toBeCloseTo(0.048 + 0.06 + 0.008 + 0.02);
 });
 
 test("start: the desk answers on a later try", async () => {
@@ -245,14 +236,24 @@ test("an unwritable journal cannot break the agent", async () => {
 });
 
 test("a desk from before the newer settings existed still configures the agent (defaults)", async () => {
-  const { targetLeverage: _, newsEveryMinutes: _n, staleSetupHours: _s, maxEntryDistancePct: _d, aggressiveness: _a, ...old } = { ...DEFAULT_CONFIG, movePct: 1 };
+  const { targetLeverage: _, newsEveryMinutes: _n, staleSetupHours: _s, maxEntryDistancePct: _d, aggressiveness: _a, dailyBudgetUsd: _b, maxQuietHours: _q, deciderModel: _m, deciderEffort: _e, ...old } = { ...DEFAULT_CONFIG, movePct: 1 };
   config = old as AgentConfig;
   const ctl = createControl(desk, false, opts());
   await ctl.start();
   expect(ctl.cfg.movePct).toBe(1);
   expect(ctl.cfg.targetLeverage).toBe(DEFAULT_CONFIG.targetLeverage);
-  expect(ctl.cfg).toMatchObject({ aggressiveness: "high", newsEveryMinutes: 60, staleSetupHours: 12, maxEntryDistancePct: 0.6 });
+  expect(ctl.cfg).toMatchObject({ aggressiveness: "high", newsEveryMinutes: 180, staleSetupHours: 12, maxEntryDistancePct: 0.6, dailyBudgetUsd: 10, maxQuietHours: 6, deciderModel: "claude-opus-5-5", deciderEffort: "medium" });
   config = { ...DEFAULT_CONFIG, targetLeverage: 12 };
   await ctl.beat({}, true);
   expect(ctl.cfg.targetLeverage).toBe(12);
+});
+
+test("every heartbeat carries today's LLM budget, read fresh at send time", async () => {
+  let spent = 1;
+  const c = createControl(desk, false, opts({ budget: () => ({ day: "2026-12-02", spentUsd: spent, capUsd: 10, mode: "ok" as const, screens: 3, escalations: 1 }) }));
+  await c.beat({}, true);
+  spent = 8.5;
+  await c.beat({ wake: "scheduled" }, true);
+  expect(sent.map((b) => b.budget.spentUsd)).toEqual([1, 8.5]);
+  expect(sent[1].budget).toMatchObject({ screens: 3, escalations: 1 });
 });

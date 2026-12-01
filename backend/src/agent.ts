@@ -88,7 +88,7 @@ agentRoutes.post("/heartbeat", async (c) => {
   if (Buffer.byteLength(raw) > MAX_HEARTBEAT_BYTES) return c.json({ error: `Heartbeat larger than ${MAX_HEARTBEAT_BYTES} bytes` }, 413);
   let json: unknown;
   try { json = JSON.parse(raw); } catch { return c.json({ error: "body: invalid JSON" }, 400); }
-  const { thesis, journalTail, version, wake, ...rest } = heartbeatSchema.parse(json);
+  const { thesis, journalTail, version, wake, budget, ...rest } = heartbeatSchema.parse(json);
 
   const [config, prev] = await Promise.all([readConfig(), load(LIVE, liveSchema)]);
   const now = new Date().toISOString();
@@ -105,6 +105,6 @@ agentRoutes.post("/heartbeat", async (c) => {
       await store.write(STATUS, { lastTick: tick, thesis: thesis ?? last?.thesis, journalTail: journalTail ?? last?.journalTail });
     }
   }
-  await store.write(LIVE, { receivedAt: now, at: rest.at, host: rest.host, version, ...(conflict && { conflict }) });
+  await store.write(LIVE, { receivedAt: now, at: rest.at, host: rest.host, version, ...(conflict && { conflict }), ...(budget && { budget }) });
   return c.json({ config, conflict: !!conflict });
 });

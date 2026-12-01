@@ -35,6 +35,18 @@ const call = (method: string, path: string, cookie: string | null, body?: unknow
 const beat = (o: object = {}) => ({ at: new Date().toISOString(), host: "test-host", version: "1", ...o });
 const tickBeat = (n: number, o: object = {}) => beat({ at: new Date(Date.UTC(2026, 11, 2, 0, 0, n)).toISOString(), wake: `wake-${n}`, decision: `d${n}`, ...o });
 
+describe("heartbeat budget", () => {
+  test("the agent's LLM spend is stored with the live status and shown in GET /agent", async () => {
+    const c = await login();
+    const budget = { day: "2026-12-02", spentUsd: 8.25, capUsd: 10, mode: "restricted", screens: 40, escalations: 5 };
+    expect((await call("POST", "/agent/heartbeat", c, beat({ budget }))).status).toBe(200);
+    expect((await (await call("GET", "/agent", c)).json()).status.budget).toEqual(budget);
+    expect((await call("POST", "/agent/heartbeat", c, beat({ budget: { ...budget, mode: "burning" } }))).status).toBe(400);
+    expect((await call("POST", "/agent/heartbeat", c, tickBeat(1, { budget }))).status).toBe(200); // a tick report may carry it too, but ticks do not store it
+    expect((await (await call("GET", "/agent", c)).json()).ticks[0]).not.toHaveProperty("budget");
+  });
+});
+
 describe("auth", () => {
   test("every agent route needs a session", async () => {
     for (const [m, p, b] of [["GET", "/agent"], ["PUT", "/agent/config", { paused: true }], ["POST", "/agent/tick-now", {}], ["POST", "/agent/heartbeat", beat()]] as const) {
@@ -89,7 +101,7 @@ describe("PUT /api/agent/config", () => {
 
   test("new settings: defaults, aggressiveness enum, and no coupling to the tick interval", async () => {
     const c = await login();
-    expect(DEFAULT_CONFIG).toMatchObject({ aggressiveness: "high", tickSeconds: 1800, newsEveryMinutes: 60, staleSetupHours: 12, maxEntryDistancePct: 0.6 });
+    expect(DEFAULT_CONFIG).toMatchObject({ aggressiveness: "high", tickSeconds: 1800, newsEveryMinutes: 180, staleSetupHours: 12, maxEntryDistancePct: 0.6 });
     expect((await call("PUT", "/agent/config", c, { aggressiveness: "extreme" })).status).toBe(400);
     await call("PUT", "/agent/config", c, { tickSeconds: 600 });
     for (const aggressiveness of ["low", "normal", "high"]) {
@@ -97,6 +109,15 @@ describe("PUT /api/agent/config", () => {
     }
     expect((await call("PUT", "/agent/config", c, { maxEntryDistancePct: 0.05 })).status).toBe(400);
     expect((await call("PUT", "/agent/config", c, { newsEveryMinutes: 90.5 })).status).toBe(400);
+  });
+
+  test("budget, quiet hours, decider model and effort: defaults, bounds and enums", async () => {
+    const c = await login();
+    expect(DEFAULT_CONFIG).toMatchObject({ dailyBudgetUsd: 10, maxQuietHours: 6, deciderModel: "claude-opus-5-5", deciderEffort: "medium" });
+    const put = async (b: object) => (await call("PUT", "/agent/config", c, b)).status;
+    expect([await put({ dailyBudgetUsd: 1 }), await put({ dailyBudgetUsd: 100 }), await put({ dailyBudgetUsd: 0.5 }), await put({ dailyBudgetUsd: 101 })]).toEqual([200, 200, 400, 400]);
+    expect([await put({ deciderModel: "claude-sonnet-5-5" }), await put({ deciderModel: "claude-opus-4-8" }), await put({ deciderEffort: "max" })]).toEqual([200, 400, 400]);
+    expect([await put({ maxQuietHours: 48 }), await put({ maxQuietHours: 49 })]).toEqual([200, 400]);
   });
 
   test("scheduling bounds are wide: 60s to a day between ticks, polls from 10s, wake gap from 30s", async () => {

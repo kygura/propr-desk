@@ -47,8 +47,12 @@ export function summarizeCandles(asset: string, interval: string, rows: Candle[]
   return `${name}: last ${px(last.c)} | UTC day ${range(dayStart)} | 24h ${range(last.t - 24 * HOUR)} | trend ${trend} (${dev >= 0 ? "+" : ""}${dev.toFixed(2)}% vs ${win.length}-bar mean) | ATR14 ${px(atr)} (${((atr / last.c) * 100).toFixed(2)}%)`;
 }
 
-/** A wake reason that is a big price move ("SP500 +0.52% in 7m"). */
-export const isBigMove = (wake: string) => /[+-]?\d+(\.\d+)?% in \d+m/.test(wake) && !wake.includes("within");
+export const BIG_MOVE_PCT = 0.8;
+/** A wake reason that is a big price move: "SP500 +0.92% in 7m" with at least BIG_MOVE_PCT. */
+export const isBigMove = (wake: string) => {
+  const m = wake.match(/([+-]?\d+(?:\.\d+)?)% in \d+m/);
+  return !!m && !wake.includes("within") && Math.abs(Number(m[1])) >= BIG_MOVE_PCT;
+};
 
 export const BIG_MOVE_GAP_MIN = 15; // a big move forces a news check at most this often
 

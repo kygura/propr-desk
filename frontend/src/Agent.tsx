@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import type { AgentConfig, AgentTick, AgentView } from "../../backend/src/schema";
-import { AGGRESSIVENESS, CONFIG_BOUNDS } from "../../backend/src/limits";
+import { AGGRESSIVENESS, CONFIG_BOUNDS, DECIDER_EFFORTS, DECIDER_MODELS } from "../../backend/src/limits";
 import { api, Unauthorized, type LeverageInfo } from "./api";
 import { ago, health, todayCost } from "./agent-lib";
 import { Badge, Button, DataTable, EmptyBlock, ErrorBlock, NoteBlock, Panel, Stat, StatusDot, type Column } from "./ui/components";
@@ -9,6 +9,7 @@ const KEYS = Object.keys(CONFIG_BOUNDS) as (keyof typeof CONFIG_BOUNDS)[];
 const LABELS: Record<(typeof KEYS)[number], string> = {
   tickSeconds: "Tick every (s)", movePct: "Wake on move (%)", nearPct: "Wake near level (%)", minGapSeconds: "Min gap (s)", pollSeconds: "Poll every (s)", targetLeverage: "Target leverage (x)",
   newsEveryMinutes: "News search every (min)", staleSetupHours: "Stale entry after (h)", maxEntryDistancePct: "Max entry distance (%)",
+  dailyBudgetUsd: "Daily LLM budget ($)", maxQuietHours: "Max quiet hours",
 };
 const when = (iso: string) => new Date(iso).toLocaleString("en-GB", { hour12: false, month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 
@@ -73,6 +74,12 @@ export function AgentTab({ onUnauthorized, levs }: { onUnauthorized: () => void;
             <Stat label="Host">{status ? <>{status.host} <span className="text-text-secondary">v{status.version}</span></> : "-"}</Stat>
             <Stat label="Heartbeat">{status ? `${ago(status.receivedAt)} ago` : "-"}</Stat>
             <Stat label="Last tick">{last ? `${ago(last.at)} ago (${last.wake})` : "-"}</Stat>
+            <Stat label="LLM spend today">
+              {status?.budget ? (
+                <>${status.budget.spentUsd.toFixed(2)} / ${status.budget.capUsd} <span className="text-text-secondary">{status.budget.screens} screens, {status.budget.escalations} decisions</span>
+                  {status.budget.mode !== "ok" && <> <Badge tone={status.budget.mode === "exhausted" ? "red" : "amber"}>budget: {status.budget.mode}</Badge></>}</>
+              ) : "-"}
+            </Stat>
             <Stat label="Mode">
               <span className="flex flex-wrap gap-1.5">
                 {config.paused ? <Badge tone="amber">paused</Badge> : <Badge tone="green">running</Badge>}
@@ -123,22 +130,25 @@ export function AgentTab({ onUnauthorized, levs }: { onUnauthorized: () => void;
 function Thresholds({ config, levs, save }: { config: AgentConfig; levs: LeverageInfo[]; save: (b: Partial<AgentConfig>) => Promise<boolean> }) {
   const from = (c: AgentConfig) => Object.fromEntries(KEYS.map((k) => [k, String(c[k])])) as Record<(typeof KEYS)[number], string>;
   const [f, setF] = useState(from(config));
-  const [aggr, setAggr] = useState(config.aggressiveness);
+  const picks = (c: AgentConfig) => ({ aggressiveness: c.aggressiveness, deciderModel: c.deciderModel, deciderEffort: c.deciderEffort });
+  const [pick, setPick] = useState(picks(config));
   const [dirty, setDirty] = useState(false);
-  useEffect(() => { if (!dirty) { setF(from(config)); setAggr(config.aggressiveness); } }, [config, dirty]);
+  useEffect(() => { if (!dirty) { setF(from(config)); setPick(picks(config)); } }, [config, dirty]);
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (await save({ ...Object.fromEntries(KEYS.map((k) => [k, Number(f[k])])), aggressiveness: aggr })) setDirty(false);
+    if (await save({ ...Object.fromEntries(KEYS.map((k) => [k, Number(f[k])])), ...pick })) setDirty(false);
   };
   return (
     <form onSubmit={submit} className="p-[var(--panel-pad)] flex flex-col gap-4">
       <div className="field-grid">
-        <label className="field"><span className="label">Aggressiveness</span>
-          <select value={aggr} onChange={(e) => { setDirty(true); setAggr(e.target.value as typeof aggr); }}>
-            {AGGRESSIVENESS.map((a) => <option key={a} value={a}>{a}</option>)}
-          </select>
-        </label>
+        {([["aggressiveness", "Aggressiveness (bar for trades)", AGGRESSIVENESS], ["deciderModel", "Decider model", DECIDER_MODELS], ["deciderEffort", "Decider effort", DECIDER_EFFORTS]] as const).map(([k, name, opts]) => (
+          <label key={k} className="field"><span className="label">{name}</span>
+            <select value={pick[k]} onChange={(e) => { setDirty(true); setPick({ ...pick, [k]: e.target.value }); }}>
+              {opts.map((o) => <option key={o} value={o}>{o}</option>)}
+            </select>
+          </label>
+        ))}
         {KEYS.map((k) => (
           <label key={k} className="field"><span className="label">{LABELS[k]}</span>
             <input type="number" inputMode="decimal" step="any" min={CONFIG_BOUNDS[k].min} max={CONFIG_BOUNDS[k].max} value={f[k]}

@@ -1,0 +1,68 @@
+import { expect, test } from "bun:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { budgetMode, callCost, createLedger } from "./budget";
+
+const M = 1e6;
+test("cost math per model: input, output, cache read, cache write", () => {
+  const u = { input_tokens: M, output_tokens: M, cache_read_input_tokens: M, cache_creation_input_tokens: M };
+  expect(callCost("claude-opus-5-5", u)).toBeCloseTo(4 + 20 + 0.2 + 5);
+  expect(callCost("claude-sonnet-5-5", u)).toBeCloseTo(2 + 10 + 0.1 + 2.5);
+  expect(callCost("claude-haiku-5-5", { ...u, input_tokens: 1000, cache_read_input_tokens: 1000, cache_creation_input_tokens: 1000, output_tokens: 1000 })).toBeCloseTo((0.1 + 0.5 + 0.01 + 0.125) * 1000 / M);
+});
+
+test("Haiku 5.5 is priced at the long-prompt rate above 100K prompt tokens", () => {
+  expect(callCost("claude-haiku-5-5", { input_tokens: 100_000, output_tokens: 0 })).toBeCloseTo(0.01);
+  expect(callCost("claude-haiku-5-5", { input_tokens: 100_001, output_tokens: 0 })).toBeCloseTo(0.05, 3);
+});
+
+test("a web search costs $0.01 on top of the tokens, and missing usage fields count as zero", () => {
+  expect(callCost("claude-haiku-5-5", { input_tokens: 0, output_tokens: 0, server_tool_use: { web_search_requests: 2 } })).toBeCloseTo(0.02);
+  expect(callCost("claude-opus-5-5", { input_tokens: 12_000, output_tokens: 3_000, cache_read_input_tokens: null, cache_creation_input_tokens: null })).toBeCloseTo(0.048 + 0.06);
+});
+
+test("budget thresholds: ok below 80%, restricted from 80%, exhausted from 100%", () => {
+  expect(budgetMode(7.99, 10)).toBe("ok");
+  expect(budgetMode(8, 10)).toBe("restricted");
+  expect(budgetMode(9.99, 10)).toBe("restricted");
+  expect(budgetMode(10, 10)).toBe("exhausted");
+  expect(budgetMode(0, 10)).toBe("ok");
+});
+
+const file = () => join(mkdtempSync(join(tmpdir(), "ledger-")), "spend.json");
+
+test("the ledger adds up spend, counts screens and moves through the modes", () => {
+  const l = createLedger(file(), () => Date.UTC(2026, 11, 2, 10));
+  l.add(0.0003, "screen"); l.add(5);
+  expect(l.mode(10)).toBe("ok");
+  l.add(3);
+  expect(l.mode(10)).toBe("restricted");
+  l.add(2);
+  expect(l.mode(10)).toBe("exhausted");
+  expect(l.info(10)).toMatchObject({ day: "2026-12-02", spentUsd: 10.0003, capUsd: 10, mode: "exhausted", screens: 1, escalations: 0 });
+  l.escalated();
+  expect(l.info(10).escalations).toBe(1);
+});
+
+test("a new UTC day resets the spend (and the exhausted state) but keeps the escalation and news memory", () => {
+  let now = Date.UTC(2026, 11, 2, 23, 59);
+  const l = createLedger(file(), () => now);
+  l.add(12); l.escalated(); l.setNews("Fed speaks 14:00");
+  expect(l.mode(10)).toBe("exhausted");
+  now = Date.UTC(2026, 11, 3, 0, 1);
+  expect(l.mode(10)).toBe("ok");
+  expect(l.info(10)).toMatchObject({ day: "2026-12-03", spentUsd: 0, screens: 0, escalations: 0 });
+  expect(l.state.lastEscalationAt).toBe(Date.UTC(2026, 11, 2, 23, 59));
+  expect(l.state.news?.text).toBe("Fed speaks 14:00");
+});
+
+test("spend survives a restart, also across a day change; a corrupt file starts empty", () => {
+  const f = file();
+  const t = Date.UTC(2026, 11, 2, 10);
+  createLedger(f, () => t).add(4.5);
+  expect(createLedger(f, () => t + 3_600_000).state.usd).toBe(4.5);
+  expect(createLedger(f, () => t + 24 * 3_600_000).state.usd).toBe(0);
+  require("node:fs").writeFileSync(f, "{not json");
+  expect(createLedger(f, () => t).state.usd).toBe(0);
+});

@@ -27,18 +27,18 @@ test("news is due when never searched, when the interval passed, or on a big mov
   expect(newsDue(null, NOW, 60, "scheduled")).toContain("no search");
   expect(newsDue(NOW - 59 * 60_000, NOW, 60, "scheduled")).toBeNull();
   expect(newsDue(NOW - 60 * 60_000, NOW, 60, "manual")).toContain("every 60m");
-  expect(newsDue(NOW - 20 * 60_000, NOW, 60, "SP500 +0.52% in 7m")).toContain("big move");
+  expect(newsDue(NOW - 20 * 60_000, NOW, 60, "SP500 +1.2% in 7m")).toContain("big move");
   expect(newsDue(null, NOW, 60, "NASDAQ -1.1% in 12m")).toContain("big move");
 });
 
 test("a big move forces at most one news check per 15 minutes", () => {
-  expect(newsDue(NOW - 14 * 60_000, NOW, 60, "SP500 +0.52% in 7m")).toBeNull();
-  expect(newsDue(NOW - 15 * 60_000, NOW, 60, "SP500 +0.52% in 7m")).toContain("big move");
-  expect(newsDue(NOW - 14 * 60_000, NOW, 10, "SP500 +0.52% in 7m")).toContain("every 10m"); // the normal interval still applies
+  expect(newsDue(NOW - 14 * 60_000, NOW, 60, "SP500 +1.2% in 7m")).toBeNull();
+  expect(newsDue(NOW - 15 * 60_000, NOW, 60, "SP500 +1.2% in 7m")).toContain("big move");
+  expect(newsDue(NOW - 14 * 60_000, NOW, 10, "SP500 +1.2% in 7m")).toContain("every 10m"); // the normal interval still applies
 });
 
 test("only price moves count as a big move", () => {
-  expect(isBigMove("SP500 +0.52% in 7m")).toBe(true);
+  expect(isBigMove("SP500 +1.2% in 7m")).toBe(true);
   for (const w of ["scheduled", "manual", "startup", "SP500 7000 within 0.15% of order level 7010", "position opened: xyz:SP500 long 0 -> 1"]) expect(isBigMove(w)).toBe(false);
 });
 

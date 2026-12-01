@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { AGGRESSIVENESS, CONFIG_BOUNDS, leverageError, liquidationPrice, MAX_LEVERAGE, STOP_LIQ_SHARE, TEXT_MAX } from "./limits.js";
+import { AGGRESSIVENESS, CONFIG_BOUNDS, DECIDER_EFFORTS, DECIDER_MODELS, leverageError, liquidationPrice, MAX_LEVERAGE, STOP_LIQ_SHARE, TEXT_MAX } from "./limits.js";
 import { DECIMALS } from "./propr.js";
 
 export const asset = z.enum(["xyz:SP500", "xyz:XYZ100"]);
@@ -59,7 +59,7 @@ export function qtyError(a: z.infer<typeof asset>, qty: number): string | null {
   return Math.abs(qty * d - Math.round(qty * d)) < 1e-6 ? null : `quantity: ${a} allows at most ${DECIMALS[a]} decimals`;
 }
 
-export { AGGRESSIVENESS, CONFIG_BOUNDS, leverageError, MAX_HEARTBEAT_BYTES, MAX_TICKS, STALE_MS, TEXT_MAX } from "./limits.js";
+export { AGGRESSIVENESS, CONFIG_BOUNDS, DECIDER_EFFORTS, DECIDER_MODELS, leverageError, MAX_HEARTBEAT_BYTES, MAX_TICKS, STALE_MS, TEXT_MAX } from "./limits.js";
 
 // --- Agent control center -------------------------------------------------------------------------------------------
 
@@ -78,6 +78,10 @@ export const configSchema = z.object({
   staleSetupHours: bounded("staleSetupHours"),
   maxEntryDistancePct: bounded("maxEntryDistancePct"),
   aggressiveness: z.enum(AGGRESSIVENESS),
+  dailyBudgetUsd: bounded("dailyBudgetUsd"),
+  maxQuietHours: bounded("maxQuietHours"),
+  deciderModel: z.enum(DECIDER_MODELS),
+  deciderEffort: z.enum(DECIDER_EFFORTS),
 });
 /** PUT body: any subset of the settings. tickNowAt is only set by POST /agent/tick-now. */
 export const configPatchSchema = configSchema.partial().strict().refine((p) => Object.keys(p).length > 0, { message: "no settings given" });
@@ -85,7 +89,7 @@ export const configPatchSchema = configSchema.partial().strict().refine((p) => O
 export const agentConfigSchema = configSchema.extend({ tickNowAt: z.string().nullable() });
 export type AgentConfig = z.infer<typeof agentConfigSchema>;
 export const DEFAULT_CONFIG: AgentConfig = {
-  paused: false, dryRun: false, tickNowAt: null, aggressiveness: "high",
+  paused: false, dryRun: false, tickNowAt: null, aggressiveness: "high", deciderModel: "claude-opus-5-5", deciderEffort: "medium",
   ...(Object.fromEntries(Object.entries(CONFIG_BOUNDS).map(([k, b]) => [k, b.def])) as Record<keyof typeof CONFIG_BOUNDS, number>),
 };
 
@@ -93,7 +97,14 @@ export const DEFAULT_CONFIG: AgentConfig = {
 const CONTROL_CHARS = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
 const text = (max: number) => z.string().max(max).transform((s) => s.replace(CONTROL_CHARS, ""));
 const count = z.number().int().nonnegative();
+/** The agent's LLM spend for the current UTC day. `mode`: ok, restricted (>= 80%: only position/fill/stop events escalate), exhausted (>= 100%: no LLM calls until midnight UTC). */
+export const budgetSchema = z.object({
+  day: z.string().max(10), spentUsd: z.number().nonnegative(), capUsd: z.number().nonnegative(),
+  mode: z.enum(["ok", "restricted", "exhausted"]), screens: count, escalations: count,
+});
+export type BudgetInfo = z.infer<typeof budgetSchema>;
 export const heartbeatSchema = z.object({
+  budget: budgetSchema.optional(),
   at: z.iso.datetime(), // for a tick: when it finished, so a resent report is recognisable
   host: text(TEXT_MAX.host).pipe(z.string().min(1)),
   version: text(TEXT_MAX.version),
@@ -109,12 +120,13 @@ export const heartbeatSchema = z.object({
 });
 export type Heartbeat = z.infer<typeof heartbeatSchema>;
 
-export const tickSchema = heartbeatSchema.omit({ version: true, thesis: true, journalTail: true, wake: true }).extend({ wake: z.string() });
+export const tickSchema = heartbeatSchema.omit({ version: true, thesis: true, journalTail: true, wake: true, budget: true }).extend({ wake: z.string() });
 export type AgentTick = z.infer<typeof tickSchema>;
 /** Liveness, written by every heartbeat (agent/live.json). `receivedAt` is the desk's clock; the agent's is never trusted. */
 export const liveSchema = z.object({
   receivedAt: z.string(), at: z.string(), host: z.string(), version: z.string(),
   conflict: z.object({ hosts: z.array(z.string()), since: z.string() }).optional(), // two hosts are beating at once
+  budget: budgetSchema.optional(),
 });
 /** The last finished tick, written only by tick heartbeats (agent/status.json). */
 export const tickStatusSchema = z.object({ lastTick: tickSchema.optional(), thesis: z.string().optional(), journalTail: z.string().optional() });

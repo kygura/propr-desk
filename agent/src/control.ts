@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { z } from "zod";
 import { CONFIG_BOUNDS } from "../../backend/src/limits.js";
-import { agentConfigSchema, DEFAULT_CONFIG } from "../../backend/src/schema.js";
+import { agentConfigSchema, DEFAULT_CONFIG, type BudgetInfo } from "../../backend/src/schema.js";
 import type { AgentConfig, DeskClient, Heartbeat } from "../../client/src/index.js";
 import pkg from "../package.json" with { type: "json" };
 
@@ -16,11 +16,6 @@ export const envConfig = (): AgentConfig => ({
   ...Object.fromEntries(Object.entries(ENV_KEYS).map(([k, env]) => [k, Number(process.env[env]) || DEFAULT_CONFIG[k as keyof typeof ENV_KEYS]])),
 });
 
-/** Opus 5.5 list prices per million tokens, plus $0.01 per web search. */
-export function estimateCost(t: { in: number; out: number; cacheRead: number; cacheWrite?: number }, searches: number): number {
-  return (t.in * 4 + t.out * 20 + t.cacheRead * 0.2 + (t.cacheWrite ?? 0) * 5) / 1e6 + searches * 0.01;
-}
-
 // A desk or a saved config from before these settings existed lacks them: take the defaults instead of rejecting the whole config.
 const shape = agentConfigSchema.shape;
 const wireConfig = agentConfigSchema.extend({
@@ -29,6 +24,10 @@ const wireConfig = agentConfigSchema.extend({
   staleSetupHours: shape.staleSetupHours.default(CONFIG_BOUNDS.staleSetupHours.def),
   maxEntryDistancePct: shape.maxEntryDistancePct.default(CONFIG_BOUNDS.maxEntryDistancePct.def),
   aggressiveness: shape.aggressiveness.default(DEFAULT_CONFIG.aggressiveness),
+  dailyBudgetUsd: shape.dailyBudgetUsd.default(CONFIG_BOUNDS.dailyBudgetUsd.def),
+  maxQuietHours: shape.maxQuietHours.default(CONFIG_BOUNDS.maxQuietHours.def),
+  deciderModel: shape.deciderModel.default(DEFAULT_CONFIG.deciderModel),
+  deciderEffort: shape.deciderEffort.default(DEFAULT_CONFIG.deciderEffort),
 });
 const replySchema = z.object({ config: wireConfig, conflict: z.boolean().optional() });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -39,6 +38,8 @@ export interface ControlOptions {
   /** No desk at all (--once): env config, no heartbeats, so a debug run cannot disturb the live agent's status. */
   offline?: boolean;
   journal?: (line: string) => void;
+  /** Today's LLM spend, sent with every heartbeat so the desk can show it (and "budget: exhausted"). */
+  budget?: () => BudgetInfo;
   startTries?: number; // first-heartbeat attempts at startup (default 12 x 5s, about a minute)
   retryMs?: number;
 }
@@ -63,7 +64,7 @@ export function createControl(desk: Pick<DeskClient, "agentHeartbeat">, envDry: 
 
   async function send(extra?: Partial<Heartbeat>): Promise<boolean> {
     lastBeat = Date.now();
-    const body = { at: new Date().toISOString(), host: host(), version: pkg.version, ...(extra ?? pending) } as Heartbeat;
+    const body = { at: new Date().toISOString(), host: host(), version: pkg.version, ...(opts.budget && { budget: opts.budget() }), ...(extra ?? pending) } as Heartbeat;
     try {
       const reply = replySchema.safeParse(await desk.agentHeartbeat(body));
       if (!reply.success) throw new Error("unexpected heartbeat reply");

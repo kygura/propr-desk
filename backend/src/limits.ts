@@ -7,9 +7,11 @@ export const CONFIG_BOUNDS = {
   nearPct: { min: 0.02, max: 2, def: 0.15 },
   minGapSeconds: { min: 30, max: 3600, def: 180 },
   pollSeconds: { min: 10, max: 300, def: 30 },
-  newsEveryMinutes: { min: 10, max: 720, def: 60 }, // a news search is required at least this often
+  newsEveryMinutes: { min: 10, max: 720, def: 180 }, // the news digest is refreshed at least this often (sooner on a big move)
   staleSetupHours: { min: 1, max: 72, def: 12 }, // an unfilled entry older than this is re-evaluated
   maxEntryDistancePct: { min: 0.1, max: 5, def: 0.6 }, // so is one farther than this from the price
+  dailyBudgetUsd: { min: 1, max: 100, def: 10 }, // hard cap on the agent's own LLM spend per UTC day
+  maxQuietHours: { min: 1, max: 48, def: 6 }, // the decider runs at least this often, whatever the screener says
   targetLeverage: { min: 1, max: 40, def: 40 }, // the leverage the agent aims for; the competition cap is 40x
 } as const;
 /** Highest leverage the desk accepts for either asset. Propr's public /leverage-limits/effective says 10x but the competition account runs 40x, so this is ours; Propr stays the authority. */
@@ -33,6 +35,9 @@ export function liquidationPrice(side: "long" | "short", entry: number, leverage
   const d = (entry / leverage) * (1 - LIQ_BUFFER);
   return side === "long" ? entry - d : entry + d;
 }
+/** Models the decider may run on (alias ids), and its effort. */
+export const DECIDER_MODELS = ["claude-opus-5-5", "claude-sonnet-5-5"] as const;
+export const DECIDER_EFFORTS = ["low", "medium", "high"] as const;
 /** How hard the agent hunts for trades (the prompt's bar only; it does not touch scheduling). */
 export const AGGRESSIVENESS = ["low", "normal", "high"] as const;
 export const MAX_HEARTBEAT_BYTES = 128 * 1024;

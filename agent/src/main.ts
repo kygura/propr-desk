@@ -2,10 +2,14 @@ import Anthropic from "@anthropic-ai/sdk";
 import { betaZodTool } from "@anthropic-ai/sdk/helpers/beta/zod";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { clientFromEnv, type DeskClient, type Heartbeat, type State } from "../../client/src/index.js";
-import { TEXT_MAX, type AGGRESSIVENESS } from "../../backend/src/limits.js";
-import { INTERVALS, fetchCandles, newsDue, staleLine, staleSetups, summarizeCandles } from "./context.js";
-import { BEAT_MS, createControl, estimateCost, type Control } from "./control.js";
+import { clientFromEnv, type DeskClient, type Heartbeat } from "../../client/src/index.js";
+import { TEXT_MAX } from "../../backend/src/limits.js";
+import { callCost, createLedger, PRICES, type LedgerHandle, type PricedModel, type Usage } from "./budget.js";
+import { INTERVALS, fetchCandles, isBigMove, newsDue, staleLine, staleSetups, summarizeCandles } from "./context.js";
+import { BEAT_MS, createControl, type Control } from "./control.js";
+import { systemPrompt } from "./prompt.js";
+import { deciderParams, NEWS_MODEL, newsParams, DECIDER_MAX_TURNS, SCREENER_MODEL, screenerParams } from "./requests.js";
+import { buildSnapshot, forcedEscalation, parseScreen } from "./screen.js";
 import { ASSETS, journalTo, makeTools } from "./tools.js";
 import { fetchDesk, fetchMids, wakeReason, type Level, type Snap } from "./wake.js";
 
@@ -20,52 +24,11 @@ const ENV_DRY = process.env.DRY_RUN === "1";
 const STATE_MS = 120_000; // desk state (positions + working orders) is polled at most this often
 const IDLE_MS = 5_000; // while waiting, config changes (pause, tick now) are noticed this fast
 const END = new Date("2026-12-07T20:00:00Z"); // ponytail: hardcoded competition end, confirm the exact time on the site
-const MODEL = "claude-opus-5-5";
-const MAX_ITERATIONS = 25;
 
 let ctl!: Control; // set in main(), so importing this module has no side effects
+let ledger!: LedgerHandle; // spend per UTC day, also set in main()
 const journal = journalTo(JOURNAL, () => ctl.dry());
 const tail = (n: number) => (existsSync(JOURNAL) ? readFileSync(JOURNAL, "utf8").split("\n").filter(Boolean).slice(-n).join("\n") : "");
-
-/** How hard to hunt for trades; the same prompt otherwise. */
-const BAR: Record<(typeof AGGRESSIVENESS)[number], string> = {
-  low: "Be selective: trade only clean, high-conviction setups with a clear invalidation. Most ticks should be a hold.",
-  normal: "Trade clear setups and hold when the tape is unclear. Intraday setups are fine.",
-  high: "Be active: the leaderboard rewards realized P&L and time is running out. Take any setup with a defined stop and roughly 1.5R or better, intraday scalps off 15m/1h structure included, in either direction, and flip when the bias flips. Doing nothing is a decision you must justify in the journal, not the default. Still no revenge trades and never a trade without a stop.",
-};
-
-const SYSTEM = `You are the autonomous trader for a Propr.xyz trading competition (SP500 and NASDAQ perps on Hyperliquid, isolated margin).
-Goal: finish with the highest REALIZED P&L on the leaderboard when it ends on Dec 7. Unrealized P&L does not count: take partials
-into strength and close winners before the end rather than hoping. Risk is acceptable, but do not blow the account: an account at zero cannot win.
-
-Each tick: the user message already holds fresh candle summaries (15m, 1h, 4h, both assets), whether a news search is due, and any stale
-entries. Call get_state, pull more candles if you need them, decide, act with the tools, and finish with write_journal.
-{bar}
-Stops: to move a stop use move_stop (it places the new stop, then cancels the old ones).
-Never leave a position without a stop. Tool errors from guardrails are hard limits: adjust, do not retry around them.
-
-Bias: re-derive it EVERY tick from the fresh candles and news. THESIS.md and the playbook levels are old notes, not orders: do not wait
-for a level just because it is written there. Start your journal line with: BIAS long|short|flat, confidence N%, invalidation <level or event>.
-When the bias or the key levels changed since THESIS.md, call update_thesis (full markdown, under ~60 lines, with the reason).
-
-Stale entries: an unfilled entry listed as STALE (older than {staleH}h or farther than {distPct}% from price) must be re-evaluated this tick:
-cancel it with its stop and TP legs (cancel_order each, same group; a leg is refused if the asset has an open position, then leave it) and re-place closer to current structure, flip to the other side, or
-keep it and say why in the journal. Both directions and intraday setups are allowed.
-
-News: market-moving news means Fed/FOMC speakers, CPI/PCE/NFP/jobs data, megacap earnings, geopolitics, and today's macro calendar.
-When the user message says NEWS DUE you must run web_search at least once before deciding (one to three searches); on a price-event
-tick search what caused the move before acting. When news is not due, searching is optional.
-
-Leverage: the operator wants high-leverage trades. Target leverage is {target}x, isolated margin. get_state lists the real leverage
-per asset (LEV lines); when it differs from the target and the asset has no open position or working orders, call set_leverage first (it is
-refused while either exists). Size each trade by stop distance, not by leverage: quantity = the dollars you accept
-losing / |entry - stop|, then make sure it fits the margin cap (total initial margin incl. the new order under 80% of balance).
-An isolated position is liquidated about half of entry/leverage away from entry, and open_bracket rejects a stop farther than 80% of that distance,
-so at high leverage the stop has to be tight.
-
-<playbook>
-{playbook}
-</playbook>`;
 
 /** THESIS.md is seeded once from the Thesis + Levels sections of the playbook. */
 function loadThesis(playbook: string): string {
@@ -73,79 +36,123 @@ function loadThesis(playbook: string): string {
   return readFileSync(THESIS, "utf8");
 }
 
-let lastSearchAt: number | null = null; // when a web search last ran (in memory: a restart just makes the next tick search)
 const CANDLE_HOURS = { "15m": 48, "1h": 96, "4h": 336 } as const;
-
-/** What every tick looks at before deciding: candle summaries, whether news is due, and entries gone stale. Each part degrades on its own. */
 const flaggedStale = new Map<string, number>(); // orderId -> when it was last flagged stale, so one order is not re-flagged every tick
 
-async function freshContext(desk: DeskClient, wake: string, now: number): Promise<{ text: string; state?: State }> {
-  const cfg = ctl.cfg;
-  const candles = await Promise.all(ASSETS.flatMap((a) => INTERVALS.map((iv) =>
-    fetchCandles(a, iv, CANDLE_HOURS[iv]).then((rows) => summarizeCandles(a, iv, rows), (e) => `${a} ${iv}: candles unavailable (${(e as Error).message})`))));
-  const news = newsDue(lastSearchAt, now, cfg.newsEveryMinutes, wake);
-  let state: State | undefined;
-  const stale = await desk.state().then((s) => (state = s, staleSetups(s.orders, s.mids, s.positions, now, cfg, flaggedStale).map(staleLine)), (e) => [`stale-entry check unavailable (${(e as Error).message})`]);
-  const text = [
-    "Fresh candles:", ...candles,
-    news ? `NEWS DUE: ${news}. Run web_search before deciding.` : `News not due (last search ${lastSearchAt === null ? "never" : Math.floor((now - lastSearchAt) / 60_000) + "m ago"}).`,
-    stale.length ? ["Stale entries:", ...stale].join("\n") : "No stale entries.",
-  ].join("\n");
-  return { text, state };
+/** The model that priced a response: what the API says it ran (a fallback may differ), else the one we asked for. */
+const priced = (ran: string | undefined, asked: PricedModel): PricedModel => (Object.keys(PRICES) as PricedModel[]).find((m) => ran?.startsWith(m)) ?? asked;
+const text = (m: { content: { type: string; text?: string }[] }) => m.content.flatMap((b) => (b.type === "text" ? [b.text ?? ""] : [])).join("\n").trim();
+
+/** Refresh the news digest when it is due (Haiku + web search, <= 8 lines). A failure keeps the old digest. */
+async function refreshNews(anthropic: Anthropic, wake: string, now: number, pay: Pay): Promise<void> {
+  if (!newsDue(ledger.state.news?.at ?? null, now, ctl.cfg.newsEveryMinutes, wake)) return;
+  try {
+    const m = await anthropic.messages.create(newsParams(now));
+    pay(NEWS_MODEL, m.usage, "news");
+    const digest = text(m).split("\n").filter(Boolean).slice(0, 8).join("\n").slice(0, 1200);
+    if (digest) ledger.setNews(digest);
+  } catch (e) {
+    console.error("news digest failed:", (e as Error).message);
+  }
 }
 
-export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "scheduled"): Promise<Partial<Heartbeat>> {
-  const now = new Date();
-  const playbook = readFileSync(PLAYBOOK, "utf8");
-  const recent = tail(40);
-  const left = END.getTime() - now.getTime();
-  const fresh = await freshContext(desk, wake, now.getTime());
-  const user =
-    `Time now: ${now.toISOString().slice(0, 16).replace("T", " ")} UTC. Competition ends in ${Math.floor(left / 86_400_000)}d ${Math.floor((left % 86_400_000) / 3_600_000)}h.\n` +
-    `Wake reason: ${wake}\n\n${fresh.text}\n\nCurrent thesis (THESIS.md, may be stale):\n${loadThesis(playbook)}\n\nRecent journal:\n${recent}\nRun this tick.`;
+/** Ask the cheap screener whether this wake-up needs the decider. An unreadable answer counts as no. */
+async function screen(anthropic: Anthropic, snapshotText: string, pay: Pay): Promise<{ escalate: boolean; reason: string } | null> {
+  try {
+    const m = await anthropic.messages.create(screenerParams(snapshotText));
+    pay(SCREENER_MODEL, m.usage, "screen");
+    return parseScreen(text(m));
+  } catch (e) {
+    console.error("screener failed:", (e as Error).message);
+    return null;
+  }
+}
 
-  const runner = anthropic.beta.messages.toolRunner({
-    model: MODEL,
-    max_tokens: 16000,
-    max_iterations: MAX_ITERATIONS,
-    output_config: { effort: "high" },
-    betas: ["server-side-fallback-2026-07-01"],
-    fallbacks: "default",
-    system: [{ type: "text", text: SYSTEM.replace("{bar}", BAR[ctl.cfg.aggressiveness]).replace("{staleH}", String(ctl.cfg.staleSetupHours)).replace("{distPct}", String(ctl.cfg.maxEntryDistancePct)).replace("{target}", String(ctl.cfg.targetLeverage)).replace("{playbook}", playbook), cache_control: { type: "ephemeral" } }],
-    tools: [
-      ...makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS, seed: fresh.state }).map((t) => betaZodTool({ name: t.name, description: t.description, inputSchema: t.inputSchema, run: t.run })),
-      { type: "web_search_20260209", name: "web_search", max_uses: 5 }, // server tool: the runner resumes pause_turn itself (sdk >= 0.121)
-    ],
-    messages: [{ role: "user", content: user }],
+type Pay = (model: PricedModel, usage: Usage, kind?: string) => number;
+let lastMode: string = "ok";
+
+/**
+ * One wake-up. Cheap path: build a snapshot in code, ask the Haiku screener. Only an escalation (forced by a fill, a stop near price, a manual tick,
+ * stale entries or a long quiet spell, or chosen by the screener) runs the decider. Returns null when nothing was decided, so no tick is reported.
+ */
+export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "scheduled"): Promise<Partial<Heartbeat> | null> {
+  const nowMs = Date.now(), cfg = ctl.cfg;
+  const mode = ledger.mode(cfg.dailyBudgetUsd);
+  if (mode !== lastMode) { lastMode = mode; journal(`BUDGET ${mode}: ${ledger.info(cfg.dailyBudgetUsd).spentUsd} of ${cfg.dailyBudgetUsd} USD spent today (UTC)`); }
+  if (mode === "exhausted") return null; // exchange-side stops protect positions until midnight UTC
+
+  let spent = 0;
+  const pay: Pay = (model, u, kind) => {
+    const c = callCost(model, u);
+    spent += c;
+    ledger.add(c, kind === "screen" ? "screen" : undefined);
+    console.log(`call ${kind ?? "decide"} ${model} in=${u.input_tokens} cache_read=${u.cache_read_input_tokens ?? 0} cache_write=${u.cache_creation_input_tokens ?? 0} out=${u.output_tokens} $${c.toFixed(4)} (today $${ledger.state.usd.toFixed(3)} of ${cfg.dailyBudgetUsd})`);
+    return c;
+  };
+
+  const playbook = readFileSync(PLAYBOOK, "utf8");
+  const [state, candles] = await Promise.all([
+    desk.state(),
+    Promise.all(ASSETS.flatMap((a) => INTERVALS.map((iv) =>
+      fetchCandles(a, iv, CANDLE_HOURS[iv]).then((rows) => summarizeCandles(a, iv, rows), (e) => `${a} ${iv}: candles unavailable (${(e as Error).message})`)))),
+  ]);
+  const stale = staleSetups(state.orders, state.mids, state.positions, nowMs, cfg, flaggedStale).map(staleLine);
+  if (mode === "ok") await refreshNews(anthropic, wake, nowMs, pay);
+
+  const last = ledger.state.lastEscalationAt;
+  const snapshotText = buildSnapshot({
+    now: nowMs, wake, state, candles, stale, thesis: loadThesis(playbook), lastDecision: tail(1), news: ledger.state.news?.text ?? null,
+    sinceEscalationMin: last === null ? null : Math.floor((nowMs - last) / 60_000), aggressiveness: cfg.aggressiveness,
   });
+  let why = forcedEscalation({ wake, mode, state, staleCount: stale.length, lastEscalationAt: last, now: nowMs, maxQuietHours: cfg.maxQuietHours });
+  if (!why && mode === "ok") {
+    const v = await screen(anthropic, snapshotText, pay);
+    if (v?.escalate) why = `screener: ${v.reason}`;
+    else console.log(`${new Date(nowMs).toISOString()} wake="${wake}" screener: hold${v?.reason ? ` (${v.reason})` : ""}`);
+  }
+  if (!why) return null;
+  ledger.escalated();
+
+  const left = END.getTime() - nowMs;
+  const user =
+    `Competition ends in ${Math.floor(left / 86_400_000)}d ${Math.floor((left % 86_400_000) / 3_600_000)}h. Escalated because: ${why}\n\n${snapshotText}\n\n` +
+    `Full thesis (THESIS.md, may be stale):\n${loadThesis(playbook)}\n\nRecent journal:\n${tail(15)}\nDecide now.`;
+  const bigMove = isBigMove(wake);
+  const runner = anthropic.beta.messages.toolRunner(deciderParams({
+    model: cfg.deciderModel, effort: cfg.deciderEffort, system: systemPrompt(cfg, playbook), user,
+    tools: [
+      ...makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS, seed: state }).map((t) => betaZodTool({ name: t.name, description: t.description, inputSchema: t.inputSchema, run: t.run })),
+      ...(bigMove ? [{ type: "web_search_20260209" as const, name: "web_search" as const, max_uses: 2 }] : []), // only a big move gets the live web; otherwise the news digest is enough
+    ],
+  }));
 
   let iterations = 0, input = 0, cacheWrite = 0, cached = 0, output = 0, searches = 0, thesisUpdates = 0;
-  let last: Anthropic.Beta.BetaMessage | undefined;
+  let final: Anthropic.Beta.BetaMessage | undefined;
   for await (const message of runner) {
     iterations++;
     input += message.usage.input_tokens;
     cacheWrite += message.usage.cache_creation_input_tokens ?? 0;
     cached += message.usage.cache_read_input_tokens ?? 0;
     output += message.usage.output_tokens;
+    pay(priced(message.model, cfg.deciderModel), message.usage); // paid as each turn lands, so a later error cannot lose the spend
     for (const b of message.content) {
-      if (b.type === "server_tool_use" && b.name === "web_search") { searches++; lastSearchAt = Date.now(); } // counted even if the tick errors later
+      if (b.type === "server_tool_use" && b.name === "web_search") searches++;
       if (b.type === "tool_use" && b.name === "update_thesis") thesisUpdates++;
     }
-    last = message;
+    final = message;
   }
-  if (last?.stop_reason === "refusal") journal(`tick refused: ${JSON.stringify(last.stop_details)}`);
-  else if (last?.stop_reason === "tool_use" || last?.stop_reason === "pause_turn") journal(`tick stopped at the ${MAX_ITERATIONS}-iteration cap`);
-  console.log(`${now.toISOString()} wake="${wake}" stop=${last?.stop_reason} iterations=${iterations} in=${input + cacheWrite} cache_read=${cached} out=${output} searches=${searches} thesis_updates=${thesisUpdates}`);
-  const tokens = { in: input, out: output, cacheRead: cached, cacheWrite };
+  if (final?.stop_reason === "refusal") journal(`tick refused: ${JSON.stringify(final.stop_details)}`);
+  else if (final?.stop_reason === "tool_use" || final?.stop_reason === "pause_turn") journal(`tick stopped at the ${DECIDER_MAX_TURNS}-turn cap`);
+  console.log(`${new Date(nowMs).toISOString()} wake="${wake}" escalated=${why} stop=${final?.stop_reason} turns=${iterations} in=${input + cacheWrite} cache_read=${cached} out=${output} searches=${searches} thesis_updates=${thesisUpdates} cost=$${spent.toFixed(4)}`);
   return {
     at: new Date().toISOString(), // when the tick finished, so a resent report is recognisable
     wake,
-    decision: last?.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("\n").trim().slice(0, TEXT_MAX.decision),
-    stopReason: last?.stop_reason ?? null,
-    tokens, searches, thesisUpdates,
+    decision: final ? text(final).slice(0, TEXT_MAX.decision) : undefined,
+    stopReason: final?.stop_reason ?? null,
+    tokens: { in: input, out: output, cacheRead: cached, cacheWrite }, searches, thesisUpdates,
     thesis: loadThesis(playbook).slice(0, TEXT_MAX.thesis),
     journalTail: tail(40).slice(-TEXT_MAX.journalTail),
-    costUsd: Math.round(estimateCost(tokens, searches) * 1e4) / 1e4,
+    costUsd: Math.round(spent * 1e4) / 1e4,
   };
 }
 
@@ -202,14 +209,15 @@ async function main() {
   serveHealth();
   const anthropic = new Anthropic();
   const desk = clientFromEnv(); // one client, so one login for the whole process
-  ctl = createControl(desk, ENV_DRY, { stateFile: CONFIG_FILE, offline: ONCE, journal });
+  ledger = createLedger(join(STATE_DIR, "spend.json"));
+  ctl = createControl(desk, ENV_DRY, { stateFile: CONFIG_FILE, offline: ONCE, journal, budget: () => ledger.info(ctl.cfg.dailyBudgetUsd) });
   console.log(`config source: ${await ctl.start()}`); // desk down: saved config, else paused
   setInterval(() => void ctl.beat(), BEAT_MS / 3).unref(); // throttled to BEAT_MS; keeps the card live through long ticks
   let wake: string | null = "startup";
   while (Date.now() < END.getTime()) {
     if (wake && !ctl.paused) { // checked right before the tick: a pause that landed while waiting wins
       try {
-        await ctl.beat(await tick(anthropic, desk, wake), true);
+        await ctl.beat((await tick(anthropic, desk, wake)) ?? undefined, true); // null = nothing decided: only a light beat
       } catch (e) {
         // Keep the loop alive; exchange-side SL/TP protect positions meanwhile.
         const msg = `${(e as Error).name}: ${String((e as Error).message).slice(0, 200)}`;

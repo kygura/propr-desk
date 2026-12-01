@@ -1,6 +1,6 @@
 import { Box, Text, useApp, useInput, useWindowSize } from "ink";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { AGGRESSIVENESS, CONFIG_BOUNDS } from "../../backend/src/limits.js";
+import { AGGRESSIVENESS, CONFIG_BOUNDS, DECIDER_EFFORTS, DECIDER_MODELS } from "../../backend/src/limits.js";
 import { leverageError } from "../../backend/src/schema.js";
 import { leverageOk, type AgentView, type DeskClient, type LeverageInfo, MutationResult, Order, Position, State } from "../../client/src/index.js";
 import { ago, health, todayCost } from "../../frontend/src/agent-lib.js";
@@ -23,7 +23,7 @@ type Mode =
   | { k: "lev"; target: boolean; label: Label; text: string } // target = the agent's target leverage, else an asset's real one
   | { k: "confirm"; prompt: string; run: () => Promise<MutationResult> }
   | { k: "aconfirm"; label: string; prompt: string; run: () => Promise<unknown> }; // agent controls: nothing to format, just done / failed
-const SETTINGS = { n: ["newsEveryMinutes", "News search every (min)"], s: ["staleSetupHours", "Stale entry after (h)"], e: ["maxEntryDistancePct", "Max entry distance (%)"] } as const;
+const SETTINGS = { n: ["newsEveryMinutes", "News search every (min)"], s: ["staleSetupHours", "Stale entry after (h)"], e: ["maxEntryDistancePct", "Max entry distance (%)"], b: ["dailyBudgetUsd", "Daily LLM budget ($)"], h: ["maxQuietHours", "Max quiet hours"] } as const;
 type SettingKey = (typeof SETTINGS)[keyof typeof SETTINGS][0];
 interface Toast { text: string; err: boolean; dim: boolean }
 
@@ -292,7 +292,10 @@ export function App({ client }: { client: DeskClient }) {
       }
       if (input === "t") return c.paused ? say("Resume first", true) : void agentAct("Tick now", () => client.agentTickNow());
       if (input === "a") return void agentAct("Aggressiveness", () => client.agentConfig({ aggressiveness: AGGRESSIVENESS[(AGGRESSIVENESS.indexOf(c.aggressiveness) + 1) % AGGRESSIVENESS.length]! }));
-      if (input === "n" || input === "s" || input === "e") {
+      const next = <T extends string>(all: readonly T[], cur: T) => all[(all.indexOf(cur) + 1) % all.length]!;
+      if (input === "m") return void agentAct("Decider model", () => client.agentConfig({ deciderModel: next(DECIDER_MODELS, c.deciderModel) }));
+      if (input === "f") return void agentAct("Decider effort", () => client.agentConfig({ deciderEffort: next(DECIDER_EFFORTS, c.deciderEffort) }));
+      if (input === "n" || input === "s" || input === "e" || input === "b" || input === "h") {
         const [key] = SETTINGS[input];
         return setMode({ k: "set", key, text: String(c[key]) });
       }
@@ -422,7 +425,7 @@ function footer(mode: Mode, columns: number, view: "desk" | "agent"): string {
   if (mode.k === "set") return "type value · enter save · esc cancel";
   if (mode.k === "lev") return mode.target ? "type leverage · enter save · esc cancel" : "type leverage · a asset · enter set · esc cancel";
   if (mode.k === "confirm" || mode.k === "aconfirm") return "y confirm · any other key cancels";
-  if (view === "agent") return "p pause/resume · d dry-run · t tick · v lev · n/s/e news/stale/dist · a aggr · g desk · r ↻ · ? · q";
+  if (view === "agent") return "p pause/resume · d dry-run · t tick · v lev · n/s/e/b/h set · a aggr · m/f model/effort · g desk · r ↻ · ? · q";
   return columns >= 80
     ? "j/k move · tab panel · n new · c/C close · m stop · x cancel · v lev · g agent · r ↻ · ? · q"
     : "jk tab n c C m x v g r ? q";
@@ -508,6 +511,8 @@ function AgentPanel({ view, error, rows, levs }: { view: AgentView | null; error
         {status && <Text>  host <Text bold>{status.host}</Text> v{status.version}  <Text dimColor>beat {ago(status.receivedAt)} ago</Text></Text>}
         {config.paused && <Text color="yellow" bold>  PAUSED</Text>}
         {config.dryRun && <Text color="cyan" bold>  DRY</Text>}
+        {status?.budget && <Text color={status.budget.mode === "ok" ? undefined : status.budget.mode === "exhausted" ? "red" : "yellow"}>  ${status.budget.spentUsd.toFixed(2)}/${status.budget.capUsd}{status.budget.mode === "ok" ? "" : ` budget: ${status.budget.mode}`} ({status.budget.screens} screens, {status.budget.escalations} decisions)</Text>}
+        <Text dimColor>  {config.deciderModel.replace("claude-", "")}/{config.deciderEffort}</Text>
         <Text dimColor>  target {config.targetLeverage}x{levLimit !== null && config.targetLeverage > levLimit ? ` (above Propr's advisory ${levLimit}x)` : ""} · {config.aggressiveness} · news {config.newsEveryMinutes}m · stale {config.staleSetupHours}h/{config.maxEntryDistancePct}%</Text>
       </Text>
       <Text dimColor wrap="truncate">last tick {status?.lastTick ? `${ago(status.lastTick.at)} ago (${status.lastTick.wake})` : "-"}  today ${cost.usd.toFixed(2)}{cost.partial ? "+" : ""}</Text>
@@ -535,7 +540,7 @@ function Help() {
         ["g", "toggle desk / agent view"], ["r", "refresh now (auto every 5s)"], ["?", "this help"], ["q", "quit"],
       ].map(([k, d]) => row(k!, d!))}
       <Text bold>In the agent view</Text>
-      {[["p", "pause / resume (y to confirm resume)"], ["d", "dry-run on / off (y to confirm going live)"], ["t", "tick now (not while paused)"], ["v", "agent target leverage"], ["n / s / e", "news interval (min) / stale entry age (h) / max entry distance (%)"], ["a", "cycle aggressiveness low / normal / high (the bar for taking trades)"]].map(([k, d]) => row(k!, d!))}
+      {[["p", "pause / resume (y to confirm resume)"], ["d", "dry-run on / off (y to confirm going live)"], ["t", "tick now (not while paused)"], ["v", "agent target leverage"], ["n / s / e", "news interval (min) / stale entry age (h) / max entry distance (%)"], ["b / h", "daily LLM budget ($) / max quiet hours before a forced decision"], ["m / f", "cycle decider model / effort"], ["a", "cycle aggressiveness low / normal / high (the bar for taking trades)"]].map(([k, d]) => row(k!, d!))}
       <Text bold>In the ticket</Text>
       {[["a", "toggle SP500 / NASDAQ"], ["l / s", "long / short"], ["tab ↑↓", "next / previous field"], ["enter", "send"], ["esc", "cancel"]].map(([k, d]) => row(k!, d!))}
       <Text dimColor>a/l/s are hotkeys in number fields and plain letters in the note. Any key closes this help.</Text>
