@@ -27,6 +27,6 @@ Risk ~ $5.4K + $5.5K; reward ~ $35K + $37K.
 1. Run status. If a position filled, confirm SL/TP attached; once price is 1R in profit, move SL to breakeven.
 2. At 50% retracement (SP 7269 / NDX 26756) take partial (1/3) to bank realized P&L; trail SL above last 1h swing high.
 3. If thesis invalidated (both SLs hit / daily close above 78.6%), flip: long on retest of 7487 / 27803 with SL below shelf.
-4. Unfilled entries for 48h+ and price drifting lower without filling: re-evaluate, consider market entry on 1h lower-high.
+4. Unfilled entries for 48h+ and price drifting lower without filling: re-evaluate and re-place a limit at the next level. Opening orders are always limits at a level (market is for closing only).
 5. Never sell without reduceOnly when closing. Keep total isolated margin < 80% of balance.
 6. Final day (Dec 6-7): close everything before end to realize P&L.

@@ -1,23 +1,10 @@
 import { labelOf } from "../../backend/src/assets.js";
 import type { Order, Position } from "../../client/src/index.js";
 
-export interface Candle { t: number; o: number; h: number; l: number; c: number }
-export const INTERVALS = ["15m", "1h", "4h"] as const;
+export { fetchCandles, type Candle } from "../../backend/src/candles.js";
+import type { Candle } from "../../backend/src/candles.js";
+export const INTERVALS = ["1h", "4h", "1d"] as const;
 const HOUR = 3_600_000;
-
-/** Hyperliquid candles, oldest first (at most the last 300). */
-export async function fetchCandles(asset: string, interval: string, hours: number): Promise<Candle[]> {
-  const now = Date.now();
-  const res = await fetch("https://api.hyperliquid.xyz/info", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ type: "candleSnapshot", req: { coin: asset, interval, startTime: now - Math.min(hours, 2160) * HOUR, endTime: now } }),
-    signal: AbortSignal.timeout(20_000),
-  });
-  if (!res.ok) throw new Error(`Hyperliquid candles ${res.status}`);
-  const rows = (await res.json()) as { t: number; o: string; h: string; l: string; c: string }[];
-  return rows.slice(-300).map((k) => ({ t: k.t, o: Number(k.o), h: Number(k.h), l: Number(k.l), c: Number(k.c) }));
-}
 
 /** The get_candles tool's 'MM-DD HH:MM o h l c' lines. */
 export const candleLines = (rows: Candle[]) =>

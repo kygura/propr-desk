@@ -16,6 +16,12 @@ export const CONFIG_BOUNDS = {
   softPersist: { min: 1, max: 10, def: 3 }, // a soft trigger must persist this many consecutive wakes (or be joined by another) to wake the manager
   softCooldownMin: { min: 10, max: 1440, def: 120 }, // and then stays quiet this long per key
   maxEscalationsPerHour: { min: 1, max: 20, def: 4 }, // everything except a position opening or closing
+  minEntryOffsetPct: { min: 0.05, max: 2, def: 0.1 }, // an opening limit rests at least this far from the mid
+  levelTolerancePct: { min: 0.05, max: 1, def: 0.15 }, // and sits this close to the level it is anchored to
+  minStopAtr: { min: 0.1, max: 3, def: 0.5 }, // the stop is at least this many 4h ATRs from the entry
+  minRR: { min: 1, max: 5, def: 2 }, // reward to risk of a bracket
+  maxNewEntriesPerDay: { min: 1, max: 20, def: 3 }, // entry orders placed per UTC day
+  reentryCooldownMin: { min: 10, max: 1440, def: 120 }, // quiet time on an asset after a stop-out
   targetLeverage: { min: 1, max: 40, def: 40 }, // the leverage the agent aims for; the competition cap is 40x
 } as const;
 /** The highest leverage of any market (each asset has its own, lower or equal, cap in assets.ts). Propr's public /leverage-limits/effective says 10x but the competition account runs 40x, so this is ours; Propr stays the authority. */

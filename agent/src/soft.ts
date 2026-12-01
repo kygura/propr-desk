@@ -45,8 +45,8 @@ export function createSoftGate() {
 export function escalationsLastHour(times: number[], now: number): number {
   return times.filter((t) => now - t < 60 * MIN).length;
 }
-/** The hourly cap binds everything except a position that opened or closed (the account state changed, the model must see it). */
-export const exemptFromCap = (reason: string) => /^position (opened|closed)\b/.test(reason);
+/** The hourly cap binds everything except a position that opened or closed (the account state changed) and a scheduled event moment (at most two per event). */
+export const exemptFromCap = (reason: string) => /^(position (opened|closed)|event T[-+]\d+:)/.test(reason);
 export function capReached(times: number[], now: number, max: number): boolean {
   return escalationsLastHour(times, now) >= max;
 }

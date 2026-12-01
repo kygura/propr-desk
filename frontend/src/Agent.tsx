@@ -10,6 +10,8 @@ const LABELS: Record<(typeof KEYS)[number], string> = {
   tickSeconds: "Tick every (s)", movePct: "Wake on move (%)", nearPct: "Wake near level (%)", minGapSeconds: "Min gap (s)", pollSeconds: "Poll every (s)", targetLeverage: "Target leverage (x)",
   newsEveryMinutes: "News search every (min)", staleSetupHours: "Stale entry after (h)", maxEntryDistancePct: "Max entry distance (%)",
   dailyBudgetUsd: "Daily LLM budget ($)", maxQuietHours: "Max quiet hours",
+  minEntryOffsetPct: "Min entry offset from mid (%)", levelTolerancePct: "Level tolerance (%)", minStopAtr: "Min stop (x 4h ATR)", minRR: "Min reward:risk",
+  maxNewEntriesPerDay: "Max new entries per day", reentryCooldownMin: "Re-entry cooldown after stop-out (min)",
   softPersist: "Soft trigger persists (wakes)", softCooldownMin: "Soft trigger cooldown (min)", maxEscalationsPerHour: "Max escalations per hour",
 };
 const when = (iso: string) => new Date(iso).toLocaleString("en-GB", { hour12: false, month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
@@ -106,6 +108,19 @@ export function AgentTab({ onUnauthorized, levs }: { onUnauthorized: () => void;
           </div>
           {msg && (msg.includes("failed") ? <ErrorBlock message={msg} /> : <NoteBlock tone="green" role="status">{msg}</NoteBlock>)}
         </div>
+      </Panel>
+
+      <Panel title="Upcoming events and session windows">
+        {status?.events?.length || status?.sessions?.length ? (
+          <div className="p-[var(--panel-pad)] grid gap-4 md:grid-cols-2">
+            {([["Events (entries blocked T-30 to T+15)", status?.events], ["Session windows (hard wakes at T-90 and T+10)", status?.sessions]] as const).map(([title, rows]) => (
+              <div key={title} className="flex flex-col gap-1">
+                <span className="label">{title}</span>
+                {rows?.length ? rows.map((r) => <span key={r.at + r.name} className="text-sm tabular">{r.at.slice(5, 10)} {r.at.slice(11)} <b className="font-medium">{r.name}</b> <span className="text-text-secondary">{r.markets}</span></span>) : <span className="text-sm text-text-secondary">none known</span>}
+              </div>
+            ))}
+          </div>
+        ) : <EmptyBlock label="Nothing scheduled is known yet." />}
       </Panel>
 
       <Panel title="Settings">

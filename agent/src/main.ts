@@ -10,12 +10,15 @@ import { BEAT_MS, createControl, type Control } from "./control.js";
 import { systemPrompt } from "./prompt.js";
 import { runTier } from "./run.js";
 import { deciderParams, NEWS_MODEL, newsParams, SCREENER_MODEL, screenerParams } from "./requests.js";
-import { assembleDigest, narrativeFlips } from "./narrative.js";
+import { assembleDigest, narrativeFlips, withoutEvents } from "./narrative.js";
+import { eventLine, parseEvents } from "./events.js";
+import { detectStopouts } from "./entries.js";
+import { nextSessions } from "./sessions.js";
 import { buildSnapshot, parseScreen, triggers } from "./screen.js";
 import { capReached, createSoftGate, exemptFromCap } from "./soft.js";
 import { createBreakevenStore, runBreakevens, type BreakevenStore } from "./breakeven.js";
 import { ASSET_IDS } from "../../backend/src/assets.js";
-import { journalTo, makeTools } from "./tools.js";
+import { journalTo, makeTools, type EntryRules } from "./tools.js";
 import { fetchDesk, fetchMids, wakeReason, type Level, type Snap } from "./wake.js";
 
 // THESIS.md and journal.md live here: set AGENT_STATE_DIR to a persistent volume on hosts with an ephemeral disk.
@@ -41,7 +44,7 @@ function loadThesis(playbook: string): string {
   return readFileSync(THESIS, "utf8");
 }
 
-const CANDLE_HOURS = { "15m": 48, "1h": 96, "4h": 336 } as const;
+const CANDLE_HOURS = { "1h": 96, "4h": 336, "1d": 720 } as const;
 const flaggedStale = new Map<string, number>(); // orderId -> when it was last flagged stale, so one order is not re-flagged every tick
 
 const text = (m: { content: { type: string; text?: string }[] }) => m.content.flatMap((b) => (b.type === "text" ? [b.text ?? ""] : [])).join("\n").trim();
@@ -55,7 +58,10 @@ async function refreshNews(anthropic: Anthropic, wake: string, now: number, pay:
     pay(NEWS_MODEL, m.usage, "news");
     const digest = assembleDigest(text(m));
     const flips = narrativeFlips(previous?.text ?? null, digest);
-    if (digest) ledger.setNews(digest, flips.length ? `narrative flip: ${flips.join(", ")}` : null);
+    if (digest) {
+      ledger.setNews(digest, flips.length ? `narrative flip: ${flips.join(", ")}` : null);
+      ledger.addEvents(parseEvents(digest));
+    }
   } catch (e) {
     console.error("news digest failed:", (e as Error).message);
   }
@@ -79,6 +85,15 @@ let lastMode: string = "ok";
 const gate = createSoftGate();
 const escalationTimes: number[] = []; // when the LLM was last woken, for the hourly cap
 let breakevens!: BreakevenStore; // set in main()
+
+/** The entry rules, read live from the desk config and the ledger. */
+const entryRules = (): EntryRules => ({
+  cfg: () => ctl.cfg,
+  blackout: () => ledger.blackout(),
+  entriesToday: () => ledger.state.entriesToday,
+  lastStopoutAt: (asset) => ledger.state.stopouts[asset] ?? null,
+  onEntry: () => ledger.recordEntry(),
+});
 
 /**
  * One wake-up. Cheap path: build a snapshot in code and ask the Haiku screener. HARD triggers (a fill, a manual tick, a narrative flip, a move of 0.8%+)
@@ -118,7 +133,7 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
   const soft = gate.evaluate(trig.filter((t) => t.tier === "soft"), nowMs, cfg, mode === "ok" && !capHit && hard.length === 0);
   const be = Object.entries(breakevens.all()).map(([k, v]) => `breakeven armed: ${k} at ${v.at} (stop to entry when crossed)`);
   const snapshotText = buildSnapshot({
-    now: nowMs, wake, state, candles, stale: stale.map((s) => s.text), thesis: loadThesis(playbook), lastDecision: tail(1), news: ledger.state.news?.text ?? null,
+    now: nowMs, wake, state, candles, stale: stale.map((s) => s.text), thesis: loadThesis(playbook), lastDecision: tail(1), news: ledger.state.news ? withoutEvents(ledger.state.news.text) : null, upcoming: [...ledger.upcoming(3).map((e) => `event: ${eventLine(e, nowMs)}`), ...nextSessions(nowMs, 2).map((s) => `session: ${s.at} ${s.name} (${s.markets})`)],
     sinceEscalationMin: last === null ? null : Math.floor((nowMs - last) / 60_000), aggressiveness: cfg.aggressiveness, watch: soft.waiting, breakevens: be,
   });
 
@@ -142,7 +157,7 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
   const left = END.getTime() - nowMs;
   const header = `Competition ends in ${Math.floor(left / 86_400_000)}d ${Math.floor((left % 86_400_000) / 3_600_000)}h. Escalated because: ${why}\n\n${snapshotText}\n\n` +
     `Full thesis (THESIS.md, may be stale):\n${loadThesis(playbook)}\n\nRecent journal:\n${tail(15)}\n`;
-  const baseTools = (seed?: typeof state) => makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS, seed, target: () => ctl.cfg.targetLeverage, breakeven: breakevens })
+  const baseTools = (seed?: typeof state) => makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS, seed, target: () => ctl.cfg.targetLeverage, breakeven: breakevens, rules: entryRules() })
     .map((t) => betaZodTool({ name: t.name, description: t.description, inputSchema: t.inputSchema, run: t.run }));
   const run = await runTier(anthropic, {
     tier, cfg, system: systemPrompt(cfg, playbook), header, pay, journal, state,
@@ -197,13 +212,17 @@ async function waitForWake(desk: DeskClient, last: Snap): Promise<string> {
     await sleep(IDLE_MS);
     if (ctl.manualWake()) return "manual"; // drops a request seen while paused
     if (ctl.paused) continue; // heartbeats keep flowing; on resume the old baseline reports what moved meanwhile
+    const due = [...ledger.consumeDue(), ...ledger.consumeSessions()]; // scheduled catalysts and session windows, before (plan) and after (react)
+    if (due.length) return due.map((d) => d.reason).join(" | ");
     if (Date.now() - polledAt < ctl.cfg.pollSeconds * 1000) continue;
     polledAt = Date.now();
     try {
       const at = polledAt, mids = await fetchMids();
       if (at - stateAt >= STATE_MS) {
+        const before = full;
         ({ positions, levels, full } = await fetchDesk(desk));
         stateAt = at;
+        for (const asset of detectStopouts(before, full)) ledger.recordStopout(asset); // a position that ended at a loss: no quick re-entry
       }
       await breakevenPass(desk, full, mids); // code, not LLM: a crossed breakeven moves the stop to the entry
       const { tickSeconds: tickSec, movePct, nearPct, minGapSeconds: minGapSec } = ctl.cfg;
@@ -231,7 +250,7 @@ async function main() {
   const desk = clientFromEnv(); // one client, so one login for the whole process
   ledger = createLedger(join(STATE_DIR, "spend.json"));
   breakevens = createBreakevenStore(join(STATE_DIR, "breakeven.json"));
-  ctl = createControl(desk, ENV_DRY, { stateFile: CONFIG_FILE, offline: ONCE, journal, budget: () => ledger.info(ctl.cfg.dailyBudgetUsd) });
+  ctl = createControl(desk, ENV_DRY, { stateFile: CONFIG_FILE, offline: ONCE, journal, budget: () => ledger.info(ctl.cfg.dailyBudgetUsd), sessions: () => nextSessions(Date.now(), 4), events: () => ledger.upcoming(5).map((e) => ({ at: new Date(e.t).toISOString().slice(0, 16) + "Z", name: e.name.slice(0, 100), markets: e.markets.slice(0, 100) })) });
   console.log(`config source: ${await ctl.start()}`); // desk down: saved config, else paused
   setInterval(() => void ctl.beat(), BEAT_MS / 3).unref(); // throttled to BEAT_MS; keeps the card live through long ticks
   let wake: string | null = "startup";

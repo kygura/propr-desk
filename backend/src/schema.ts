@@ -124,6 +124,12 @@ export const configSchema = z.object({
   softPersist: bounded("softPersist").int(),
   softCooldownMin: bounded("softCooldownMin").int(),
   maxEscalationsPerHour: bounded("maxEscalationsPerHour").int(),
+  minEntryOffsetPct: bounded("minEntryOffsetPct"),
+  levelTolerancePct: bounded("levelTolerancePct"),
+  minStopAtr: bounded("minStopAtr"),
+  minRR: bounded("minRR"),
+  maxNewEntriesPerDay: bounded("maxNewEntriesPerDay").int(),
+  reentryCooldownMin: bounded("reentryCooldownMin").int(),
 });
 /** PUT body: any subset of the settings. tickNowAt is only set by POST /agent/tick-now. */
 export const configPatchSchema = configSchema.partial().strict().refine((p) => Object.keys(p).length > 0, { message: "no settings given" });
@@ -145,8 +151,12 @@ export const budgetSchema = z.object({
   mode: z.enum(["ok", "restricted", "exhausted"]), screens: count, escalations: count,
 });
 export type BudgetInfo = z.infer<typeof budgetSchema>;
+/** Scheduled catalysts the agent knows about (next few), for display. */
+export const eventsSchema = z.array(z.object({ at: z.string().max(30), name: z.string().max(100), markets: z.string().max(100) })).max(8);
 export const heartbeatSchema = z.object({
   budget: budgetSchema.optional(),
+  events: eventsSchema.optional(),
+  sessions: eventsSchema.optional(),
   at: z.iso.datetime(), // for a tick: when it finished, so a resent report is recognisable
   host: text(TEXT_MAX.host).pipe(z.string().min(1)),
   version: text(TEXT_MAX.version),
@@ -162,13 +172,15 @@ export const heartbeatSchema = z.object({
 });
 export type Heartbeat = z.infer<typeof heartbeatSchema>;
 
-export const tickSchema = heartbeatSchema.omit({ version: true, thesis: true, journalTail: true, wake: true, budget: true }).extend({ wake: z.string() });
+export const tickSchema = heartbeatSchema.omit({ version: true, thesis: true, journalTail: true, wake: true, budget: true, events: true, sessions: true }).extend({ wake: z.string() });
 export type AgentTick = z.infer<typeof tickSchema>;
 /** Liveness, written by every heartbeat (agent/live.json). `receivedAt` is the desk's clock; the agent's is never trusted. */
 export const liveSchema = z.object({
   receivedAt: z.string(), at: z.string(), host: z.string(), version: z.string(),
   conflict: z.object({ hosts: z.array(z.string()), since: z.string() }).optional(), // two hosts are beating at once
   budget: budgetSchema.optional(),
+  events: eventsSchema.optional(),
+  sessions: eventsSchema.optional(),
 });
 /** The last finished tick, written only by tick heartbeats (agent/status.json). */
 export const tickStatusSchema = z.object({ lastTick: tickSchema.optional(), thesis: z.string().optional(), journalTail: z.string().optional() });

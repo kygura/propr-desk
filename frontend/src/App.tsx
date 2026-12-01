@@ -247,7 +247,7 @@ function Ticket({ mids, levs, run }: { mids: Record<string, number>; levs: Lever
   const reward = Math.abs(tp - ref) * qty;
   // Mirrors the server-side check; the server stays authoritative.
   const sidesOk = side === "long" ? stop < ref && ref < tp : tp < ref && ref < stop;
-  const ready = qty > 0 && ref > 0 && stop > 0 && tp > 0;
+  const ready = qty > 0 && ref > 0 && stop > 0 && tp > 0 && f.entry.trim() !== ""; // opening orders are limits
   const levInfo = levs.find((l) => l.asset === asset);
   const lev = levInfo?.leverage;
   const liq = lev && ref > 0 ? liquidationPrice(side, ref, lev) : NaN;
@@ -277,7 +277,7 @@ function Ticket({ mids, levs, run }: { mids: Record<string, number>; levs: Lever
         </div>
         <div className="grid grid-cols-2 gap-3">
           <label className="field"><span className="label">Quantity</span><input inputMode="decimal" value={f.quantity} onChange={set("quantity")} autoFocus /></label>
-          <label className="field"><span className="label">Entry (blank = market)</span><input inputMode="decimal" value={f.entry} onChange={set("entry")} placeholder={mids[asset] ? `mid ${mids[asset]}` : ""} /></label>
+          <label className="field"><span className="label">Entry (limit, required)</span><input inputMode="decimal" value={f.entry} onChange={set("entry")} placeholder={mids[asset] ? `mid ${mids[asset]}` : ""} /></label>
           <label className="field"><span className="label">Stop</span><input inputMode="decimal" value={f.stop} onChange={set("stop")} /></label>
           <label className="field"><span className="label">Take profit</span><input inputMode="decimal" value={f.tp} onChange={set("tp")} /></label>
           <label className="field col-span-2"><span className="label">Note</span><input value={f.note} onChange={set("note")} maxLength={500} /></label>
@@ -294,7 +294,7 @@ function Ticket({ mids, levs, run }: { mids: Record<string, number>; levs: Lever
         {warn && <p className="text-sm text-red-text">{warn}</p>}
         {levInfo && <ProprLimit info={levInfo} />}
         <Button tier="neutral" type="submit" className={`w-full h-[var(--control-lg)] ${side === "long" ? "enabled:bg-green enabled:hover:bg-green/85" : "enabled:bg-red enabled:hover:bg-red/85"} enabled:text-body`} disabled={!ready || !sidesOk || overCap || busy}>
-          {busy ? "Sending…" : `${side === "long" ? "Buy" : "Sell"} ${label} ${f.entry.trim() ? "limit" : "market"} + stop + TP`}
+          {busy ? "Sending…" : `${side === "long" ? "Buy" : "Sell"} ${label} limit + stop + TP`}
         </Button>
       </form>
     </Panel>

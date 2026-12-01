@@ -4,7 +4,9 @@ import { deleteCookie, getSignedCookie, setSignedCookie } from "hono/cookie";
 import { csrf } from "hono/csrf";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
-import { agentRoutes } from "./agent.js";
+import { agentConfigOrDefault, agentRoutes } from "./agent.js";
+import { fetchCandles } from "./candles.js";
+import { entryGuardError } from "./guards.js";
 import { ASSETS } from "./assets.js";
 import { queueNotify, type OrderEvent } from "./notify.js";
 import * as propr from "./propr.js";
@@ -156,12 +158,27 @@ app.post("/bracket", async (c) => {
   const a = await parse(bracketSchema, c);
   const bad = qtyError(a.asset, a.quantity);
   if (bad) return c.json({ error: bad }, 400);
-  const ref = a.entryPrice ?? (await liveMid(a.asset));
+  if (a.entryPrice !== undefined) {
+    const err = bracketError(a.side, a.entryPrice, a.stop, a.takeProfit);
+    if (err) return c.json({ error: err }, 400);
+  }
+  const mid = await liveMid(a.asset);
+  const ref = a.entryPrice ?? mid;
   const err = bracketError(a.side, ref, a.stop, a.takeProfit);
   if (err) return c.json({ error: err }, 400);
   if (a.quantity * ref > maxNotional()) {
     return c.json({ error: `Notional ${Math.round(a.quantity * ref)} exceeds MAX_NOTIONAL ${maxNotional()}` }, 400);
   }
+  // Opening orders are limits that rest at a sensible level, with a stop that is not noise-sized and a reward worth the risk (shared with the agent).
+  const cfg = await agentConfigOrDefault();
+  let candles5m, candles4h;
+  try {
+    [candles5m, candles4h] = await Promise.all([fetchCandles(a.asset, "5m", 2), fetchCandles(a.asset, "4h", 200)]);
+  } catch (e) {
+    throw new propr.UpstreamError(502, `Cannot verify the entry: candles unavailable (${(e as Error).message})`);
+  }
+  const entryErr = entryGuardError({ side: a.side, entry: a.entryPrice, mid, stop: a.stop, tp: a.takeProfit, cfg, now: Date.now(), candles5m, candles4h });
+  if (entryErr) return c.json({ error: entryErr }, 400);
   // The market's tournament cap and leverage rules need the account's own state; any failure to read it refuses the order.
   const [margin, positions, working, mids] = await Promise.all([
     propr.getMarginConfig(a.asset), propr.getPositions(), propr.getWorkingOrders(), propr.getMids().catch(() => ({}) as Record<string, number>),

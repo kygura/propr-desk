@@ -50,6 +50,7 @@ export function triggers(i: TriggerIn): Trigger[] {
   if (/^position /.test(i.wake)) out.push({ tier: "hard", key: `fill:${i.wake}`, reason: i.wake });
   if (i.mode === "restricted") return out;
   const big = isBigMove(i.wake);
+  if (/^(event|session) T[-+]\d+:/.test(i.wake)) out.push({ tier: "hard", key: `scheduled:${i.wake}`, reason: i.wake }); // a scheduled catalyst or session window: plan before, react after
   if (i.flip) out.push({ tier: "hard", key: i.flip, reason: i.flip });
   if (i.wake === "manual") out.push({ tier: "hard", key: "manual", reason: "manual tick" });
   if (big) out.push({ tier: "hard", key: `bigmove:${i.wake}`, reason: `big move: ${i.wake}` });
@@ -70,6 +71,8 @@ export interface SnapshotIn {
   thesis: string; lastDecision: string; news: string | null; sinceEscalationMin: number | null; aggressiveness: string;
   /** Soft triggers that are active but still debouncing ("watching: ..."), and armed breakevens: facts for the screener, not yet a reason to wake the LLM. */
   watch?: string[]; breakevens?: string[];
+  /** Scheduled catalysts coming up ("event: ..."). */
+  upcoming?: string[];
 }
 const cut = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
 /** Rough token count for English/number-heavy text (3 chars per token is deliberately pessimistic). */
@@ -87,7 +90,7 @@ export function buildSnapshot(i: SnapshotIn): string {
     `bal ${a.balance} upnl ${a.totalUnrealizedPnl} avail ${a.availableBalance} margin ${a.totalInitialMargin} | mids ${Object.entries(s.mids).map(([k, v]) => `${label(k)} ${v}`).join(" ")}`,
     ...(pos.length ? pos : ["no positions"]), ...(ord.length ? ord : ["no working orders"]),
     ...i.candles.map((c) => cut(c, 200)), ...i.stale.slice(0, 3).map((x) => cut(x, 200)),
-    ...(i.watch ?? []).slice(0, 4).map((x) => cut(`watching: ${x}`, 160)), ...(i.breakevens ?? []).slice(0, 3).map((x) => cut(x, 160)),
+    ...(i.watch ?? []).slice(0, 4).map((x) => cut(`watching: ${x}`, 160)), ...(i.breakevens ?? []).slice(0, 3).map((x) => cut(x, 160)), ...(i.upcoming ?? []).slice(0, 4).map((x) => cut(x, 160)),
     `thesis: ${cut(i.thesis.replace(/\s+/g, " "), 600)}`,
     `last decision: ${cut(i.lastDecision.replace(/\s+/g, " "), 200)}`,
     `news: ${i.news ? cut(i.news, 1000) : "none yet"}`,

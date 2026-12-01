@@ -29,11 +29,17 @@ export function narrativeFlips(previous: string | null, current: string): Narrat
   });
 }
 
-/** What is stored and shown: the NARRATIVE lines first (they must survive any later truncation), then at most 8 headlines, within DIGEST_MAX_CHARS. */
+export const MAX_EVENT_LINES = 6;
+
+/** What is stored: the NARRATIVE lines first (they must survive any truncation), then the EVENT lines, then at most 8 headlines, within DIGEST_MAX_CHARS. */
 export function assembleDigest(text: string): string {
   const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
   const keep = new Set(parseNarratives(text).map((n) => n.group));
   const narrative = lines.filter((l) => /^NARRATIVE:/i.test(l) && parseNarratives(l).some((n) => keep.has(n.group))).slice(0, NARRATIVE_GROUPS.length);
-  const headlines = lines.filter((l) => !/^NARRATIVE:/i.test(l)).slice(0, MAX_HEADLINES);
-  return [...narrative, ...headlines].join("\n").slice(0, DIGEST_MAX_CHARS);
+  const events = lines.filter((l) => /^EVENT:/i.test(l)).slice(0, MAX_EVENT_LINES);
+  const headlines = lines.filter((l) => !/^(NARRATIVE|EVENT):/i.test(l)).slice(0, MAX_HEADLINES);
+  return [...narrative, ...events, ...headlines].join("\n").slice(0, DIGEST_MAX_CHARS);
 }
+
+/** The digest without its EVENT lines (those are shown separately, from the ledger). */
+export const withoutEvents = (digest: string) => digest.split("\n").filter((l) => !/^EVENT:/i.test(l)).join("\n");

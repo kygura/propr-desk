@@ -7,6 +7,7 @@ process.env.PROPR_ACCOUNT_ID = "urn:prp-account:TEST";
 process.env.APP_PASSWORD = PASSWORD;
 process.env.SESSION_SECRET = "s".repeat(32);
 
+import { setStore, blobStore } from "../src/agent";
 import { app, bracketError, bracketSchema, qtyError, triggerError } from "../src/app";
 import { ASSET_IDS, ASSET_LIST, ASSETS, targetFor } from "../src/assets";
 import { MAX_LEVERAGE, parseProprLimit } from "../src/limits";
@@ -20,6 +21,14 @@ type Call = { url: string; method: string; headers: Record<string, string>; body
 let calls: Call[] = [];
 let working: any[] = []; // what Propr "has" as working orders
 let positions: any[] = []; // and as open positions
+/** Hyperliquid candles for the order guards: a calm market around each mid (5m bars 0.1% tall, 4h 1%, 1d 2%). A test may replace it, or make it fail. */
+const MIDS: Record<string, number> = { "xyz:SP500": 7000, "xyz:XYZ100": 27000, "xyz:GOLD": 4000, "xyz:CL": 60, "xyz:BRENTOIL": 64 };
+const MS: Record<string, number> = { "5m": 300_000, "4h": 14_400_000, "1d": 86_400_000 };
+const calmCandles = (coin: string, interval: string) => {
+  const m = MIDS[coin]!, ms = MS[interval]!, r = { "5m": 0.001, "4h": 0.01, "1d": 0.02 }[interval]!, end = Math.floor(Date.now() / ms) * ms;
+  return Array.from({ length: 40 }, (_, i) => ({ t: end - (40 - i) * ms, o: String(m), h: String(m * (1 + r / 2)), l: String(m * (1 - r / 2)), c: String(m) }));
+};
+let candles: (coin: string, interval: string) => any[] | Response = calmCandles;
 let place: (body: any) => Response; // handler for POST /orders
 
 const okPlace = (body: any) => {
@@ -35,6 +44,7 @@ beforeEach(() => {
   working = [];
   positions = [];
   resetLimitsCache();
+  candles = calmCandles;
   place = okPlace;
   process.env.APP_PASSWORD = PASSWORD;
   process.env.SESSION_SECRET = "s".repeat(32);
@@ -45,7 +55,11 @@ beforeEach(() => {
     const u = String(url);
     const call = { url: u, method: init.method ?? "GET", headers: init.headers ?? {}, body: init.body ? JSON.parse(init.body) : undefined };
     calls.push(call);
-    if (u.includes("hyperliquid")) return Response.json({ "xyz:SP500": "7000", "xyz:XYZ100": "27000", "xyz:GOLD": "4000", "xyz:CL": "60", "xyz:BRENTOIL": "64" });
+    if (u.includes("hyperliquid") && call.body?.type === "candleSnapshot") {
+      const r = candles(call.body.req.coin, call.body.req.interval);
+      return r instanceof Response ? r : Response.json(r);
+    }
+    if (u.includes("hyperliquid")) return Response.json(Object.fromEntries(Object.entries(MIDS).map(([k, v]) => [k, String(v)])));
     if (u.includes("api.propr.xyz")) {
       if (call.method === "POST" && u.endsWith("/orders")) return place(call.body);
       if (call.method === "POST" && u.endsWith("/cancel")) return Response.json({}, { status: 201 });
@@ -65,6 +79,9 @@ beforeEach(() => {
 afterEach(() => { globalThis.fetch = realFetch; });
 
 const JSON_H = { "content-type": "application/json" };
+/** A bracket that passes every guard on the calm market: a limit 0.14% under the mid, a 0.86% stop, 2.3R. */
+const LONG = { asset: "xyz:SP500", side: "long", quantity: 1, entryPrice: 6990, stop: 6930, takeProfit: 7130 };
+const SHORT = { asset: "xyz:SP500", side: "short", quantity: 1, entryPrice: 7010, stop: 7070, takeProfit: 6870 };
 async function login(): Promise<string> {
   const res = await app.request("/api/login", { method: "POST", headers: JSON_H, body: JSON.stringify({ password: PASSWORD }) });
   expect(res.status).toBe(200);
@@ -114,9 +131,9 @@ describe("bracket", () => {
     expect(res.status).toBe(400); // mid is 7000, short stop must be above it
     expect(proprCalls().length).toBe(0);
   });
-  test("short market bracket payload", async () => {
+  test("short limit bracket payload", async () => {
     const cookie = await login();
-    const res = await post("/bracket", cookie, { asset: "xyz:XYZ100", side: "short", quantity: 2, stop: 27300, takeProfit: 26000 });
+    const res = await post("/bracket", cookie, { asset: "xyz:XYZ100", side: "short", quantity: 2, entryPrice: 27100, stop: 27300, takeProfit: 26500 });
     expect(res.status).toBe(200);
     expect((await res.json() as any).notify).toBe("queued");
     const [c] = orderPosts();
@@ -124,14 +141,14 @@ describe("bracket", () => {
     expect(c!.body.orderGroupId).toMatch(/^[0-9A-Z]{26}$/);
     const o = c!.body.orders;
     expect(o.map((x: any) => [x.type, x.side, x.positionSide, x.reduceOnly, x.closePosition])).toEqual([
-      ["market", "sell", "short", false, false],
+      ["limit", "sell", "short", false, false],
       ["stop_market", "buy", "short", true, false],
       ["take_profit_market", "buy", "short", true, false],
     ]);
-    expect(o[0].price).toBeUndefined();
+    expect(o[0].price).toBe("27100");
     expect(o[0].quantity).toBe("2");
     expect(o[1].triggerPrice).toBe("27300");
-    expect(o[2].triggerPrice).toBe("26000");
+    expect(o[2].triggerPrice).toBe("26500");
     for (const x of o) {
       expect(x).toMatchObject({ accountId: "urn:prp-account:TEST", exchange: "hyperliquid", productType: "perp", timeInForce: "GTC", asset: "xyz:XYZ100", base: "XYZ100", quote: "USDC" });
       expect(typeof x.quantity).toBe("string");
@@ -141,7 +158,7 @@ describe("bracket", () => {
   test("long limit bracket payload; clientId makes every id deterministic", async () => {
     const cookie = await login();
     const clientId = ulid();
-    const body = { asset: "xyz:SP500", side: "long", quantity: 2.5, entryPrice: 7000, stop: 6950, takeProfit: 7100, clientId };
+    const body = { ...LONG, quantity: 2.5, clientId };
     expect((await post("/bracket", cookie, body)).status).toBe(200);
     expect((await post("/bracket", cookie, body)).status).toBe(200); // a retry
     const [a, b] = orderPosts();
@@ -149,27 +166,27 @@ describe("bracket", () => {
     expect(a!.body.orders.map((x: any) => x.intentId)).toEqual([0, 1, 2].map((i) => deriveUlid(clientId, i)));
     expect(b!.body).toEqual(a!.body);
     expect(a!.body.orders.map((x: any) => [x.type, x.side, x.positionSide, x.reduceOnly, x.price, x.triggerPrice])).toEqual([
-      ["limit", "buy", "long", false, "7000", undefined],
-      ["stop_market", "sell", "long", true, undefined, "6950"],
-      ["take_profit_market", "sell", "long", true, undefined, "7100"],
+      ["limit", "buy", "long", false, "6990", undefined],
+      ["stop_market", "sell", "long", true, undefined, "6930"],
+      ["take_profit_market", "sell", "long", true, undefined, "7130"],
     ]);
   });
   test("a rejected leg is a 502, not a success", async () => {
     place = rejectPlace;
     const cookie = await login();
-    const res = await post("/bracket", cookie, { asset: "xyz:SP500", side: "long", quantity: 1, entryPrice: 7000, stop: 6950, takeProfit: 7100 });
+    const res = await post("/bracket", cookie, LONG);
     expect(res.status).toBe(502);
     expect(((await res.json()) as any).error).toContain("Rejected");
   });
   test("wrong order count from Propr is a 502", async () => {
     place = () => Response.json({ data: [] });
     const cookie = await login();
-    const res = await post("/bracket", cookie, { asset: "xyz:SP500", side: "long", quantity: 1, entryPrice: 7000, stop: 6950, takeProfit: 7100 });
+    const res = await post("/bracket", cookie, LONG);
     expect(res.status).toBe(502);
   });
   test("notional above MAX_NOTIONAL is rejected", async () => {
     const cookie = await login();
-    const big = { asset: "xyz:SP500", side: "long", quantity: 400, entryPrice: 7000, stop: 6950, takeProfit: 7100 }; // 2.8M
+    const big = { ...LONG, quantity: 400 }; // 2.8M
     expect((await post("/bracket", cookie, big)).status).toBe(400);
     expect(proprCalls().length).toBe(0);
     process.env.MAX_NOTIONAL = "100000";
@@ -186,7 +203,7 @@ describe("quantity decimals and zod", () => {
     expect(qtyError("xyz:XYZ100", 1.0001)).toBeNull();
     expect(qtyError("xyz:XYZ100", 1.00005)).not.toBeNull();
     const cookie = await login();
-    const res = await post("/bracket", cookie, { asset: "xyz:SP500", side: "long", quantity: 1.0005, entryPrice: 7000, stop: 6950, takeProfit: 7100 });
+    const res = await post("/bracket", cookie, { ...LONG, quantity: 1.0005 });
     expect(res.status).toBe(400);
     expect(calls.length).toBe(0);
   });
@@ -601,8 +618,8 @@ describe("tournament assets (one registry)", () => {
     const mids: Record<string, number> = { "xyz:SP500": 7000, "xyz:XYZ100": 27000, "xyz:GOLD": 4000, "xyz:CL": 60, "xyz:BRENTOIL": 64 };
     for (const id of ASSET_IDS) {
       calls = []; place = okPlace;
-      const m = mids[id]!;
-      const res = await post("/bracket", cookie, { asset: id, side: "long", quantity: 1, stop: m * 0.995, takeProfit: m * 1.02 });
+      const entry = mids[id]! * 0.998, stop = entry * 0.992, takeProfit = entry * 1.02;
+      const res = await post("/bracket", cookie, { asset: id, side: "long", quantity: 1, entryPrice: entry, stop, takeProfit });
       expect(res.status).toBe(200);
       expect(orderPosts()[0]!.body.orders.map((o: any) => o.asset)).toEqual([id, id, id]);
     }
@@ -617,17 +634,19 @@ describe("tournament assets (one registry)", () => {
 
   test("notional is capped per market (GOLD $770k) and by MAX_NOTIONAL", async () => {
     const cookie = await login();
-    const over = await post("/bracket", cookie, { asset: "xyz:GOLD", side: "long", quantity: 200, stop: 3900, takeProfit: 4200 }); // 800k
+    const gold = { asset: "xyz:GOLD", side: "long", entryPrice: 3990, stop: 3960, takeProfit: 4090 };
+    const over = await post("/bracket", cookie, { ...gold, quantity: 200 }); // 798k
     expect(over.status).toBe(400);
     expect((await over.json() as any).error).toContain("over the tournament cap 770000");
-    expect((await post("/bracket", cookie, { asset: "xyz:GOLD", side: "long", quantity: 190, stop: 3900, takeProfit: 4200 })).status).toBe(200); // 760k
-    expect((await post("/bracket", cookie, { asset: "xyz:BRENTOIL", side: "long", quantity: 10_700, stop: 60, takeProfit: 70 })).status).toBe(400); // 684.8k > BRENT's 680k
-    expect((await post("/bracket", cookie, { asset: "xyz:BRENTOIL", side: "long", quantity: 10_600, stop: 60, takeProfit: 70 })).status).toBe(200); // 678.4k
+    expect((await post("/bracket", cookie, { ...gold, quantity: 190 })).status).toBe(200); // 758k
+    const brent = { asset: "xyz:BRENTOIL", side: "long", entryPrice: 63.8, stop: 63.2, takeProfit: 65.5 };
+    expect((await post("/bracket", cookie, { ...brent, quantity: 10_700 })).status).toBe(400); // 682.7k > BRENT's 680k
+    expect((await post("/bracket", cookie, { ...brent, quantity: 10_600 })).status).toBe(200); // 676.3k
   });
 
   test("the global MAX_NOTIONAL still applies on top of a market's cap", async () => {
     process.env.MAX_NOTIONAL = "100000";
-    const res = await post("/bracket", await login(), { asset: "xyz:SP500", side: "long", quantity: 20, stop: 6900, takeProfit: 7200 }); // 140k
+    const res = await post("/bracket", await login(), { ...LONG, quantity: 20 }); // 140k
     expect(res.status).toBe(400);
     expect((await res.json() as any).error).toContain("MAX_NOTIONAL");
   });
@@ -656,7 +675,7 @@ describe("tournament assets (one registry)", () => {
 });
 
 describe("server-side bracket guards", () => {
-  const sp = { asset: "xyz:SP500", side: "long", quantity: 1, entryPrice: 7000, stop: 6950, takeProfit: 7100 };
+  const sp = LONG;
   /** Answer the margin-config GET of one asset differently. */
   const withMargin = (asset: string, cfg: { leverage: string; marginMode?: string }) => {
     const f = globalThis.fetch;
@@ -668,7 +687,7 @@ describe("server-side bracket guards", () => {
   test("leverage above the market's maximum is refused, cross margin is refused", async () => {
     const cookie = await login();
     withMargin("xyz:CL", { leverage: "11" });
-    const over = await post("/bracket", cookie, { asset: "xyz:CL", side: "long", quantity: 1, entryPrice: 60, stop: 59.8, takeProfit: 62 });
+    const over = await post("/bracket", cookie, { asset: "xyz:CL", side: "long", quantity: 1, entryPrice: 59.8, stop: 59.4, takeProfit: 60.8 });
     expect(over.status).toBe(400);
     expect((await over.json() as any).error).toContain("WTI leverage is 11x, above its 10x maximum");
     withMargin("xyz:SP500", { leverage: "20", marginMode: "cross" });
@@ -678,16 +697,16 @@ describe("server-side bracket guards", () => {
   });
 
   test("a stop too close to the liquidation price is refused for the web and TUI too", async () => {
-    const res = await post("/bracket", await login(), { ...sp, stop: 6900 }); // 40x: liquidation 1.25% away, stop limit 1%
+    const res = await post("/bracket", await login(), { ...sp, stop: 6910, takeProfit: 7200 }); // 40x: liquidation 1.25% away, stop limit 1%
     expect(res.status).toBe(400);
-    expect((await res.json() as any).error).toContain("too close to the estimated liquidation price 6912.50");
+    expect((await res.json() as any).error).toContain("too close to the estimated liquidation price");
     expect(orderPosts()).toEqual([]);
-    expect((await post("/bracket", await login(), { ...sp, stop: 6935 })).status).toBe(200);
+    expect((await post("/bracket", await login(), { ...sp, stop: 6935, takeProfit: 7100 })).status).toBe(200);
   });
 
   test("the guard follows the market's own leverage", async () => {
     // GOLD at 1x (the mock's default) has 50% of room: a 5% stop is fine; at 20x it is not
-    const body = { asset: "xyz:GOLD", side: "long", quantity: 1, entryPrice: 4000, stop: 3800, takeProfit: 4200 };
+    const body = { asset: "xyz:GOLD", side: "long", quantity: 1, entryPrice: 3990, stop: 3800, takeProfit: 4400 };
     expect((await post("/bracket", await login(), body)).status).toBe(200);
     withMargin("xyz:GOLD", { leverage: "20" });
     expect((await post("/bracket", await login(), body)).status).toBe(400);
@@ -706,7 +725,7 @@ describe("server-side bracket guards", () => {
       { orderId: "s1", asset: "xyz:GOLD", type: "stop_market", status: "open", quantity: "500", reduceOnly: true },
       { orderId: "o2", asset: "xyz:SP500", type: "limit", status: "open", quantity: "500", price: "7000", reduceOnly: false },
     ];
-    const gold = { asset: "xyz:GOLD", side: "long", quantity: 50, entryPrice: 4000, stop: 3900, takeProfit: 4200 }; // +200k = 800k
+    const gold = { asset: "xyz:GOLD", side: "long", quantity: 50, entryPrice: 3990, stop: 3950, takeProfit: 4150 }; // +200k = 800k
     expect((await post("/bracket", cookie, gold)).status).toBe(400);
     expect((await post("/bracket", cookie, { ...gold, quantity: 40 })).status).toBe(200); // 760k
   });
@@ -728,5 +747,84 @@ describe("server-side bracket guards", () => {
     expect(leverageGuardError({ ...ok, marginMode: "cross" })).toContain("only isolated");
     expect(leverageGuardError({ ...ok, leverage: 21 })).toContain("above its 20x maximum");
     expect(leverageGuardError({ ...ok, stop: 3910 })).toContain("too close");
+  });
+});
+
+describe("entry rules (limit-only, level-safe)", () => {
+  const err = async (res: Response) => ((await res.json()) as any).error as string;
+  const sent = () => orderPosts().length;
+
+  test("a market order is refused: opening orders are limits (the 02:52 market chase)", async () => {
+    const cookie = await login();
+    MIDS["xyz:SP500"] = 7365.8; // the 02:52 case: a market buy at 7365.8, stop 0.27% away, into the prior high
+    try {
+      const chase = { asset: "xyz:SP500", side: "long", quantity: 1, stop: 7346, takeProfit: 7430 };
+      const res = await post("/bracket", cookie, chase);
+      expect(res.status).toBe(400);
+      expect(await err(res)).toContain("opening orders must be limit orders");
+      const short = await post("/bracket", cookie, { ...chase, side: "short", stop: 7385, takeProfit: 7300 });
+      expect(await err(short)).toContain("opening orders must be limit orders");
+      expect(sent()).toBe(0);
+    } finally { MIDS["xyz:SP500"] = 7000; }
+  });
+
+  test("a marketable limit, or one closer than the offset, is refused for a long and for a short", async () => {
+    const cookie = await login();
+    expect(await err(await post("/bracket", cookie, { ...LONG, entryPrice: 7000, stop: 6940, takeProfit: 7140 }))).toContain("marketable"); // at the mid
+    expect(await err(await post("/bracket", cookie, { ...LONG, entryPrice: 7010, stop: 6950, takeProfit: 7150 }))).toContain("marketable"); // above it
+    expect(await err(await post("/bracket", cookie, { ...LONG, entryPrice: 6995, stop: 6935, takeProfit: 7135 }))).toContain("only 0.071% from the mid");
+    expect(await err(await post("/bracket", cookie, { ...SHORT, entryPrice: 7000, stop: 7060, takeProfit: 6860 }))).toContain("marketable");
+    expect(await err(await post("/bracket", cookie, { ...SHORT, entryPrice: 7005, stop: 7065, takeProfit: 6865 }))).toContain("only 0.071% from the mid");
+    expect(sent()).toBe(0);
+    expect((await post("/bracket", cookie, { ...LONG, entryPrice: 6993, stop: 6933, takeProfit: 7133 })).status).toBe(200); // exactly 0.1% below
+    expect((await post("/bracket", cookie, { ...SHORT, entryPrice: 7007, stop: 7067, takeProfit: 6867 })).status).toBe(200);
+  });
+
+  test("anti-chase: a limit within 0.1% of the last hour's high (long) or low (short) is refused", async () => {
+    const cookie = await login();
+    candles = (coin, iv) => iv === "5m" ? calmCandles(coin, iv).map((k) => ({ ...k, h: "6995", l: "6930" })) : calmCandles(coin, iv); // the hour's high is 6995
+    const long = await post("/bracket", cookie, LONG); // 6990 >= 6995 x 0.999
+    expect(await err(long)).toContain("within 0.1% of the last hour's high 6995");
+    candles = (coin, iv) => iv === "5m" ? calmCandles(coin, iv).map((k) => ({ ...k, h: "7090", l: "7005" })) : calmCandles(coin, iv);
+    const short = await post("/bracket", cookie, SHORT); // 7010 <= 7005 x 1.001
+    expect(await err(short)).toContain("within 0.1% of the last hour's low 7005");
+    expect(sent()).toBe(0);
+    candles = (coin, iv) => iv === "5m" ? calmCandles(coin, iv).map((k) => ({ ...k, h: "6990", l: "6900" })) : calmCandles(coin, iv); // the high is 6990: a limit under 6990 x 0.999 is fine
+    expect((await post("/bracket", cookie, { ...LONG, entryPrice: 6980, stop: 6920, takeProfit: 7120 })).status).toBe(200);
+  });
+
+  test("reward:risk below the minimum (2) is refused, long and short", async () => {
+    const cookie = await login();
+    expect(await err(await post("/bracket", cookie, { ...LONG, takeProfit: 7080 }))).toContain("reward:risk is 1.50"); // 90 vs 60
+    expect(await err(await post("/bracket", cookie, { ...SHORT, takeProfit: 6930 }))).toContain("reward:risk is 1.33");
+    expect((await post("/bracket", cookie, { ...LONG, takeProfit: 7110 })).status).toBe(200); // exactly 2R
+  });
+
+  test("the stop must be at least minStopAtr x the 4h ATR away, with the numbers in the error", async () => {
+    const cookie = await login();
+    const res = await post("/bracket", cookie, { ...LONG, stop: 6960, takeProfit: 7050 }); // 30 away; the 4h ATR is 70, floor 35
+    expect(res.status).toBe(400);
+    expect(await err(res)).toMatch(/stop is 30\.00 \(0\.43%\).*0\.5 x the 4h ATR14 70\.00 = 35\.00/);
+    expect(await err(await post("/bracket", cookie, { ...SHORT, stop: 7040, takeProfit: 6950 }))).toContain("below 0.5 x the 4h ATR14");
+    expect((await post("/bracket", cookie, { ...LONG, stop: 6955, takeProfit: 7060 })).status).toBe(200); // 35 away: at the floor
+  });
+
+  test("candles that cannot be fetched refuse the order, with no order placed", async () => {
+    const cookie = await login();
+    candles = () => new Response("down", { status: 500 });
+    const res = await post("/bracket", cookie, LONG);
+    expect(res.status).toBe(502);
+    expect(await err(res)).toContain("candles unavailable");
+    expect(sent()).toBe(0);
+  });
+
+  test("the thresholds come from the desk's agent config", async () => {
+    const docs = new Map<string, unknown>([["agent/config.json", { minRR: 3, minStopAtr: 0.2, minEntryOffsetPct: 0.5 }]]);
+    setStore({ read: async (n) => (docs.has(n) ? structuredClone(docs.get(n)) : null), write: async () => {} });
+    try {
+      const cookie = await login();
+      expect(await err(await post("/bracket", cookie, LONG))).toContain("only 0.143% from the mid"); // 0.5% offset now
+      expect(await err(await post("/bracket", cookie, { ...LONG, entryPrice: 6960, stop: 6900, takeProfit: 7100 }))).toContain("below the minimum 3"); // 2.33R
+    } finally { setStore(blobStore); }
   });
 });

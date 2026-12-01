@@ -47,6 +47,31 @@ describe("heartbeat budget", () => {
   });
 });
 
+describe("heartbeat events and sessions", () => {
+  test("the next catalysts and session windows are stored with the live status; ticks do not carry them", async () => {
+    const c = await login();
+    const events = [{ at: "2026-12-04T13:30Z", name: "NFP", markets: "indices, gold" }];
+    const sessions = [{ at: "2026-12-03T14:30Z", name: "US cash open", markets: "all markets" }, { at: "2026-12-03T19:30Z", name: "NYMEX crude settlement", markets: "WTI, BRENT" }];
+    expect((await call("POST", "/agent/heartbeat", c, beat({ events, sessions }))).status).toBe(200);
+    const view = await (await call("GET", "/agent", c)).json();
+    expect(view.status.events).toEqual(events);
+    expect(view.status.sessions).toEqual(sessions);
+    expect((await call("POST", "/agent/heartbeat", c, beat({ events: Array(9).fill(events[0]) }))).status).toBe(400); // at most 8
+    expect((await call("POST", "/agent/heartbeat", c, tickBeat(1, { events, sessions }))).status).toBe(200);
+    expect((await (await call("GET", "/agent", c)).json()).ticks[0]).not.toHaveProperty("sessions");
+  });
+
+  test("the entry-rule settings: defaults and bounds", async () => {
+    const c = await login();
+    expect(DEFAULT_CONFIG).toMatchObject({ minEntryOffsetPct: 0.1, levelTolerancePct: 0.15, minStopAtr: 0.5, minRR: 2, maxNewEntriesPerDay: 3, reentryCooldownMin: 120 });
+    const put = async (b: object) => (await call("PUT", "/agent/config", c, b)).status;
+    expect([await put({ minRR: 1 }), await put({ minRR: 5 }), await put({ minRR: 0.9 }), await put({ minRR: 5.1 })]).toEqual([200, 200, 400, 400]);
+    expect([await put({ maxNewEntriesPerDay: 1 }), await put({ maxNewEntriesPerDay: 20 }), await put({ maxNewEntriesPerDay: 0 }), await put({ maxNewEntriesPerDay: 2.5 })]).toEqual([200, 200, 400, 400]);
+    expect([await put({ minStopAtr: 0.1 }), await put({ minStopAtr: 3 }), await put({ minStopAtr: 0.05 })]).toEqual([200, 200, 400]);
+    expect([await put({ minEntryOffsetPct: 0.05 }), await put({ levelTolerancePct: 1 }), await put({ levelTolerancePct: 1.1 }), await put({ reentryCooldownMin: 9 })]).toEqual([200, 200, 400, 400]);
+  });
+});
+
 describe("auth", () => {
   test("every agent route needs a session", async () => {
     for (const [m, p, b] of [["GET", "/agent"], ["PUT", "/agent/config", { paused: true }], ["POST", "/agent/tick-now", {}], ["POST", "/agent/heartbeat", beat()]] as const) {

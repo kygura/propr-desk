@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, readFileSync, existsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createClient, type DeskClient, type State } from "../../client/src/index";
+import type { Candle } from "../../backend/src/candles";
 import { createBreakevenStore } from "./breakeven";
 import { makeTools, MAX_ENTRY_NOTIONAL } from "./tools";
 
@@ -292,6 +293,142 @@ describe("breakeven", () => {
     await expect(t.run({ asset: "xyz:SP500", price: 6850, reason: "t" })).rejects.toThrow("above the entry");
     await expect(t.run({ asset: "xyz:SP500", price: 6950, reason: "t" })).rejects.toThrow("already crossed");
     expect(t.store.all()).toEqual({});
+  });
+});
+
+describe("entry rules: limits at levels, with a real stop and a reason", () => {
+  const NOW = Date.UTC(2026, 11, 3, 12, 0);
+  const cfg = { minEntryOffsetPct: 0.1, levelTolerancePct: 0.15, minStopAtr: 0.5, minRR: 2, maxNewEntriesPerDay: 3, reentryCooldownMin: 120 };
+  const MS: Record<string, number> = { "5m": 300_000, "4h": 14_400_000, "1d": 86_400_000 };
+  /** Calm candles around `mid`: 5m bars 0.1% tall, 4h 1%, 1d 2%; `swing(i)` may reshape bar i. */
+  const bars = (interval: string, mid: number, tall: number, swing: (i: number) => Partial<Candle> = () => ({})): Candle[] =>
+    Array.from({ length: 40 }, (_, i) => ({ t: Math.floor(NOW / MS[interval]!) * MS[interval]! - (40 - i) * MS[interval]!, o: mid, h: mid * (1 + tall / 2), l: mid * (1 - tall / 2), c: mid, ...swing(i) }));
+  const series = (mid = 7000, o: { h4?: (i: number) => Partial<Candle>; d1?: (i: number) => Partial<Candle>; m5?: (i: number) => Partial<Candle> } = {}) =>
+    async (_a: string, iv: string) => (iv === "5m" ? bars("5m", mid, 0.001, o.m5) : iv === "4h" ? bars("4h", mid, 0.01, o.h4) : bars("1d", mid, 0.02, o.d1));
+  const thesisPath = join(mkdtempSync(join(tmpdir(), "thesis-rules-")), "THESIS.md");
+  writeFileSync(thesisPath, "## Thesis\nbearish\n\n## Levels\n| | SP500 |\n|-|-|\n| 61.8% | 6992 |\n| Shelf | 7398-7437 |\n");
+  let entries: number, stopout: number | null, blackout: { name: string } | null, onEntry: number;
+  const open = (candles = series(), client: DeskClient = fakeClient(), over: { dry?: boolean; cfg?: Partial<typeof cfg> } = {}) => {
+    const t = makeTools({
+      client, dry: () => over.dry ?? false, paused: () => false, journal: () => {}, thesisFile: thesisPath,
+      rules: { cfg: () => ({ ...cfg, ...over.cfg }), candles, now: () => NOW, blackout: () => blackout, entriesToday: () => entries, lastStopoutAt: () => stopout, onEntry: () => void onEntry++ },
+    }).find((x) => x.name === "open_bracket")!;
+    return (i: object) => t.run(i);
+  };
+  // a long limit 0.14% under the 7000 mid, anchored on the thesis' 6992, 60 stop, 2.3R
+  const long = { asset: "xyz:SP500", side: "long", quantity: 1, entry_price: 6990, stop: 6930, take_profit: 7130, level: 6992, level_source: "thesis", aligned: true, reason: "t" };
+  const short = { ...long, side: "short", entry_price: 7010, stop: 7070, take_profit: 6870, level: 7437, level_source: "thesis" };
+  beforeEach(() => { entries = 0; stopout = null; blackout = null; onEntry = 0; });
+
+  test("a limit at a thesis level passes, long and short, and counts as an entry", async () => {
+    await open()(long);
+    await open()({ ...long, side: "short", entry_price: 7437, level: 7437, stop: 7497, take_profit: 7317 });
+    expect(sent).toHaveLength(2);
+    expect(onEntry).toBe(2);
+  });
+
+  test("market and marketable entries are refused, including the 02:52 market chase at 7365.8", async () => {
+    await expect(open()({ ...long, entry_price: undefined })).rejects.toThrow("opening orders must be limit orders");
+    await expect(open()({ ...short, entry_price: undefined })).rejects.toThrow("opening orders must be limit orders");
+    await expect(open()({ ...long, entry_price: 7000 })).rejects.toThrow("marketable");
+    await expect(open()({ ...short, entry_price: 7005 })).rejects.toThrow("only 0.071% from the mid");
+    const chaseState = { ...state(), mids: { ...state().mids, "xyz:SP500": 7365.8 } };
+    const hourHigh = series(7365.8, { m5: () => ({ h: 7371.3, l: 7348.7 }) });
+    await expect(open(hourHigh, fakeClient(chaseState))({ ...long, entry_price: undefined, stop: 7346, take_profit: 7430, level: 7371, level_source: "event" })).rejects.toThrow("opening orders must be limit orders");
+    // the same long as a limit at a pullback is judged on its merits: 20 of stop is under half the 4h ATR (0.5 x 73.7)
+    await expect(open(hourHigh, fakeClient(chaseState))({ ...long, entry_price: 7358, stop: 7338, take_profit: 7418, level: 7358, level_source: "event" })).rejects.toThrow("below 0.5 x the 4h ATR14");
+    expect(sent).toEqual([]);
+  });
+
+  test("anti-chase: a limit within 0.1% of the last hour's extreme is refused", async () => {
+    await expect(open(series(7000, { m5: () => ({ h: 6995 }) }))(long)).rejects.toThrow("within 0.1% of the last hour's high 6995");
+    await expect(open(series(7000, { m5: () => ({ l: 7005 }) }))(short)).rejects.toThrow("within 0.1% of the last hour's low 7005");
+  });
+
+  test("reward:risk and the 4h-ATR stop floor (long and short)", async () => {
+    await expect(open()({ ...long, take_profit: 7080 })).rejects.toThrow("reward:risk is 1.50");
+    await expect(open()({ ...short, take_profit: 6930 })).rejects.toThrow("reward:risk is 1.33");
+    await expect(open()({ ...long, stop: 6960, take_profit: 7050 })).rejects.toThrow("below 0.5 x the 4h ATR14 70.00 = 35.00");
+    await expect(open()({ ...short, stop: 7040, take_profit: 6950 })).rejects.toThrow("below 0.5 x the 4h ATR14");
+    await open()({ ...long, stop: 6955, take_profit: 7060 }); // 35 away: at the floor, exactly 2R
+    await expect(open(series(), fakeClient(), { cfg: { minRR: 3 } })(long)).rejects.toThrow("below the minimum 3");
+  });
+
+  test("the stop floor still sits inside the liquidation buffer", async () => {
+    // 40x: the stop may be at most 80% of 1.25% (70) from the entry, the ATR floor with a wide market is 105: no stop satisfies both
+    await expect(open(series(7000, { h4: () => ({ h: 7210, l: 6790 }) }))(long)).rejects.toThrow(/ATR|liquidation/);
+  });
+
+  test("level anchoring: thesis table, with tolerance", async () => {
+    await expect(open()({ ...long, level: 6950 })).rejects.toThrow("not within 0.15% of the level 6950");
+    await expect(open()({ ...long, entry_price: 6950, stop: 6890, take_profit: 7070, level: 6950 })).rejects.toThrow("not a price in the THESIS Levels table");
+    await open()({ ...long, entry_price: 6985, stop: 6925, take_profit: 7105, level: 6992 }); // 0.1% away from the level: inside the tolerance
+    expect(sent).toHaveLength(1);
+  });
+
+  test("level anchoring: 4h swings (a pivot low, a pivot high) of the last 20 closed candles", async () => {
+    const swings = series(7000, { h4: (i) => (i === 30 ? { l: 6900 } : i === 33 ? { h: 7120 } : {}) });
+    await open(swings)({ ...long, entry_price: 6900, stop: 6840, take_profit: 7020, level: 6900, level_source: "4h" });
+    await open(swings)({ ...short, entry_price: 7120, stop: 7180, take_profit: 7000, level: 7120, level_source: "4h" });
+    await expect(open(swings)({ ...long, entry_price: 6950, stop: 6890, take_profit: 7070, level: 6950, level_source: "4h" })).rejects.toThrow("not a swing high or low of the last 20 closed 4h candles");
+    const old = series(7000, { h4: (i) => (i === 5 ? { l: 6900 } : {}) }); // 35 closed bars ago: outside the 20
+    await expect(open(old)({ ...long, entry_price: 6900, stop: 6840, take_profit: 7020, level: 6900, level_source: "4h" })).rejects.toThrow("last 20 closed 4h");
+    expect(sent).toHaveLength(2);
+  });
+
+  test("level anchoring: daily swings of the last 10 closed candles; the forming candle does not count", async () => {
+    const d = series(7000, { d1: (i) => (i === 35 ? { l: 6800 } : {}) });
+    await open(d)({ ...long, entry_price: 6800, stop: 6740, take_profit: 6920, level: 6800, level_source: "1d" });
+    await expect(open(d)({ ...long, entry_price: 6850, stop: 6790, take_profit: 6970, level: 6850, level_source: "1d" })).rejects.toThrow("last 10 closed 1d");
+    const forming = async (a: string, iv: string) => (iv === "1d" ? [...bars("1d", 7000, 0.02), { t: Math.floor(NOW / 86_400_000) * 86_400_000, o: 7000, h: 7000, l: 6800, c: 7000 }] : series()(a, iv));
+    await expect(open(forming)({ ...long, entry_price: 6800, stop: 6740, take_profit: 6920, level: 6800, level_source: "1d" })).rejects.toThrow("last 10 closed 1d");
+  });
+
+  test("level and level_source are required, an event level needs only the tolerance", async () => {
+    await expect(open()({ ...long, level: undefined })).rejects.toThrow("level and level_source are required");
+    await open()({ ...long, level_source: "event", level: 6990 });
+    await expect(open()({ ...long, level_source: "event", level: 6900 })).rejects.toThrow("not within 0.15%");
+  });
+
+  test("daily cap: the fourth entry of the UTC day is refused; a dry run is not counted", async () => {
+    entries = 3;
+    await expect(open()(long)).rejects.toThrow("already 3 new entries today (max 3)");
+    entries = 2;
+    await open()(long);
+    expect(onEntry).toBe(1);
+    expect(await open(series(), fakeClient(), { dry: true })(long)).toStartWith("DRY_RUN");
+    expect(onEntry).toBe(1);
+  });
+
+  test("cooldown after a stop-out on the same asset only", async () => {
+    stopout = NOW - 60 * 60_000;
+    await expect(open()(long)).rejects.toThrow("SP500 stopped out 60m ago: no re-entry for 120m");
+    stopout = NOW - 121 * 60_000;
+    await open()(long);
+    stopout = NOW - 60 * 60_000;
+    const other = { ...long, asset: "xyz:XYZ100", entry_price: 26900, stop: 26700, take_profit: 27300, level: 26900, level_source: "event" };
+    const t = makeTools({ client: fakeClient(), dry: () => false, paused: () => false, journal: () => {}, thesisFile: thesisPath, rules: { cfg: () => cfg, candles: series(27000), now: () => NOW, blackout: () => null, entriesToday: () => 0, lastStopoutAt: (a) => (a === "xyz:SP500" ? stopout : null), onEntry: () => {} } }).find((x) => x.name === "open_bracket")!;
+    await t.run(other);
+    expect(sent).toHaveLength(2);
+  });
+
+  test("blackout around a scheduled event blocks new entries", async () => {
+    blackout = { name: "NFP" };
+    await expect(open()(long)).rejects.toThrow("no new entries from 30 minutes before to 15 minutes after NFP");
+    expect(sent).toEqual([]);
+  });
+
+  test("counter-thesis size: aligned=false caps the notional at half the normal entry", async () => {
+    const big = { ...long, quantity: 60 }; // 419k: fine aligned (cap 600k), too big counter-thesis (300k)
+    await open()(big);
+    await expect(open()({ ...big, aligned: false })).rejects.toThrow("capped at half the normal size (notional 300000)");
+    await open()({ ...long, aligned: false });
+    expect(sent).toHaveLength(2);
+  });
+
+  test("candles that cannot be fetched refuse the entry", async () => {
+    await expect(open(async () => { throw new Error("Hyperliquid candles 500"); })(long)).rejects.toThrow("cannot verify the entry: candles unavailable");
+    expect(sent).toEqual([]);
   });
 });
 

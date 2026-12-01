@@ -51,6 +51,10 @@ async function readConfig(): Promise<AgentConfig> {
   console.error(`${CONFIG}: stored document is invalid, using paused defaults`);
   return CORRUPT_CONFIG;
 }
+/** The desk's agent settings for a guard that needs them; a store outage falls back to the defaults (the guards still apply). */
+export async function agentConfigOrDefault(): Promise<AgentConfig> {
+  try { return await readConfig(); } catch { return DEFAULT_CONFIG; }
+}
 const ticksDoc = z.array(z.unknown()).transform((a) => a.flatMap((t) => { const p = tickSchema.safeParse(t); return p.success ? [p.data] : []; }));
 
 export const isStale = (status: Pick<AgentStatus, "receivedAt"> | null, now = Date.now()) => !status || now - Date.parse(status.receivedAt) > STALE_MS;
@@ -88,7 +92,7 @@ agentRoutes.post("/heartbeat", async (c) => {
   if (Buffer.byteLength(raw) > MAX_HEARTBEAT_BYTES) return c.json({ error: `Heartbeat larger than ${MAX_HEARTBEAT_BYTES} bytes` }, 413);
   let json: unknown;
   try { json = JSON.parse(raw); } catch { return c.json({ error: "body: invalid JSON" }, 400); }
-  const { thesis, journalTail, version, wake, budget, ...rest } = heartbeatSchema.parse(json);
+  const { thesis, journalTail, version, wake, budget, events, sessions, ...rest } = heartbeatSchema.parse(json);
 
   const [config, prev] = await Promise.all([readConfig(), load(LIVE, liveSchema)]);
   const now = new Date().toISOString();
@@ -105,6 +109,6 @@ agentRoutes.post("/heartbeat", async (c) => {
       await store.write(STATUS, { lastTick: tick, thesis: thesis ?? last?.thesis, journalTail: journalTail ?? last?.journalTail });
     }
   }
-  await store.write(LIVE, { receivedAt: now, at: rest.at, host: rest.host, version, ...(conflict && { conflict }), ...(budget && { budget }) });
+  await store.write(LIVE, { receivedAt: now, at: rest.at, host: rest.host, version, ...(conflict && { conflict }), ...(budget && { budget }), ...(events && { events }), ...(sessions && { sessions }) });
   return c.json({ config, conflict: !!conflict });
 });

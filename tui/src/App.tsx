@@ -24,7 +24,7 @@ type Mode =
   | { k: "lev"; target: boolean; label: Label; text: string } // target = the agent's target leverage, else an asset's real one
   | { k: "confirm"; prompt: string; run: () => Promise<MutationResult> }
   | { k: "aconfirm"; label: string; prompt: string; run: () => Promise<unknown> }; // agent controls: nothing to format, just done / failed
-const SETTINGS = { n: ["newsEveryMinutes", "News search every (min)"], s: ["staleSetupHours", "Stale entry after (h)"], e: ["maxEntryDistancePct", "Max entry distance (%)"], b: ["dailyBudgetUsd", "Daily LLM budget ($)"], h: ["maxQuietHours", "Max quiet hours"], c: ["softPersist", "Soft trigger persists (wakes)"], k: ["softCooldownMin", "Soft trigger cooldown (min)"], x: ["maxEscalationsPerHour", "Max escalations per hour"] } as const;
+const SETTINGS = { n: ["newsEveryMinutes", "News search every (min)"], s: ["staleSetupHours", "Stale entry after (h)"], e: ["maxEntryDistancePct", "Max entry distance (%)"], b: ["dailyBudgetUsd", "Daily LLM budget ($)"], h: ["maxQuietHours", "Max quiet hours"], c: ["softPersist", "Soft trigger persists (wakes)"], k: ["softCooldownMin", "Soft trigger cooldown (min)"], x: ["maxEscalationsPerHour", "Max escalations per hour"], i: ["minEntryOffsetPct", "Min entry offset from mid (%)"], l: ["levelTolerancePct", "Level tolerance (%)"], o: ["minStopAtr", "Min stop (x 4h ATR)"], u: ["minRR", "Min reward:risk"], y: ["maxNewEntriesPerDay", "Max new entries per day"], z: ["reentryCooldownMin", "Re-entry cooldown (min)"] } as const;
 type SettingKey = (typeof SETTINGS)[keyof typeof SETTINGS][0];
 interface Toast { text: string; err: boolean; dim: boolean }
 
@@ -297,7 +297,7 @@ export function App({ client }: { client: DeskClient }) {
       if (input === "m") return void agentAct("Decider model", () => client.agentConfig({ deciderModel: next(DECIDER_MODELS, c.deciderModel) }));
       if (input === "f") return void agentAct("Decider effort", () => client.agentConfig({ deciderEffort: next(DECIDER_EFFORTS, c.deciderEffort) }));
       if (input === "w") return void agentAct("Manager model", () => client.agentConfig({ managerModel: next(DECIDER_MODELS, c.managerModel) }));
-      if (input === "n" || input === "s" || input === "e" || input === "b" || input === "h" || input === "c" || input === "k" || input === "x") {
+      if (input === "n" || input === "s" || input === "e" || input === "b" || input === "h" || input === "c" || input === "k" || input === "x" || input === "i" || input === "l" || input === "o" || input === "u" || input === "y" || input === "z") {
         const [key] = SETTINGS[input];
         return setMode({ k: "set", key, text: String(c[key]) });
       }
@@ -454,7 +454,7 @@ function TicketForm({ t, field, mid }: { t: Ticket; field: Field; mid: number | 
         <Text bold color="green" inverse={long}> LONG </Text>
         <Text bold color="red" inverse={!long}> SHORT </Text>
       </Box>
-      <Box><Field_ name="qty" value={t.quantity} active={field === "quantity"} w={fw} /><Field_ name="entry" value={t.entry} active={field === "entry"} hint="market" w={fw} /></Box>
+      <Box><Field_ name="qty" value={t.quantity} active={field === "quantity"} w={fw} /><Field_ name="entry" value={t.entry} active={field === "entry"} hint="limit price" w={fw} /></Box>
       <Box><Field_ name="stop" value={t.stop} active={field === "stop"} w={fw} /><Field_ name="tp" value={t.tp} active={field === "tp"} w={fw} /></Box>
       <Field_ name="note" value={t.note} active={field === "note"} w={fw * 2} />
       <Text>
@@ -501,7 +501,7 @@ function AgentPanel({ view, error, rows, levs }: { view: AgentView | null; error
   const levLimit = limits.length ? Math.min(...limits) : null;
   const recent = ticks.slice(0, 5);
   const thesis = (status?.thesis ?? "").split("\n");
-  const room = Math.max(3, rows - 12); // status 2, banners 2, two titles, tick header + 5 rows
+  const room = Math.max(3, rows - 13); // status 2, banners 2, two titles, tick header + 5 rows
   const cost = todayCost(ticks);
   const h = health(view);
   return (
@@ -518,6 +518,11 @@ function AgentPanel({ view, error, rows, levs }: { view: AgentView | null; error
         <Text dimColor>  target {config.targetLeverage}x{levLimit !== null && config.targetLeverage > levLimit ? ` (above Propr's advisory ${levLimit}x)` : ""} · {config.aggressiveness} · news {config.newsEveryMinutes}m · stale {config.staleSetupHours}h/{config.maxEntryDistancePct}%</Text>
       </Text>
       <Text dimColor wrap="truncate">last tick {status?.lastTick ? `${ago(status.lastTick.at)} ago (${status.lastTick.wake})` : "-"}  today ${cost.usd.toFixed(2)}{cost.partial ? "+" : ""}</Text>
+      {(status?.events?.length || status?.sessions?.length) ? (
+        <Text dimColor wrap="truncate">
+          next {[...(status.events ?? []).slice(0, 2).map((e) => `${e.at.slice(5, 10)} ${e.at.slice(11)} ${e.name}`), ...(status.sessions ?? []).slice(0, 2).map((s) => `${s.at.slice(11)} ${s.name}`)].join(" · ")}
+        </Text>
+      ) : null}
       <Title text="THESIS" focused={false} />
       {thesis.slice(0, room).map((l, i) => <Text key={i} wrap="truncate">{l || " "}</Text>)}
       {thesis.length > room && <Text dimColor>  … {thesis.length - room} more lines</Text>}
@@ -536,13 +541,13 @@ function Help() {
     <Box flexDirection="column" borderStyle="round" paddingX={2}>
       <Text bold>propr-desk keys</Text>
       {[
-        ["j/k ↑↓", "move selection"], ["tab", "switch positions / orders"], ["n", "new bracket (market or limit entry + stop + TP)"],
+        ["j/k ↑↓", "move selection"], ["tab", "switch positions / orders"], ["n", "new bracket (limit entry + stop + TP)"],
         ["c", "close 50% of selected position (market)"], ["C", "close all of selected position (y to confirm)"],
         ["m", "move stop of selected position"], ["v", "set leverage of the selected asset (y to confirm; not with a position open)"], ["x", "cancel selected order (y to confirm)"],
         ["g", "toggle desk / agent view"], ["r", "refresh now (auto every 5s)"], ["?", "this help"], ["q", "quit"],
       ].map(([k, d]) => row(k!, d!))}
       <Text bold>In the agent view</Text>
-      {[["p", "pause / resume (y to confirm resume)"], ["d", "dry-run on / off (y to confirm going live)"], ["t", "tick now (not while paused)"], ["v", "agent target leverage"], ["n / s / e", "news interval (min) / stale entry age (h) / max entry distance (%)"], ["b / h", "daily LLM budget ($) / max quiet hours before a forced decision"], ["m / f / w", "cycle decider model / effort / manager model"], ["c / k / x", "soft trigger persistence (wakes) / cooldown (min) / max escalations per hour"], ["a", "cycle aggressiveness low / normal / high (the bar for taking trades)"]].map(([k, d]) => row(k!, d!))}
+      {[["p", "pause / resume (y to confirm resume)"], ["d", "dry-run on / off (y to confirm going live)"], ["t", "tick now (not while paused)"], ["v", "agent target leverage"], ["n / s / e", "news interval (min) / stale entry age (h) / max entry distance (%)"], ["b / h", "daily LLM budget ($) / max quiet hours before a forced decision"], ["m / f / w", "cycle decider model / effort / manager model"], ["c / k / x", "soft trigger persistence (wakes) / cooldown (min) / max escalations per hour"], ["i / l / o / u", "min entry offset % / level tolerance % / min stop (4h ATR) / min reward:risk"], ["y / z", "max new entries per day / re-entry cooldown after a stop-out (min)"], ["a", "cycle aggressiveness low / normal / high (the bar for taking trades)"]].map(([k, d]) => row(k!, d!))}
       <Text bold>In the ticket</Text>
       {[["a", "cycle the market"], ["l / s", "long / short"], ["tab ↑↓", "next / previous field"], ["enter", "send"], ["esc", "cancel"]].map(([k, d]) => row(k!, d!))}
       <Text dimColor>a/l/s are hotkeys in number fields and plain letters in the note. Any key closes this help.</Text>

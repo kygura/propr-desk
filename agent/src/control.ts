@@ -32,6 +32,12 @@ const wireConfig = agentConfigSchema.extend({
   softPersist: shape.softPersist.default(CONFIG_BOUNDS.softPersist.def),
   softCooldownMin: shape.softCooldownMin.default(CONFIG_BOUNDS.softCooldownMin.def),
   maxEscalationsPerHour: shape.maxEscalationsPerHour.default(CONFIG_BOUNDS.maxEscalationsPerHour.def),
+  minEntryOffsetPct: shape.minEntryOffsetPct.default(CONFIG_BOUNDS.minEntryOffsetPct.def),
+  levelTolerancePct: shape.levelTolerancePct.default(CONFIG_BOUNDS.levelTolerancePct.def),
+  minStopAtr: shape.minStopAtr.default(CONFIG_BOUNDS.minStopAtr.def),
+  minRR: shape.minRR.default(CONFIG_BOUNDS.minRR.def),
+  maxNewEntriesPerDay: shape.maxNewEntriesPerDay.default(CONFIG_BOUNDS.maxNewEntriesPerDay.def),
+  reentryCooldownMin: shape.reentryCooldownMin.default(CONFIG_BOUNDS.reentryCooldownMin.def),
 });
 const replySchema = z.object({ config: wireConfig, conflict: z.boolean().optional() });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -44,6 +50,10 @@ export interface ControlOptions {
   journal?: (line: string) => void;
   /** Today's LLM spend, sent with every heartbeat so the desk can show it (and "budget: exhausted"). */
   budget?: () => BudgetInfo;
+  /** The next scheduled catalysts, sent with every heartbeat for display. */
+  events?: () => { at: string; name: string; markets: string }[];
+  /** The next session windows (US open, London open ...), same shape. */
+  sessions?: () => { at: string; name: string; markets: string }[];
   startTries?: number; // first-heartbeat attempts at startup (default 12 x 5s, about a minute)
   retryMs?: number;
 }
@@ -68,7 +78,7 @@ export function createControl(desk: Pick<DeskClient, "agentHeartbeat">, envDry: 
 
   async function send(extra?: Partial<Heartbeat>): Promise<boolean> {
     lastBeat = Date.now();
-    const body = { at: new Date().toISOString(), host: host(), version: pkg.version, ...(opts.budget && { budget: opts.budget() }), ...(extra ?? pending) } as Heartbeat;
+    const body = { at: new Date().toISOString(), host: host(), version: pkg.version, ...(opts.budget && { budget: opts.budget() }), ...(opts.events && { events: opts.events() }), ...(opts.sessions && { sessions: opts.sessions() }), ...(extra ?? pending) } as Heartbeat;
     try {
       const reply = replySchema.safeParse(await desk.agentHeartbeat(body));
       if (!reply.success) throw new Error("unexpected heartbeat reply");

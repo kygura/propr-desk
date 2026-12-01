@@ -43,7 +43,7 @@ export function preview(t: Ticket, mid: number | undefined): Preview {
     ...(t.note.trim() && { note: t.note.trim() }),
   };
   const parsed = bracketSchema.safeParse(body);
-  const error = qtyError(asset, quantity) ?? bracketError(t.side, ref, stop, takeProfit) ?? (parsed.success ? null : parsed.error.issues[0]!.message);
+  const error = qtyError(asset, quantity) ?? bracketError(t.side, ref, stop, takeProfit) ?? (t.entry.trim() ? null : "Entry limit price required: opening orders are limits") ?? (parsed.success ? null : parsed.error.issues[0]!.message);
   return error ? { ...out, error } : { ...out, body, error: "" };
 }
 

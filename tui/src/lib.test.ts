@@ -10,9 +10,15 @@ test("incomplete ticket is not an error, just not ready", () => {
 });
 
 test("long preview: notional, risk, reward, R", () => {
+  const p = preview(t({ quantity: "2", entry: "6990", stop: "6900", tp: "7300" }), 7000);
+  expect(p).toMatchObject({ ref: 6990, notional: 13980, risk: 180, reward: 620, error: "" });
+  expect(p.body).toEqual({ asset: "xyz:SP500", side: "long", quantity: 2, entryPrice: 6990, stop: 6900, takeProfit: 7300 });
+});
+
+test("a ticket without an entry price is not sendable: opening orders are limits", () => {
   const p = preview(t({ quantity: "2", stop: "6900", tp: "7300" }), 7000);
-  expect(p).toMatchObject({ ref: 7000, notional: 14000, risk: 200, reward: 600, r: 3, error: "" });
-  expect(p.body).toEqual({ asset: "xyz:SP500", side: "long", quantity: 2, stop: 6900, takeProfit: 7300 });
+  expect(p.body).toBeUndefined();
+  expect(p.error).toContain("Entry limit price required");
 });
 
 test("limit entry is the reference price and goes in the body", () => {
@@ -25,7 +31,7 @@ test("wrong-side stop/TP and bad decimals are rejected like the server", () => {
   expect(preview(t({ side: "short", quantity: "1", stop: "6900", tp: "6800" }), 7000).error).toContain("Short needs");
   expect(preview(t({ quantity: "1", stop: "7100", tp: "7200" }), 7000).error).toContain("Long needs");
   expect(preview(t({ quantity: "1.0001", stop: "6900", tp: "7200" }), 7000).error).toContain("at most 3 decimals");
-  expect(preview(t({ label: "NASDAQ", quantity: "1.0001", stop: "26000", tp: "28000" }), 27000).error).toBe("");
+  expect(preview(t({ label: "NASDAQ", quantity: "1.0001", entry: "26900", stop: "26000", tp: "28000" }), 27000).error).toBe("");
 });
 
 test("stop side check", () => {
