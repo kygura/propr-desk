@@ -87,6 +87,16 @@ describe("PUT /api/agent/config", () => {
     }
   });
 
+  test("new settings: defaults, aggressiveness enum, and its tick-interval default", async () => {
+    const c = await login();
+    expect(DEFAULT_CONFIG).toMatchObject({ aggressiveness: "high", tickSeconds: 900, newsEveryMinutes: 60, staleSetupHours: 12, maxEntryDistancePct: 0.6 });
+    expect((await call("PUT", "/agent/config", c, { aggressiveness: "extreme" })).status).toBe(400);
+    expect((await (await call("PUT", "/agent/config", c, { aggressiveness: "low" })).json()).config).toMatchObject({ aggressiveness: "low", tickSeconds: 3600 });
+    expect((await (await call("PUT", "/agent/config", c, { aggressiveness: "normal", tickSeconds: 600 })).json()).config).toMatchObject({ aggressiveness: "normal", tickSeconds: 600 });
+    expect((await call("PUT", "/agent/config", c, { maxEntryDistancePct: 0.05 })).status).toBe(400);
+    expect((await call("PUT", "/agent/config", c, { newsEveryMinutes: 90.5 })).status).toBe(400);
+  });
+
   test("targetLeverage must be a whole number", async () => {
     const c = await login();
     expect((await call("PUT", "/agent/config", c, { targetLeverage: 12.5 })).status).toBe(400);

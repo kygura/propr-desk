@@ -2,11 +2,14 @@
 
 /** Tunables the desk controls; the UI, the validation and the agent all read these numbers. */
 export const CONFIG_BOUNDS = {
-  tickSeconds: { min: 300, max: 7200, def: 1800 },
+  tickSeconds: { min: 300, max: 7200, def: 900 }, // 900 = the default for aggressiveness "high"
   movePct: { min: 0.05, max: 5, def: 0.35 },
   nearPct: { min: 0.02, max: 2, def: 0.15 },
   minGapSeconds: { min: 60, max: 3600, def: 180 },
   pollSeconds: { min: 10, max: 300, def: 30 },
+  newsEveryMinutes: { min: 10, max: 720, def: 60 }, // a news search is required at least this often
+  staleSetupHours: { min: 1, max: 72, def: 12 }, // an unfilled entry older than this is re-evaluated
+  maxEntryDistancePct: { min: 0.1, max: 5, def: 0.6 }, // so is one farther than this from the price
   targetLeverage: { min: 1, max: 40, def: 40 }, // the leverage the agent aims for; the competition cap is 40x
 } as const;
 /** Highest leverage the desk accepts for either asset. Propr's public /leverage-limits/effective says 10x but the competition account runs 40x, so this is ours; Propr stays the authority. */
@@ -24,6 +27,9 @@ export function liquidationPrice(side: "long" | "short", entry: number, leverage
   const d = (entry / leverage) * (1 - LIQ_BUFFER);
   return side === "long" ? entry - d : entry + d;
 }
+/** How hard the agent hunts for trades; it also sets the default scheduled tick interval (seconds). */
+export const AGGRESSIVENESS = ["low", "normal", "high"] as const;
+export const TICK_DEFAULT = { low: 3600, normal: 1800, high: 900 } as const;
 export const MAX_HEARTBEAT_BYTES = 128 * 1024;
 export const MAX_TICKS = 50;
 export const STALE_MS = 5 * 60_000;

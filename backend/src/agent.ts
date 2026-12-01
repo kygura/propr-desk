@@ -1,7 +1,7 @@
 import { get, put } from "@vercel/blob";
 import { Hono } from "hono";
 import { z } from "zod";
-import { agentConfigSchema, configPatchSchema, DEFAULT_CONFIG, heartbeatSchema, liveSchema, MAX_HEARTBEAT_BYTES, MAX_TICKS, STALE_MS, tickSchema, tickStatusSchema, type AgentConfig, type AgentStatus, type AgentTick, type AgentView } from "./schema.js";
+import { agentConfigSchema, configPatchSchema, DEFAULT_CONFIG, TICK_DEFAULT, heartbeatSchema, liveSchema, MAX_HEARTBEAT_BYTES, MAX_TICKS, STALE_MS, tickSchema, tickStatusSchema, type AgentConfig, type AgentStatus, type AgentTick, type AgentView } from "./schema.js";
 
 /** Two JSON-doc operations over a private Blob store; only the backend holds the token. Swappable for tests. */
 export interface Store {
@@ -69,7 +69,8 @@ agentRoutes.get("/", async (c) => {
 
 agentRoutes.put("/config", async (c) => {
   const patch = configPatchSchema.parse(await c.req.json().catch(() => undefined));
-  const config = { ...(await readConfig()), ...patch };
+  // Changing aggressiveness alone also moves the scheduled tick interval to that level's default.
+  const config = { ...(await readConfig()), ...(patch.aggressiveness && patch.tickSeconds === undefined && { tickSeconds: TICK_DEFAULT[patch.aggressiveness] }), ...patch };
   await store.write(CONFIG, config);
   return c.json({ config });
 });

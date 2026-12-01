@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import type { AgentConfig, AgentTick, AgentView } from "../../backend/src/schema";
-import { CONFIG_BOUNDS } from "../../backend/src/limits";
+import { AGGRESSIVENESS, CONFIG_BOUNDS, TICK_DEFAULT } from "../../backend/src/limits";
 import { api, Unauthorized } from "./api";
 import { ago, health, todayCost } from "./agent-lib";
 import { Badge, Button, DataTable, EmptyBlock, ErrorBlock, NoteBlock, Panel, Stat, StatusDot, type Column } from "./ui/components";
@@ -8,6 +8,7 @@ import { Badge, Button, DataTable, EmptyBlock, ErrorBlock, NoteBlock, Panel, Sta
 const KEYS = Object.keys(CONFIG_BOUNDS) as (keyof typeof CONFIG_BOUNDS)[];
 const LABELS: Record<(typeof KEYS)[number], string> = {
   tickSeconds: "Tick every (s)", movePct: "Wake on move (%)", nearPct: "Wake near level (%)", minGapSeconds: "Min gap (s)", pollSeconds: "Poll every (s)", targetLeverage: "Target leverage (x)",
+  newsEveryMinutes: "News search every (min)", staleSetupHours: "Stale entry after (h)", maxEntryDistancePct: "Max entry distance (%)",
 };
 const when = (iso: string) => new Date(iso).toLocaleString("en-GB", { hour12: false, month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 
@@ -122,16 +123,23 @@ export function AgentTab({ onUnauthorized }: { onUnauthorized: () => void }) {
 function Thresholds({ config, save }: { config: AgentConfig; save: (b: Partial<AgentConfig>) => Promise<boolean> }) {
   const from = (c: AgentConfig) => Object.fromEntries(KEYS.map((k) => [k, String(c[k])])) as Record<(typeof KEYS)[number], string>;
   const [f, setF] = useState(from(config));
+  const [aggr, setAggr] = useState(config.aggressiveness);
   const [dirty, setDirty] = useState(false);
-  useEffect(() => { if (!dirty) setF(from(config)); }, [config, dirty]);
+  useEffect(() => { if (!dirty) { setF(from(config)); setAggr(config.aggressiveness); } }, [config, dirty]);
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (await save(Object.fromEntries(KEYS.map((k) => [k, Number(f[k])])))) setDirty(false);
+    if (await save({ ...Object.fromEntries(KEYS.map((k) => [k, Number(f[k])])), aggressiveness: aggr })) setDirty(false);
   };
   return (
     <form onSubmit={submit} className="p-[var(--panel-pad)] flex flex-col gap-4">
       <div className="field-grid">
+        <label className="field"><span className="label">Aggressiveness</span>
+          {/* The level also sets the default tick interval; the field below stays editable. */}
+          <select value={aggr} onChange={(e) => { const a = e.target.value as typeof aggr; setDirty(true); setAggr(a); setF({ ...f, tickSeconds: String(TICK_DEFAULT[a]) }); }}>
+            {AGGRESSIVENESS.map((a) => <option key={a} value={a}>{a}</option>)}
+          </select>
+        </label>
         {KEYS.map((k) => (
           <label key={k} className="field"><span className="label">{LABELS[k]}</span>
             <input type="number" inputMode="decimal" step="any" min={CONFIG_BOUNDS[k].min} max={CONFIG_BOUNDS[k].max} value={f[k]}

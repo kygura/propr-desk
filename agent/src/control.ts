@@ -21,8 +21,15 @@ export function estimateCost(t: { in: number; out: number; cacheRead: number; ca
   return (t.in * 4 + t.out * 20 + t.cacheRead * 0.2 + (t.cacheWrite ?? 0) * 5) / 1e6 + searches * 0.01;
 }
 
-// A desk or a saved config from before targetLeverage existed lacks it: take the default instead of rejecting the whole config.
-const wireConfig = agentConfigSchema.extend({ targetLeverage: agentConfigSchema.shape.targetLeverage.default(CONFIG_BOUNDS.targetLeverage.def) });
+// A desk or a saved config from before these settings existed lacks them: take the defaults instead of rejecting the whole config.
+const shape = agentConfigSchema.shape;
+const wireConfig = agentConfigSchema.extend({
+  targetLeverage: shape.targetLeverage.default(CONFIG_BOUNDS.targetLeverage.def),
+  newsEveryMinutes: shape.newsEveryMinutes.default(CONFIG_BOUNDS.newsEveryMinutes.def),
+  staleSetupHours: shape.staleSetupHours.default(CONFIG_BOUNDS.staleSetupHours.def),
+  maxEntryDistancePct: shape.maxEntryDistancePct.default(CONFIG_BOUNDS.maxEntryDistancePct.def),
+  aggressiveness: shape.aggressiveness.default(DEFAULT_CONFIG.aggressiveness),
+});
 const replySchema = z.object({ config: wireConfig, conflict: z.boolean().optional() });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 

@@ -3,9 +3,10 @@ import { betaZodTool } from "@anthropic-ai/sdk/helpers/beta/zod";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { clientFromEnv, type DeskClient, type Heartbeat } from "../../client/src/index.js";
-import { TEXT_MAX } from "../../backend/src/limits.js";
+import { TEXT_MAX, type AGGRESSIVENESS } from "../../backend/src/limits.js";
+import { INTERVALS, fetchCandles, newsDue, staleLine, staleSetups, summarizeCandles } from "./context.js";
 import { BEAT_MS, createControl, estimateCost, type Control } from "./control.js";
-import { journalTo, makeTools } from "./tools.js";
+import { ASSETS, journalTo, makeTools } from "./tools.js";
 import { fetchDesk, fetchMids, wakeReason, type Level, type Snap } from "./wake.js";
 
 // THESIS.md and journal.md live here: set AGENT_STATE_DIR to a persistent volume on hosts with an ephemeral disk.
@@ -26,30 +27,41 @@ let ctl!: Control; // set in main(), so importing this module has no side effect
 const journal = journalTo(JOURNAL, () => ctl.dry());
 const tail = (n: number) => (existsSync(JOURNAL) ? readFileSync(JOURNAL, "utf8").split("\n").filter(Boolean).slice(-n).join("\n") : "");
 
-const SYSTEM = `You are the autonomous trader for a Propr.xyz paper-trading competition (SP500 and NASDAQ perps on Hyperliquid).
-Goal: finish with the highest REALIZED P&L on the leaderboard by the end. No real money is at stake; risk is acceptable,
-but do not blow the account: an account at zero cannot win.
+/** How hard to hunt for trades; the same prompt otherwise. */
+const BAR: Record<(typeof AGGRESSIVENESS)[number], string> = {
+  low: "Be selective: trade only clean, high-conviction setups with a clear invalidation. Most ticks should be a hold.",
+  normal: "Trade clear setups and hold when the tape is unclear. Intraday setups are fine.",
+  high: "Be active: the leaderboard rewards realized P&L and time is running out. Take any setup with a defined stop and roughly 1.5R or better, intraday scalps off 15m/1h structure included, in either direction, and flip when the bias flips. Doing nothing is a decision you must justify in the journal, not the default. Still no revenge trades and never a trade without a stop.",
+};
 
-Each tick: call get_state, pull candles you need, decide, act with the tools, and finish with write_journal.
-The user message gives the wake reason and your living thesis (THESIS.md); the playbook below holds the stable rules.
-Prefer doing nothing over forcing a trade; most ticks should be a hold.
+const SYSTEM = `You are the autonomous trader for a Propr.xyz trading competition (SP500 and NASDAQ perps on Hyperliquid, isolated margin).
+Goal: finish with the highest REALIZED P&L on the leaderboard when it ends on Dec 7. Unrealized P&L does not count: take partials
+into strength and close winners before the end rather than hoping. Risk is acceptable, but do not blow the account: an account at zero cannot win.
+
+Each tick: the user message already holds fresh candle summaries (15m, 1h, 4h, both assets), whether a news search is due, and any stale
+entries. Call get_state, pull more candles if you need them, decide, act with the tools, and finish with write_journal.
+{bar}
 Stops: to move a stop use move_stop (it places the new stop, then cancels the old ones).
 Never leave a position without a stop. Tool errors from guardrails are hard limits: adjust, do not retry around them.
 
+Bias: re-derive it EVERY tick from the fresh candles and news. THESIS.md and the playbook levels are old notes, not orders: do not wait
+for a level just because it is written there. Start your journal line with: BIAS long|short|flat, confidence N%, invalidation <level or event>.
+When the bias or the key levels changed since THESIS.md, call update_thesis (full markdown, under ~60 lines, with the reason).
+
+Stale entries: an unfilled entry listed as STALE (older than {staleH}h or farther than {distPct}% from price) must be re-evaluated this tick:
+cancel it with its stop and TP legs (cancel_order each, same group) and re-place closer to current structure, flip to the other side, or
+keep it and say why in the journal. Both directions and intraday setups are allowed.
+
+News: market-moving news means Fed/FOMC speakers, CPI/PCE/NFP/jobs data, megacap earnings, geopolitics, and today's macro calendar.
+When the user message says NEWS DUE you must run web_search at least once before deciding (one to three searches); on a price-event
+tick search what caused the move before acting. When news is not due, searching is optional.
+
 Leverage: the operator wants high-leverage trades. Target leverage is {target}x, isolated margin. get_state lists the real leverage
-per asset (LEV lines); when it differs from the target and the asset has no open position, call set_leverage first (it is
-refused while a position is open). Size each trade by stop distance, not by leverage: quantity = the dollars you accept
+per asset (LEV lines); when it differs from the target and the asset has no open position or working orders, call set_leverage first (it is
+refused while either exists). Size each trade by stop distance, not by leverage: quantity = the dollars you accept
 losing / |entry - stop|, then make sure it fits the margin cap (total initial margin incl. the new order under 80% of balance).
 An isolated position is liquidated about half of entry/leverage away from entry, and open_bracket rejects a stop farther than 80% of that distance,
-so at high leverage the stop has to be tight. Ranking is by REALIZED P&L until Dec 7: take profit when it is there.
-
-News: you have a web_search tool. Market-moving news means Fed/FOMC speakers, CPI/PCE/NFP/jobs data, megacap earnings,
-geopolitics, and today's macro calendar. Search only when relevant.
-A "scheduled" tick with no price event: at most one quick search. An event tick (price move, level touched, position change):
-search what caused the move before acting.
-
-Thesis: when tape or news invalidates or sharpens your bias or levels, rewrite THESIS.md with update_thesis (full markdown,
-keep it under ~60 lines, give the reason). Do not rewrite it for noise.
+so at high leverage the stop has to be tight.
 
 <playbook>
 {playbook}
@@ -61,6 +73,23 @@ function loadThesis(playbook: string): string {
   return readFileSync(THESIS, "utf8");
 }
 
+let lastSearchAt: number | null = null; // when a web search last ran (in memory: a restart just makes the next tick search)
+const CANDLE_HOURS = { "15m": 48, "1h": 96, "4h": 336 } as const;
+
+/** What every tick looks at before deciding: candle summaries, whether news is due, and entries gone stale. Each part degrades on its own. */
+async function freshContext(desk: DeskClient, wake: string, now: number): Promise<string> {
+  const cfg = ctl.cfg;
+  const candles = await Promise.all(ASSETS.flatMap((a) => INTERVALS.map((iv) =>
+    fetchCandles(a, iv, CANDLE_HOURS[iv]).then((rows) => summarizeCandles(a, iv, rows), (e) => `${a} ${iv}: candles unavailable (${(e as Error).message})`))));
+  const news = newsDue(lastSearchAt, now, cfg.newsEveryMinutes, wake);
+  const stale = await desk.state().then((s) => staleSetups(s.orders, s.mids, now, cfg).map(staleLine), (e) => [`stale-entry check unavailable (${(e as Error).message})`]);
+  return [
+    "Fresh candles:", ...candles,
+    news ? `NEWS DUE: ${news}. Run web_search before deciding.` : `News not due (last search ${lastSearchAt === null ? "never" : Math.floor((now - lastSearchAt) / 60_000) + "m ago"}).`,
+    stale.length ? ["Stale entries:", ...stale].join("\n") : "No stale entries.",
+  ].join("\n");
+}
+
 export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "scheduled"): Promise<Partial<Heartbeat>> {
   const now = new Date();
   const playbook = readFileSync(PLAYBOOK, "utf8");
@@ -68,7 +97,7 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
   const left = END.getTime() - now.getTime();
   const user =
     `Time now: ${now.toISOString().slice(0, 16).replace("T", " ")} UTC. Competition ends in ${Math.floor(left / 86_400_000)}d ${Math.floor((left % 86_400_000) / 3_600_000)}h.\n` +
-    `Wake reason: ${wake}\n\nCurrent thesis (THESIS.md):\n${loadThesis(playbook)}\n\nRecent journal:\n${recent}\nRun this tick.`;
+    `Wake reason: ${wake}\n\n${await freshContext(desk, wake, now.getTime())}\n\nCurrent thesis (THESIS.md, may be stale):\n${loadThesis(playbook)}\n\nRecent journal:\n${recent}\nRun this tick.`;
 
   const runner = anthropic.beta.messages.toolRunner({
     model: MODEL,
@@ -77,7 +106,7 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
     output_config: { effort: "high" },
     betas: ["server-side-fallback-2026-07-01"],
     fallbacks: "default",
-    system: [{ type: "text", text: SYSTEM.replace("{target}", String(ctl.cfg.targetLeverage)).replace("{playbook}", playbook), cache_control: { type: "ephemeral" } }],
+    system: [{ type: "text", text: SYSTEM.replace("{bar}", BAR[ctl.cfg.aggressiveness]).replace("{staleH}", String(ctl.cfg.staleSetupHours)).replace("{distPct}", String(ctl.cfg.maxEntryDistancePct)).replace("{target}", String(ctl.cfg.targetLeverage)).replace("{playbook}", playbook), cache_control: { type: "ephemeral" } }],
     tools: [
       ...makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS }).map((t) => betaZodTool({ name: t.name, description: t.description, inputSchema: t.inputSchema, run: t.run })),
       { type: "web_search_20260209", name: "web_search", max_uses: 5 }, // server tool: the runner resumes pause_turn itself (sdk >= 0.121)
@@ -99,6 +128,7 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
     }
     last = message;
   }
+  if (searches > 0) lastSearchAt = Date.now();
   if (last?.stop_reason === "refusal") journal(`tick refused: ${JSON.stringify(last.stop_details)}`);
   else if (last?.stop_reason === "tool_use" || last?.stop_reason === "pause_turn") journal(`tick stopped at the ${MAX_ITERATIONS}-iteration cap`);
   console.log(`${now.toISOString()} wake="${wake}" stop=${last?.stop_reason} iterations=${iterations} in=${input + cacheWrite} cache_read=${cached} out=${output} searches=${searches} thesis_updates=${thesisUpdates}`);

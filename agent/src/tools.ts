@@ -1,5 +1,6 @@
 import { appendFileSync, writeFileSync } from "node:fs";
 import { z } from "zod";
+import { candleLines, fetchCandles } from "./context.js";
 import { MAX_LEVERAGE } from "../../backend/src/limits.js";
 import { bracketError, leverageError, liquidationStopError, qtyError, triggerError } from "../../backend/src/schema.js";
 import { leverageOk, type DeskClient, type LeverageEntry, type MutationResult, type State } from "../../client/src/index.js";
@@ -101,16 +102,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile }: Ctx): To
       }),
       run: async ({ asset, interval = "1h", hours = 48 }) => {
         guardAsset(asset);
-        const now = Date.now();
-        const res = await fetch("https://api.hyperliquid.xyz/info", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ type: "candleSnapshot", req: { coin: asset, interval, startTime: now - Math.min(hours, 2160) * 3_600_000, endTime: now } }),
-          signal: AbortSignal.timeout(20_000),
-        });
-        if (!res.ok) throw new Error(`Hyperliquid candles ${res.status}`);
-        const rows = (await res.json()) as { t: number; o: string; h: string; l: string; c: string }[];
-        return rows.slice(-300).map((k) => `${new Date(k.t).toISOString().slice(5, 16).replace("T", " ")} ${k.o} ${k.h} ${k.l} ${k.c}`).join("\n");
+        return candleLines(await fetchCandles(asset, interval, hours));
       },
     },
     {
@@ -152,7 +144,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile }: Ctx): To
     },
     {
       name: "set_leverage",
-      description: `Set the isolated leverage of an asset (1-${MAX_LEVERAGE}, whole numbers). Refused while that asset has an open position. Applies to the next entry.`,
+      description: `Set the isolated leverage of an asset (1-${MAX_LEVERAGE}, whole numbers). Refused while that asset has an open position or a working order. Applies to the next entry.`,
       inputSchema: z.object({ asset, leverage: z.number().int().min(1).max(MAX_LEVERAGE), reason }),
       run: async (a: { asset: string; leverage: number; reason: string }) => {
         guardAsset(a.asset);

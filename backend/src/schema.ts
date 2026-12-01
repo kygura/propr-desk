@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { CONFIG_BOUNDS, leverageError, liquidationPrice, MAX_LEVERAGE, STOP_LIQ_SHARE, TEXT_MAX } from "./limits.js";
+import { AGGRESSIVENESS, CONFIG_BOUNDS, leverageError, liquidationPrice, MAX_LEVERAGE, STOP_LIQ_SHARE, TEXT_MAX } from "./limits.js";
 import { DECIMALS } from "./propr.js";
 
 export const asset = z.enum(["xyz:SP500", "xyz:XYZ100"]);
@@ -59,7 +59,7 @@ export function qtyError(a: z.infer<typeof asset>, qty: number): string | null {
   return Math.abs(qty * d - Math.round(qty * d)) < 1e-6 ? null : `quantity: ${a} allows at most ${DECIMALS[a]} decimals`;
 }
 
-export { CONFIG_BOUNDS, leverageError, MAX_HEARTBEAT_BYTES, MAX_TICKS, STALE_MS, TEXT_MAX } from "./limits.js";
+export { AGGRESSIVENESS, CONFIG_BOUNDS, leverageError, TICK_DEFAULT, MAX_HEARTBEAT_BYTES, MAX_TICKS, STALE_MS, TEXT_MAX } from "./limits.js";
 
 // --- Agent control center -------------------------------------------------------------------------------------------
 
@@ -74,6 +74,10 @@ export const configSchema = z.object({
   minGapSeconds: bounded("minGapSeconds").int(),
   pollSeconds: bounded("pollSeconds").int(),
   targetLeverage: bounded("targetLeverage").int(),
+  newsEveryMinutes: bounded("newsEveryMinutes").int(),
+  staleSetupHours: bounded("staleSetupHours"),
+  maxEntryDistancePct: bounded("maxEntryDistancePct"),
+  aggressiveness: z.enum(AGGRESSIVENESS),
 });
 /** PUT body: any subset of the settings. tickNowAt is only set by POST /agent/tick-now. */
 export const configPatchSchema = configSchema.partial().strict().refine((p) => Object.keys(p).length > 0, { message: "no settings given" });
@@ -81,7 +85,7 @@ export const configPatchSchema = configSchema.partial().strict().refine((p) => O
 export const agentConfigSchema = configSchema.extend({ tickNowAt: z.string().nullable() });
 export type AgentConfig = z.infer<typeof agentConfigSchema>;
 export const DEFAULT_CONFIG: AgentConfig = {
-  paused: false, dryRun: false, tickNowAt: null,
+  paused: false, dryRun: false, tickNowAt: null, aggressiveness: "high",
   ...(Object.fromEntries(Object.entries(CONFIG_BOUNDS).map(([k, b]) => [k, b.def])) as Record<keyof typeof CONFIG_BOUNDS, number>),
 };
 
