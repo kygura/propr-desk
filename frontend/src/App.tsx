@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ulid } from "../../backend/src/ulid";
+import { AgentTab } from "./Agent";
 import { api, Unauthorized, type MutationResult, type Order, type Position, type State } from "./api";
 import { closeQty, DECIMALS, stopOnWrongSide } from "./qty";
 
@@ -17,6 +18,8 @@ export function App() {
   const [state, setState] = useState<State | null>(null);
   const [error, setError] = useState("");
   const [result, setResult] = useState("");
+  const [tab, setTab] = useState<"trade" | "agent">("trade");
+  const unauthorized = useCallback(() => setAuthed(false), []);
 
   const refresh = useCallback(async () => {
     try {
@@ -74,14 +77,23 @@ export function App() {
           <Stat k="SP500" v={money(state.mids["xyz:SP500"] ?? NaN)} />
           <Stat k="NASDAQ" v={money(state.mids["xyz:XYZ100"] ?? NaN)} />
         </div>
+        <div className="seg" role="tablist">
+          {(["trade", "agent"] as const).map((t) => (
+            <button key={t} role="tab" aria-selected={tab === t} className={tab === t ? "on" : ""} onClick={() => setTab(t)}>{t === "trade" ? "Trade" : "Agent"}</button>
+          ))}
+        </div>
         <button className="ghost" onClick={async () => { await api("/logout", {}); setAuthed(false); }}>Log out</button>
       </header>
 
       {error && <p className="neg">Refresh failed: {error}</p>}
-      <Ticket mids={state.mids} run={run} />
-      {result && <p className={`result ${result.includes("failed") ? "neg" : "pos"}`} role="status">{result}</p>}
-      <Positions positions={state.positions} mids={state.mids} run={run} />
-      <Orders orders={state.orders} run={run} />
+      {tab === "agent" ? <AgentTab onUnauthorized={unauthorized} /> : (
+        <>
+          <Ticket mids={state.mids} run={run} />
+          {result && <p className={`result ${result.includes("failed") ? "neg" : "pos"}`} role="status">{result}</p>}
+          <Positions positions={state.positions} mids={state.mids} run={run} />
+          <Orders orders={state.orders} run={run} />
+        </>
+      )}
     </main>
   );
 }

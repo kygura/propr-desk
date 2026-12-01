@@ -11,7 +11,7 @@ const leverage = (asset: string) => Number(process.env[`LEVERAGE_${asset.split("
 
 export interface Ctx {
   client: DeskClient;
-  dry: boolean;
+  dry: boolean | (() => boolean); // a function is re-read per call, so a desk switch applies mid-tick
   journal: (line: string) => void;
   thesisFile: string;
 }
@@ -23,10 +23,10 @@ export interface ToolSpec {
   run: (input: any) => Promise<string>;
 }
 
-export function journalTo(file: string, dry: boolean) {
+export function journalTo(file: string, dry: boolean | (() => boolean)) {
   return (line: string) => {
     const ts = new Date().toISOString().slice(0, 16).replace("T", " ");
-    appendFileSync(file, `- ${ts}Z [agent${dry ? " DRY" : ""}]: ${line}\n`);
+    appendFileSync(file, `- ${ts}Z [agent${(typeof dry === "function" ? dry() : dry) ? " DRY" : ""}]: ${line}\n`);
   };
 }
 
@@ -57,10 +57,11 @@ const mid = (s: State, a: string): number => {
 const summary = (r: MutationResult) =>
   JSON.stringify({ ok: r.ok, orderIds: r.orderIds, cancelled: r.cancelled, failed: r.failed, warning: r.warning });
 
-export function makeTools({ client, dry, journal, thesisFile }: Ctx): ToolSpec[] {
+export function makeTools({ client, dry: dryCfg, journal, thesisFile }: Ctx): ToolSpec[] {
+  const isDry = () => (typeof dryCfg === "function" ? dryCfg() : dryCfg);
   /** Every mutating tool funnels through here: DRY_RUN logs the intent and never touches the API. */
   async function mutate(desc: string, send: () => Promise<MutationResult>): Promise<string> {
-    if (dry) {
+    if (isDry()) {
       journal(`DRY would: ${desc}`);
       return `DRY_RUN: not sent. ${desc}`;
     }

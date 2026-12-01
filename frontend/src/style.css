@@ -48,3 +48,15 @@ td.actions form { display: flex; gap: 6px; }
 td.actions input { width: 90px; padding: 5px 8px; }
 .login { max-width: 320px; padding-top: 20vh; }
 .login form { display: flex; flex-direction: column; gap: 10px; }
+.agent-status { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; }
+.dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+.dot.live { background: var(--pos); animation: pulse 1.6s ease-out infinite; }
+.dot.stale { background: var(--neg); }
+@keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(63, 185, 80, .6); } 100% { box-shadow: 0 0 0 8px rgba(63, 185, 80, 0); } }
+@media (prefers-reduced-motion: reduce) { .dot.live { animation: none; } }
+.badge { border: 1px solid var(--line); border-radius: 10px; padding: 1px 8px; font-size: .75rem; color: var(--muted); }
+.badge.warn { color: #d29922; border-color: #d29922; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 10px 0 0; }
+pre.doc { margin: 0; max-height: 320px; overflow: auto; white-space: pre-wrap; word-break: break-word; font: .8rem/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; }
+td.wrap { white-space: normal; min-width: 220px; }
+header .seg { flex-shrink: 0; }

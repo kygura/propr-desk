@@ -1,23 +1,28 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { betaZodTool } from "@anthropic-ai/sdk/helpers/beta/zod";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { clientFromEnv, type DeskClient } from "../../client/src/index.js";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { clientFromEnv, type DeskClient, type Heartbeat } from "../../client/src/index.js";
+import { BEAT_MS, createControl, estimateCost, type Control } from "./control.js";
 import { journalTo, makeTools } from "./tools.js";
-import { fetchDesk, fetchMids, wakeReason, type Level, type Snap, type WakeCfg } from "./wake.js";
+import { fetchDesk, fetchMids, wakeReason, type Level, type Snap } from "./wake.js";
 
-const JOURNAL = new URL("../journal.md", import.meta.url).pathname;
+// THESIS.md and journal.md live here: set AGENT_STATE_DIR to a persistent volume on hosts with an ephemeral disk.
+const STATE_DIR = process.env.AGENT_STATE_DIR ?? new URL("..", import.meta.url).pathname;
+mkdirSync(STATE_DIR, { recursive: true });
+const JOURNAL = join(STATE_DIR, "journal.md");
+const THESIS = join(STATE_DIR, "THESIS.md"); // gitignored, rewritten by update_thesis
 const PLAYBOOK = new URL("../../PLAYBOOK.md", import.meta.url).pathname;
-const THESIS = new URL("../THESIS.md", import.meta.url).pathname; // gitignored, rewritten by update_thesis
-const DRY = process.env.DRY_RUN === "1";
-const num = (k: string, d: number) => Number(process.env[k]) || d;
-const POLL_MS = num("POLL_SECONDS", 30) * 1000;
+const ENV_DRY = process.env.DRY_RUN === "1";
 const STATE_MS = 120_000; // desk state (positions + working orders) is polled at most this often
-const WAKE: WakeCfg = { movePct: num("MOVE_PCT", 0.35), nearPct: num("NEAR_PCT", 0.15), minGapSec: num("MIN_GAP_SECONDS", 180), tickSec: num("TICK_SECONDS", 1800) };
+const IDLE_MS = 5_000; // while waiting, config changes (pause, tick now) are noticed this fast
 const END = new Date("2026-12-07T20:00:00Z"); // ponytail: hardcoded competition end, confirm the exact time on the site
 const MODEL = "claude-opus-5-5";
 const MAX_ITERATIONS = 25;
 
-const journal = journalTo(JOURNAL, DRY);
+let ctl!: Control; // set in main(), so importing this module has no side effects
+const journal = journalTo(JOURNAL, () => ctl.dry());
+const tail = (n: number) => (existsSync(JOURNAL) ? readFileSync(JOURNAL, "utf8").split("\n").filter(Boolean).slice(-n).join("\n") : "");
 
 const SYSTEM = `You are the autonomous trader for a Propr.xyz paper-trading competition (SP500 and NASDAQ perps on Hyperliquid).
 Goal: finish with the highest REALIZED P&L on the leaderboard by the end. No real money is at stake; risk is acceptable,
@@ -47,10 +52,10 @@ function loadThesis(playbook: string): string {
   return readFileSync(THESIS, "utf8");
 }
 
-export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "scheduled"): Promise<void> {
+export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "scheduled"): Promise<Partial<Heartbeat>> {
   const now = new Date();
   const playbook = readFileSync(PLAYBOOK, "utf8");
-  const recent = readFileSync(JOURNAL, "utf8").split("\n").filter(Boolean).slice(-40).join("\n");
+  const recent = tail(40);
   const left = END.getTime() - now.getTime();
   const user =
     `Time now: ${now.toISOString().slice(0, 16).replace("T", " ")} UTC. Competition ends in ${Math.floor(left / 86_400_000)}d ${Math.floor((left % 86_400_000) / 3_600_000)}h.\n` +
@@ -65,17 +70,18 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
     fallbacks: "default",
     system: [{ type: "text", text: SYSTEM.replace("{playbook}", playbook), cache_control: { type: "ephemeral" } }],
     tools: [
-      ...makeTools({ client: desk, dry: DRY, journal, thesisFile: THESIS }).map((t) => betaZodTool({ name: t.name, description: t.description, inputSchema: t.inputSchema, run: t.run })),
+      ...makeTools({ client: desk, dry: ctl.dry, journal, thesisFile: THESIS }).map((t) => betaZodTool({ name: t.name, description: t.description, inputSchema: t.inputSchema, run: t.run })),
       { type: "web_search_20260209", name: "web_search", max_uses: 5 }, // server tool: the runner resumes pause_turn itself (sdk >= 0.121)
     ],
     messages: [{ role: "user", content: user }],
   });
 
-  let iterations = 0, input = 0, cached = 0, output = 0, searches = 0, thesisUpdates = 0;
+  let iterations = 0, input = 0, cacheWrite = 0, cached = 0, output = 0, searches = 0, thesisUpdates = 0;
   let last: Anthropic.Beta.BetaMessage | undefined;
   for await (const message of runner) {
     iterations++;
-    input += message.usage.input_tokens + (message.usage.cache_creation_input_tokens ?? 0);
+    input += message.usage.input_tokens;
+    cacheWrite += message.usage.cache_creation_input_tokens ?? 0;
     cached += message.usage.cache_read_input_tokens ?? 0;
     output += message.usage.output_tokens;
     for (const b of message.content) {
@@ -86,7 +92,17 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
   }
   if (last?.stop_reason === "refusal") journal(`tick refused: ${JSON.stringify(last.stop_details)}`);
   else if (last?.stop_reason === "tool_use" || last?.stop_reason === "pause_turn") journal(`tick stopped at the ${MAX_ITERATIONS}-iteration cap`);
-  console.log(`${now.toISOString()} wake="${wake}" stop=${last?.stop_reason} iterations=${iterations} in=${input} cache_read=${cached} out=${output} searches=${searches} thesis_updates=${thesisUpdates}`);
+  console.log(`${now.toISOString()} wake="${wake}" stop=${last?.stop_reason} iterations=${iterations} in=${input + cacheWrite} cache_read=${cached} out=${output} searches=${searches} thesis_updates=${thesisUpdates}`);
+  const tokens = { in: input, out: output, cacheRead: cached, cacheWrite };
+  return {
+    wake,
+    decision: last?.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("\n").trim().slice(0, 1000),
+    stopReason: last?.stop_reason ?? null,
+    tokens, searches, thesisUpdates,
+    thesis: loadThesis(playbook).slice(0, 12_000),
+    journalTail: tail(40).slice(-12_000),
+    costUsd: Math.round(estimateCost(tokens, searches) * 1e4) / 1e4,
+  };
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -99,23 +115,28 @@ async function snapshot(desk: DeskClient): Promise<Snap> {
       return { at: Date.now(), mids, positions };
     } catch (e) {
       console.error("snapshot failed, retrying:", (e as Error).message);
-      await sleep(POLL_MS);
+      await sleep(ctl.cfg.pollSeconds * 1000);
     }
   }
 }
 
-/** Cheap loop, no LLM: allMids every POLL_MS, desk state every STATE_MS. Resolves with the reason to tick. */
+/** Cheap loop, no LLM: allMids every pollSeconds, desk state every STATE_MS. Resolves with the reason to tick. Paused = idle. */
 async function waitForWake(desk: DeskClient, last: Snap): Promise<string> {
-  let positions = last.positions, levels: Level[] = [], stateAt = 0;
+  let positions = last.positions, levels: Level[] = [], stateAt = 0, polledAt = Date.now();
   for (;;) {
-    await sleep(POLL_MS);
+    await sleep(IDLE_MS);
+    if (ctl.cfg.paused) continue; // heartbeats keep flowing; on resume the old baseline reports what moved meanwhile
+    if (ctl.manualWake()) return "manual";
+    if (Date.now() - polledAt < ctl.cfg.pollSeconds * 1000) continue;
+    polledAt = Date.now();
     try {
-      const at = Date.now(), mids = await fetchMids();
+      const at = polledAt, mids = await fetchMids();
       if (at - stateAt >= STATE_MS) {
         ({ positions, levels } = await fetchDesk(desk));
         stateAt = at;
       }
-      const reason = wakeReason(WAKE, last, { at, mids, positions }, levels);
+      const { tickSeconds: tickSec, movePct, nearPct, minGapSeconds: minGapSec } = ctl.cfg;
+      const reason = wakeReason({ tickSec, movePct, nearPct, minGapSec }, last, { at, mids, positions }, levels);
       if (reason) return reason;
     } catch (e) {
       console.error("poll failed:", (e as Error).message); // transient: keep polling, the scheduled tick still comes
@@ -135,16 +156,21 @@ if (process.env.PORT && !process.argv.includes("--once")) {
 async function main() {
   const anthropic = new Anthropic();
   const desk = clientFromEnv(); // one client, so one login for the whole process
-  let wake = "startup";
+  ctl = createControl(desk, ENV_DRY);
+  await ctl.beat({}, true); // first config before the first tick; desk down = env defaults
+  setInterval(() => void ctl.beat(), BEAT_MS / 3); // throttled to BEAT_MS; keeps the card live through long ticks
+  let wake: string | null = ctl.cfg.paused ? null : "startup";
   while (Date.now() < END.getTime()) {
-    health.lastTickAt = new Date().toISOString();
-    health.lastWake = wake;
-    try {
-      await tick(anthropic, desk, wake);
-    } catch (e) {
-      // Keep the loop alive; exchange-side SL/TP protect positions meanwhile.
-      journal(`tick error: ${(e as Error).name}: ${String((e as Error).message).slice(0, 200)}`);
-      console.error("tick error:", (e as Error).message);
+    if (wake) {
+      health.lastTickAt = new Date().toISOString();
+      health.lastWake = wake;
+      try {
+        await ctl.beat(await tick(anthropic, desk, wake), true);
+      } catch (e) {
+        // Keep the loop alive; exchange-side SL/TP protect positions meanwhile.
+        journal(`tick error: ${(e as Error).name}: ${String((e as Error).message).slice(0, 200)}`);
+        console.error("tick error:", (e as Error).message);
+      }
     }
     if (process.argv.includes("--once")) return;
     wake = await waitForWake(desk, await snapshot(desk));

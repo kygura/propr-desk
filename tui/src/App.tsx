@@ -1,6 +1,7 @@
 import { Box, Text, useApp, useInput, useWindowSize } from "ink";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import type { DeskClient, MutationResult, Order, Position, State } from "../../client/src/index.js";
+import type { AgentView, DeskClient, MutationResult, Order, Position, State } from "../../client/src/index.js";
+import { ago, todayCost } from "../../frontend/src/agent-lib.js";
 import { closeQty, DECIMALS } from "../../frontend/src/qty.js";
 import { ASSETS, emptyTicket, FIELDS, labelOf, money, num, preview, signed, stopError, windowed, type Field, type Ticket } from "./lib.js";
 
@@ -16,7 +17,8 @@ type Mode =
   | { k: "nav" }
   | { k: "ticket"; t: Ticket; field: Field }
   | { k: "stop"; p: Position; text: string }
-  | { k: "confirm"; prompt: string; run: () => Promise<MutationResult> };
+  | { k: "confirm"; prompt: string; run: () => Promise<MutationResult> }
+  | { k: "aconfirm"; prompt: string; run: () => Promise<unknown> }; // agent controls: nothing to format, just done / failed
 interface Toast { text: string; err: boolean; dim: boolean }
 
 function Spinner() {
@@ -54,6 +56,9 @@ export function App({ client }: { client: DeskClient }) {
   const [mode, setMode] = useState<Mode>({ k: "nav" });
   const [help, setHelp] = useState(false);
   const [panel, setPanel] = useState<Panel>("positions");
+  const [view, setView] = useState<"desk" | "agent">("desk");
+  const [agent, setAgent] = useState<AgentView | null>(null);
+  const [agentError, setAgentError] = useState("");
   const [sel, setSel] = useState({ positions: 0, orders: 0 });
   const [dirs, setDirs] = useState<Record<string, 1 | -1>>({}); // last tick direction per asset
   const [flash, setFlash] = useState<Record<string, boolean>>({});
@@ -109,11 +114,27 @@ export function App({ client }: { client: DeskClient }) {
     }
   }, [client]);
 
+  const refreshAgent = useCallback(async () => {
+    try {
+      setAgent(await client.agent());
+      setAgentError("");
+    } catch (e) {
+      setAgentError(errMsg(e));
+    }
+  }, [client]);
+
   useEffect(() => {
     refresh();
     const t = setInterval(refresh, REFRESH_MS);
     return () => clearInterval(t);
   }, [refresh]);
+
+  useEffect(() => {
+    if (view !== "agent") return;
+    refreshAgent();
+    const t = setInterval(refreshAgent, REFRESH_MS);
+    return () => clearInterval(t);
+  }, [view, refreshAgent]);
 
   const positions = state?.positions ?? [];
   const orders = state?.orders ?? [];
@@ -137,16 +158,28 @@ export function App({ client }: { client: DeskClient }) {
     }
   }
 
+  async function agentAct(label: string, fn: () => Promise<unknown>) {
+    try {
+      await track(fn);
+      say(`${label}: done`);
+    } catch (e) {
+      say(`${label} failed: ${errMsg(e)}`, true);
+    }
+    refreshAgent();
+  }
+
   const base = (p: Position) => ({ positionId: p.positionId, asset: p.asset as "xyz:SP500", positionSide: p.positionSide });
 
   useInput((input, key) => {
     if (help) return setHelp(false);
 
-    if (mode.k === "confirm") {
-      const { run, prompt } = mode;
+    if (mode.k === "confirm" || mode.k === "aconfirm") {
+      const label = mode.prompt.split("?")[0]!;
+      const m = mode;
       setMode({ k: "nav" });
-      if (input === "y") act(prompt.split("?")[0]!, run);
-      else say("Cancelled");
+      if (input !== "y") say("Cancelled");
+      else if (m.k === "confirm") act(label, m.run);
+      else agentAct(label, m.run);
       return;
     }
 
@@ -200,7 +233,26 @@ export function App({ client }: { client: DeskClient }) {
     };
     if (input === "q") return exit();
     if (input === "?") return setHelp(true);
-    if (input === "r") return void refresh();
+    if (input === "r") {
+      void refresh();
+      if (view === "agent") void refreshAgent();
+      return;
+    }
+    if (input === "g") return setView(view === "desk" ? "agent" : "desk");
+    if (view === "agent") {
+      const c = agent?.config;
+      if (!c) return;
+      if (input === "p") {
+        if (c.paused) return setMode({ k: "aconfirm", prompt: "Resume agent? It may trade on its next tick (y/n)", run: () => client.agentConfig({ paused: false }) });
+        return void agentAct("Pause", () => client.agentConfig({ paused: true }));
+      }
+      if (input === "d") {
+        if (c.dryRun) return setMode({ k: "aconfirm", prompt: "Dry-run OFF: agent places REAL orders (y/n)", run: () => client.agentConfig({ dryRun: false }) });
+        return void agentAct("Dry-run on", () => client.agentConfig({ dryRun: true }));
+      }
+      if (input === "t") return c.paused ? say("Resume first", true) : void agentAct("Tick now", () => client.agentTickNow());
+      return;
+    }
     if (key.tab) return setPanel(panel === "positions" ? "orders" : "positions");
     if (input === "j" || key.downArrow) return step(1);
     if (input === "k" || key.upArrow) return step(-1);
@@ -267,6 +319,7 @@ export function App({ client }: { client: DeskClient }) {
       {mode.k === "ticket" && <TicketForm t={mode.t} field={mode.field} mid={mids[ASSETS[mode.t.label]]} />}
       {mode.k === "stop" && <StopForm p={mode.p} text={mode.text} mid={mids[mode.p.asset]} />}
 
+      {view === "agent" ? <AgentPanel view={agent} error={agentError} rows={rows - 6} /> : <>
       <Title text="POSITIONS" focused={panel === "positions" && !form} extra={positions.length > pRows ? `${pSel + 1}/${positions.length}` : undefined} />
       <Text dimColor>{"  "}{cell("Asset", 8)}{cell("Side", 6)}{cell("Qty", 10, true)}{cell("Entry", 11, true)}{wide && cell("Mid", 11, true)}{cell("uPnL", 12, true)}{wide && cell("Liq", 11, true)}</Text>
       {!state ? <Text dimColor>  {error ? "Could not load state" : "Loading…"}</Text> : positions.length === 0 ? <Text dimColor>  No open positions</Text> : pw.rows.map((p, i) => {
@@ -292,6 +345,7 @@ export function App({ client }: { client: DeskClient }) {
           </Text>
         );
       })}
+      </>}
 
       <Box marginTop={0}>
         {mode.k === "confirm" ? <Text color="yellow" bold>{mode.prompt}</Text>
@@ -299,18 +353,19 @@ export function App({ client }: { client: DeskClient }) {
           : error ? <Text color="red" wrap="truncate">Refresh failed: {error}</Text>
           : <Text dimColor>{updated ? `updated ${updated}` : " "}</Text>}
       </Box>
-      <Text dimColor wrap="truncate">{footer(mode, columns)}</Text>
+      <Text dimColor wrap="truncate">{footer(mode, columns, view)}</Text>
     </Box>
   );
 }
 
-function footer(mode: Mode, columns: number): string {
+function footer(mode: Mode, columns: number, view: "desk" | "agent"): string {
   if (mode.k === "ticket") return "tab field · a asset · l/s side · enter send · esc cancel";
   if (mode.k === "stop") return "type price · enter move · esc cancel";
-  if (mode.k === "confirm") return "y confirm · any other key cancels";
+  if (mode.k === "confirm" || mode.k === "aconfirm") return "y confirm · any other key cancels";
+  if (view === "agent") return "p pause/resume · d dry-run · t tick now · g desk · r ↻ · ? · q";
   return columns >= 80
-    ? "j/k move · tab panel · n new · c/C close · m stop · x cancel · r ↻ · ? · q"
-    : "jk tab n c C m x r ? q";
+    ? "j/k move · tab panel · n new · c/C close · m stop · x cancel · g agent · r ↻ · ? · q"
+    : "jk tab n c C m x g r ? q";
 }
 
 const Field_ = ({ name, value, active, hint, w }: { name: string; value: string; active: boolean; hint?: string; w: number }) => (
@@ -360,6 +415,34 @@ function StopForm({ p, text, mid }: { p: Position; text: string; mid: number | u
   );
 }
 
+function AgentPanel({ view, error, rows }: { view: AgentView | null; error: string; rows: number }) {
+  if (!view) return <Text dimColor>{error ? `Could not load agent: ${error}` : "Loading…"}</Text>;
+  const { config, status, ticks, stale } = view;
+  const recent = ticks.slice(0, 5);
+  const thesis = (status?.thesis ?? "").split("\n");
+  const room = Math.max(3, rows - 10); // status 2, two titles, tick header + 5 rows
+  const cost = todayCost(ticks);
+  return (
+    <Box flexDirection="column">
+      <Text wrap="truncate">
+        <Text color={stale ? "red" : "green"} bold>● {!status ? "never seen" : stale ? "STALE" : "live"}</Text>
+        {status && <Text>  host <Text bold>{status.host}</Text> v{status.version}  <Text dimColor>beat {ago(status.receivedAt)} ago</Text></Text>}
+        {config.paused && <Text color="yellow" bold>  PAUSED</Text>}
+        {config.dryRun && <Text color="cyan" bold>  DRY</Text>}
+      </Text>
+      <Text dimColor wrap="truncate">last tick {status?.lastTick ? `${ago(status.lastTick.at)} ago (${status.lastTick.wake})` : "-"}  today ${cost.usd.toFixed(2)}{cost.partial ? "+" : ""}</Text>
+      <Title text="THESIS" focused={false} />
+      {thesis.slice(0, room).map((l, i) => <Text key={i} wrap="truncate">{l || " "}</Text>)}
+      {thesis.length > room && <Text dimColor>  … {thesis.length - room} more lines</Text>}
+      <Title text="TICKS" focused={false} />
+      <Text dimColor>{"  "}{cell("Time", 7)}{cell("Wake", 22)}{cell("Cost", 8, true)}{"  "}Decision</Text>
+      {recent.length === 0 ? <Text dimColor>  No ticks yet</Text> : recent.map((t) => (
+        <Text key={t.at} wrap="truncate">{"  "}{cell(new Date(t.at).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }), 7)}{cell(t.wake, 22)}{cell(t.costUsd === undefined ? "-" : `$${t.costUsd.toFixed(3)}`, 8, true)}{"  "}{(t.decision ?? "").replace(/\s+/g, " ")}</Text>
+      ))}
+    </Box>
+  );
+}
+
 function Help() {
   const row = (k: string, d: string): ReactNode => <Text key={k}><Text bold color="cyan">{k.padEnd(10)}</Text>{d}</Text>;
   return (
@@ -369,8 +452,10 @@ function Help() {
         ["j/k ↑↓", "move selection"], ["tab", "switch positions / orders"], ["n", "new bracket (market or limit entry + stop + TP)"],
         ["c", "close 50% of selected position (market)"], ["C", "close all of selected position (y to confirm)"],
         ["m", "move stop of selected position"], ["x", "cancel selected order (y to confirm)"],
-        ["r", "refresh now (auto every 5s)"], ["?", "this help"], ["q", "quit"],
+        ["g", "toggle desk / agent view"], ["r", "refresh now (auto every 5s)"], ["?", "this help"], ["q", "quit"],
       ].map(([k, d]) => row(k!, d!))}
+      <Text bold>In the agent view</Text>
+      {[["p", "pause / resume (y to confirm resume)"], ["d", "dry-run on / off (y to confirm going live)"], ["t", "tick now (not while paused)"]].map(([k, d]) => row(k!, d!))}
       <Text bold>In the ticket</Text>
       {[["a", "toggle SP500 / NASDAQ"], ["l / s", "long / short"], ["tab ↑↓", "next / previous field"], ["enter", "send"], ["esc", "cancel"]].map(([k, d]) => row(k!, d!))}
       <Text dimColor>a/l/s are hotkeys in number fields and plain letters in the note. Any key closes this help.</Text>

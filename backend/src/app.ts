@@ -4,6 +4,7 @@ import { deleteCookie, getSignedCookie, setSignedCookie } from "hono/cookie";
 import { csrf } from "hono/csrf";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
+import { agentRoutes } from "./agent.js";
 import { queueNotify, type OrderEvent } from "./notify.js";
 import * as propr from "./propr.js";
 import { asset, bracketError, bracketSchema, cancelSchema, closeSchema, moveStopSchema, qtyError, reduceSchema, triggerError } from "./schema.js";
@@ -90,18 +91,19 @@ app.use("*", async (c, next) => {
   }
   await next();
 });
+const WRITES = new Set(["POST", "PUT"]);
 app.use("*", csrf()); // rejects cross-origin form-type posts
 // csrf() ignores JSON bodies; browsers always send Origin on cross-origin POST, so a foreign Origin is rejected.
 // No Origin = non-browser client (TUI/curl), which still needs the session cookie.
 app.use("*", async (c, next) => {
   const origin = c.req.header("origin");
-  if (c.req.method === "POST" && origin && new URL(origin).host !== new URL(c.req.url).host) {
+  if (WRITES.has(c.req.method) && origin && new URL(origin).host !== new URL(c.req.url).host) {
     return c.json({ error: "Forbidden origin" }, 403);
   }
   await next();
 });
 app.use("*", async (c, next) => {
-  if (c.req.method === "POST" && !c.req.header("content-type")?.toLowerCase().startsWith("application/json")) {
+  if (WRITES.has(c.req.method) && !c.req.header("content-type")?.toLowerCase().startsWith("application/json")) {
     return c.json({ error: "Content-Type must be application/json" }, 415);
   }
   await next();
@@ -130,6 +132,8 @@ app.use("*", async (c, next) => {
   if (!v || !(Number(v) > Date.now())) return c.json({ error: "Unauthorized" }, 401);
   await next();
 });
+
+app.route("/agent", agentRoutes);
 
 app.get("/state", async (c) => {
   const [account, positions, orders, mids] = await Promise.all([

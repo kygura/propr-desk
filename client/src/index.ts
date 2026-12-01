@@ -1,5 +1,5 @@
 import type { z } from "zod";
-import type { bracketSchema, cancelSchema, closeSchema, moveStopSchema, reduceSchema } from "../../backend/src/schema.js";
+import type { AgentConfig, AgentView, bracketSchema, cancelSchema, closeSchema, configPatchSchema, Heartbeat, moveStopSchema, reduceSchema } from "../../backend/src/schema.js";
 import { ulid } from "../../backend/src/ulid.js";
 import type { MutationResult, State } from "../../frontend/src/api.js";
 
@@ -12,6 +12,8 @@ export type ReduceArgs = Body<typeof reduceSchema>;
 export type MoveStopArgs = Body<typeof moveStopSchema>;
 export type CloseArgs = Body<typeof closeSchema>;
 export type CancelArgs = z.input<typeof cancelSchema>; // cancel has no clientId: cancelling twice is harmless
+export type { AgentConfig, AgentView, Heartbeat };
+export type ConfigPatch = z.input<typeof configPatchSchema>;
 
 export const DEFAULT_URL = "https://propr-desk-xi.vercel.app";
 const TIMEOUT_MS = 30_000;
@@ -36,9 +38,9 @@ export function createClient({ baseUrl, password }: ClientOptions) {
   // Same call (path + body) keeps its clientId until it succeeds, so a retry is idempotent upstream.
   const pendingIds = new Map<string, string>();
 
-  async function send(path: string, body?: unknown): Promise<Response> {
+  async function send(path: string, body?: unknown, method?: string): Promise<Response> {
     return fetch(`${root}/api${path}`, {
-      method: body === undefined ? "GET" : "POST",
+      method: method ?? (body === undefined ? "GET" : "POST"),
       headers: {
         ...(body !== undefined && { "Content-Type": "application/json" }),
         ...(cookie && { Cookie: cookie }),
@@ -72,12 +74,12 @@ export function createClient({ baseUrl, password }: ClientOptions) {
   }
 
   /** Log in lazily, and once more if the session is rejected. */
-  async function call<T>(path: string, body?: unknown): Promise<T> {
+  async function call<T>(path: string, body?: unknown, method?: string): Promise<T> {
     if (!cookie) await login(generation);
-    let res = await send(path, body);
+    let res = await send(path, body, method);
     if (res.status === 401) {
       await login(generation);
-      res = await send(path, body);
+      res = await send(path, body, method);
     }
     return read<T>(res);
   }
@@ -98,6 +100,11 @@ export function createClient({ baseUrl, password }: ClientOptions) {
     moveStop: (a: MoveStopArgs) => mutate("/move-stop", a),
     close: (a: CloseArgs) => mutate("/close", a),
     cancel: (a: CancelArgs) => call<MutationResult>("/cancel", a),
+    agent: () => call<AgentView>("/agent"),
+    agentConfig: (patch: ConfigPatch) => call<{ config: AgentConfig }>("/agent/config", patch, "PUT"),
+    agentTickNow: () => call<{ config: AgentConfig }>("/agent/tick-now", {}),
+    /** The agent's report; the reply is the live config. */
+    agentHeartbeat: (b: Heartbeat) => call<{ config: AgentConfig }>("/agent/heartbeat", b),
   };
 }
 

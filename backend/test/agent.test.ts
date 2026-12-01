@@ -1,0 +1,156 @@
+import { beforeEach, describe, expect, test } from "bun:test";
+
+const PASSWORD = "pw-for-tests-0123456789abcdef";
+process.env.APP_PASSWORD = PASSWORD;
+process.env.SESSION_SECRET = "s".repeat(32);
+
+import { isStale, setStore, type Store } from "../src/agent";
+import { app } from "../src/app";
+import { CONFIG_BOUNDS, DEFAULT_CONFIG, MAX_HEARTBEAT_BYTES, MAX_TICKS, STALE_MS } from "../src/schema";
+
+// In-memory stand-in for the Blob store: no network, no token.
+let docs: Map<string, unknown>;
+const memStore = (): Store => ({
+  read: async (n) => (docs.has(n) ? structuredClone(docs.get(n)) : null),
+  write: async (n, d) => { docs.set(n, structuredClone(d)); },
+});
+beforeEach(() => {
+  docs = new Map();
+  setStore(memStore());
+  process.env.APP_PASSWORD = PASSWORD;
+  process.env.SESSION_SECRET = "s".repeat(32);
+});
+
+const JSON_H = { "content-type": "application/json" };
+async function login(): Promise<string> {
+  const res = await app.request("/api/login", { method: "POST", headers: JSON_H, body: JSON.stringify({ password: PASSWORD }) });
+  return res.headers.get("set-cookie")!.split(";")[0]!;
+}
+const call = (method: string, path: string, cookie: string | null, body?: unknown, headers: Record<string, string> = {}) =>
+  app.request(`/api${path}`, {
+    method,
+    headers: { ...(body !== undefined && JSON_H), ...(cookie && { cookie }), ...headers },
+    body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body),
+  });
+const beat = (o: object = {}) => ({ at: new Date().toISOString(), host: "test-host", version: "1", ...o });
+const tickBeat = (n: number, o: object = {}) => beat({ wake: `wake-${n}`, decision: `d${n}`, ...o });
+
+describe("auth", () => {
+  test("every agent route needs a session", async () => {
+    for (const [m, p, b] of [["GET", "/agent"], ["PUT", "/agent/config", { paused: true }], ["POST", "/agent/tick-now", {}], ["POST", "/agent/heartbeat", beat()]] as const) {
+      expect((await call(m, p, null, b)).status).toBe(401);
+    }
+    expect(docs.size).toBe(0);
+  });
+
+  test("PUT keeps the origin and content-type checks", async () => {
+    const c = await login();
+    expect((await call("PUT", "/agent/config", c, { paused: true }, { origin: "https://evil.example" })).status).toBe(403);
+    expect((await call("PUT", "/agent/config", c, "<paused/>", { "content-type": "application/xml" })).status).toBe(415);
+    expect((await call("PUT", "/agent/config", c, { paused: true }, { origin: "http://localhost" })).status).toBe(200); // same host as the request URL
+    expect(docs.get("agent/config.json")).toMatchObject({ paused: true });
+  });
+});
+
+describe("GET /api/agent", () => {
+  test("before any heartbeat: defaults, no status, stale", async () => {
+    const r = await (await call("GET", "/agent", await login())).json();
+    expect(r).toEqual({ config: DEFAULT_CONFIG, status: null, ticks: [], stale: true });
+  });
+
+  test("stale = no heartbeat for more than 5 minutes (desk clock)", () => {
+    const now = Date.parse("2026-12-02T12:00:00Z");
+    const at = (msAgo: number) => ({ receivedAt: new Date(now - msAgo).toISOString() }) as any;
+    expect(isStale(null, now)).toBe(true);
+    expect(isStale(at(STALE_MS - 1000), now)).toBe(false);
+    expect(isStale(at(STALE_MS + 1000), now)).toBe(true);
+  });
+
+  test("route reports live right after a heartbeat and stale once the stored beat is old", async () => {
+    const c = await login();
+    await call("POST", "/agent/heartbeat", c, beat());
+    expect((await (await call("GET", "/agent", c)).json()).stale).toBe(false);
+    docs.set("agent/status.json", { ...(docs.get("agent/status.json") as object), receivedAt: new Date(Date.now() - 6 * 60_000).toISOString() });
+    expect((await (await call("GET", "/agent", c)).json()).stale).toBe(true);
+  });
+});
+
+describe("PUT /api/agent/config", () => {
+  test("bounds: each edge passes, just outside fails", async () => {
+    const c = await login();
+    const put = async (k: string, v: number) => (await call("PUT", "/agent/config", c, { [k]: v })).status;
+    for (const [k, [lo, hi]] of Object.entries(CONFIG_BOUNDS)) {
+      expect(await put(k, lo)).toBe(200);
+      expect(await put(k, hi)).toBe(200);
+      expect(await put(k, lo * 0.9)).toBe(400);
+      expect(await put(k, hi * 1.1)).toBe(400);
+    }
+  });
+
+  test("partial update merges; unknown keys, wrong types and empty bodies are rejected", async () => {
+    const c = await login();
+    await call("PUT", "/agent/config", c, { movePct: 1 });
+    const r = await (await call("PUT", "/agent/config", c, { paused: true })).json();
+    expect(r.config).toEqual({ ...DEFAULT_CONFIG, movePct: 1, paused: true });
+    expect((await call("PUT", "/agent/config", c, { tickNowAt: "2026-01-01T00:00:00Z" })).status).toBe(400);
+    expect((await call("PUT", "/agent/config", c, { paused: "yes" })).status).toBe(400);
+    expect((await call("PUT", "/agent/config", c, { tickSeconds: 600.5 })).status).toBe(400);
+    expect((await call("PUT", "/agent/config", c, {})).status).toBe(400);
+  });
+
+  test("tick-now stamps tickNowAt and the heartbeat reply carries it", async () => {
+    const c = await login();
+    const t = (await (await call("POST", "/agent/tick-now", c, {})).json()).config.tickNowAt;
+    expect(Date.parse(t)).toBeGreaterThan(Date.now() - 5000);
+    expect((await (await call("POST", "/agent/heartbeat", c, beat())).json()).config.tickNowAt).toBe(t);
+  });
+});
+
+describe("POST /api/agent/heartbeat", () => {
+  test("returns the current config and stores the status", async () => {
+    const c = await login();
+    await call("PUT", "/agent/config", c, { dryRun: true });
+    const res = await call("POST", "/agent/heartbeat", c, beat());
+    expect(res.status).toBe(200);
+    expect((await res.json()).config).toMatchObject({ dryRun: true });
+    expect(docs.get("agent/status.json")).toMatchObject({ host: "test-host", version: "1" });
+    expect(docs.has("agent/ticks.json")).toBe(false); // a light beat is not a tick
+  });
+
+  test("a tick updates status and ticks; later light beats keep thesis and last tick", async () => {
+    const c = await login();
+    await call("POST", "/agent/heartbeat", c, tickBeat(1, { thesis: "bearish", journalTail: "- note", costUsd: 0.42, tokens: { in: 1, out: 2, cacheRead: 3 } }));
+    await call("POST", "/agent/heartbeat", c, beat({ host: "other" }));
+    const r = await (await call("GET", "/agent", c)).json();
+    expect(r.status).toMatchObject({ host: "other", thesis: "bearish", journalTail: "- note", lastTick: { wake: "wake-1", costUsd: 0.42 } });
+    expect(r.ticks).toHaveLength(1);
+  });
+
+  test("size cap: over 64KB is refused and nothing is stored; at the cap is fine", async () => {
+    const c = await login();
+    const pad = (n: number) => JSON.stringify(beat({ decision: "x".repeat(n) }));
+    const big = await call("POST", "/agent/heartbeat", c, pad(MAX_HEARTBEAT_BYTES));
+    expect(big.status).toBe(413);
+    expect(docs.size).toBe(0);
+    const ok = pad(1900);
+    expect(Buffer.byteLength(ok)).toBeLessThan(MAX_HEARTBEAT_BYTES);
+    expect((await call("POST", "/agent/heartbeat", c, ok)).status).toBe(200);
+  });
+
+  test("malformed bodies are 400", async () => {
+    const c = await login();
+    expect((await call("POST", "/agent/heartbeat", c, "{nope")).status).toBe(400);
+    expect((await call("POST", "/agent/heartbeat", c, { host: "h" })).status).toBe(400);
+    expect((await call("POST", "/agent/heartbeat", c, beat({ at: "yesterday" }))).status).toBe(400);
+    expect(docs.size).toBe(0);
+  });
+
+  test(`ticks keep only the last ${MAX_TICKS}, newest first`, async () => {
+    const c = await login();
+    for (let i = 1; i <= MAX_TICKS + 5; i++) await call("POST", "/agent/heartbeat", c, tickBeat(i));
+    const { ticks } = await (await call("GET", "/agent", c)).json();
+    expect(ticks).toHaveLength(MAX_TICKS);
+    expect(ticks[0].wake).toBe(`wake-${MAX_TICKS + 5}`);
+    expect(ticks.at(-1).wake).toBe("wake-6");
+  });
+});
