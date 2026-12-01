@@ -20,6 +20,7 @@ import { anyActive, justOpened, quietAssets, regimeLine, regimes, sessionKey } f
 import { createFingerprintStore, fingerprint, skipReason } from "./gate.js";
 import { createChaser, createChaseStore, parseBias, type ChaseStore } from "./chase.js";
 import { levelsInReach, thesisLevels } from "./levels.js";
+import { createFlow } from "./flow.js";
 import { applyTune, TUNE_KEYS, TUNES_PER_DAY, type TuneCfg } from "./tune.js";
 import { createUpkeep, findBrackets } from "./upkeep.js";
 import { notify, positionAlert, setNotifyDry } from "./notify.js";
@@ -104,6 +105,7 @@ const regimeNow = () => regimes(Date.now(), ledger.state.events);
 const thesisLevelsNow = (mids: Record<string, number>): Level[] => { try { return thesisLevels(loadThesis(readFileSync(PLAYBOOK, "utf8")), mids); } catch { return []; } };
 
 const gate = createSoftGate();
+const flow = createFlow(); // funding / open interest / book from Hyperliquid, with its own OI history ring
 const escalationTimes: number[] = []; // when the LLM was last woken, for the hourly cap
 let breakevens!: BreakevenStore; // set in main()
 let upkeep!: ReturnType<typeof createUpkeep>; // set in main()
@@ -218,7 +220,11 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
 
   const tickStart = new Date().toISOString();
   const left = END.getTime() - nowMs;
-  const header = `Competition ends in ${Math.floor(left / 86_400_000)}d ${Math.floor((left % 86_400_000) / 3_600_000)}h. Escalated because: ${why}\n\n${settingsText(cfg)}\n\n${snapshotText}\n\n` +
+  const flowText = await flow.block({ // only now, for the run that will read it: never throws, a failure reads "flow: unavailable"
+    book: new Set([...state.positions.map((p) => p.asset), ...state.orders.map((o) => o.asset)]),
+    orderPxs: state.orders.map((o) => Number(o.price ?? o.triggerPrice)).filter((p) => p > 0),
+  });
+  const header = `Competition ends in ${Math.floor(left / 86_400_000)}d ${Math.floor((left % 86_400_000) / 3_600_000)}h. Escalated because: ${why}\n\n${settingsText(cfg)}\n\n${snapshotText}\n\n${flowText}\n\n` +
     `Full thesis (THESIS.md, may be stale):\n${loadThesis(playbook)}\n\nRecent journal:\n${tail(15)}\n`;
   const baseTools = (seed?: typeof state) => makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS, seed, breakeven: breakevens, rules: entryRules(), chase: chases, tune: ONCE ? undefined : tuneCtx(desk) })
     .map((t) => betaZodTool({ name: t.name, description: t.description, inputSchema: t.inputSchema, run: t.run }));
@@ -298,6 +304,7 @@ async function waitForWake(desk: DeskClient, last: Snap): Promise<Wake> {
     polledAt = Date.now();
     try {
       const at = polledAt, mids = await fetchMids();
+      await flow.sample(); // keeps the open interest history the flow block compares against (one call per 4 minutes at most)
       if (at - stateAt >= STATE_MS) {
         ({ positions, levels, full, orders } = await fetchDesk(desk));
         stateAt = at;
