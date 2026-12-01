@@ -123,11 +123,19 @@ async function waitForWake(desk: DeskClient, last: Snap): Promise<string> {
   }
 }
 
+/** Liveness for hosts that pause idle servers: an external pinger keeps the VM awake. Exposes no account data. */
+const health = { startedAt: new Date().toISOString(), lastTickAt: null as string | null, lastWake: null as string | null };
+if (process.env.PORT && !process.argv.includes("--once")) {
+  Bun.serve({ port: Number(process.env.PORT), hostname: "0.0.0.0", fetch: () => Response.json({ ok: true, ...health }) });
+}
+
 async function main() {
   const anthropic = new Anthropic();
   const desk = clientFromEnv(); // one client, so one login for the whole process
   let wake = "startup";
   while (Date.now() < END.getTime()) {
+    health.lastTickAt = new Date().toISOString();
+    health.lastWake = wake;
     try {
       await tick(anthropic, desk, wake);
     } catch (e) {
