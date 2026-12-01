@@ -302,11 +302,14 @@ app.get("/leverage", async (c) =>
   }))),
 );
 
-// Leverage can be changed up or down at any time, also under a position or working orders (Propr decides, and refuses while orders rest: 13307). Our one guard: every stop on the asset (open positions and resting
+// Leverage is chosen before the fill: it can be changed up or down while no position is open (Propr refuses while any order rests: 13307, and a position always has its stop resting, so with a position it is refused here). Our one guard: every stop on the asset (open positions and resting
 // entries) must stay inside the liquidation buffer at the new leverage. A lower leverage needs more margin: if Propr refuses, its error reaches the caller as it is.
 app.put("/leverage", async (c) => {
   const a = await parse(leverageSchema, c);
   const [positions, working] = await Promise.all([propr.getPositions(), propr.getWorkingOrders()]);
+  if (positions.some((p: any) => p.asset === a.asset)) {
+    return c.json({ error: `${ASSETS[a.asset].label}: leverage is fixed once a position is open (Propr rejects changes while its stop rests); manage it with the stop or size` }, 409);
+  }
   const bad = leverageChangeError(a.asset, a.leverage, positions, working);
   if (bad) return c.json({ error: bad }, 409);
   const before = await propr.getMarginConfig(a.asset);

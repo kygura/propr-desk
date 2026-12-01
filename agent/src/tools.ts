@@ -11,7 +11,7 @@ import { candleLines, fetchCandles } from "./context.js";
 import { MAX_ENTRY_NOTIONAL, MAX_MARGIN_FRAC } from "./constants.js";
 import type { Regime } from "./regime.js";
 export { MAX_ENTRY_NOTIONAL, MAX_MARGIN_FRAC };
-import { bracketsText, findBrackets, liqLines, maxLeverage, releverBrackets } from "./upkeep.js";
+import { bracketsText, findBrackets, liqLines, maxLeverage, releverBrackets, releverHandover } from "./upkeep.js";
 import { planTune, tuneSchema, TUNE_KEYS, TUNES_PER_DAY, type TuneCfg } from "./tune.js";
 import { MAX_LEVERAGE } from "../../backend/src/limits.js";
 import { bracketError, capError, exposureUsd, leverageError, leverageGuardError, leverageChangeError, liquidationStopError, maxChangeLeverage, qtyError, triggerError, type EntryRecord } from "../../backend/src/schema.js";
@@ -154,6 +154,17 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
     return summary(r);
   }
 
+  /** Why leverage cannot be changed on this asset right now, or null. A position's resting stop keeps Propr from changing it (13307), so with a position it is fixed; resting entries are re-placed only on an otherwise clear asset. */
+  function releverBlock(assetId: AssetId, s: State): string | null {
+    const label = ASSETS[assetId].label;
+    if (s.positions.some((p) => p.asset === assetId)) return `${label}: leverage is fixed once a position is open (Propr rejects changes while its stop rests); manage it with the stop or size`;
+    const brackets = findBrackets(s.orders).filter((b) => b.asset === assetId), ids = new Set(brackets.flatMap((b) => [b.entryId, ...b.legIds]));
+    if (brackets.length && s.orders.some((o) => o.asset === assetId && !ids.has(o.orderId))) {
+      return `${label} has resting entries and also other orders: Propr changes leverage only while no order rests on the asset, and re-placing the entries is only done on an otherwise clear asset. Cancel the other orders first (cancel_order), or leave the leverage`;
+    }
+    return null;
+  }
+
   /**
    * Change an asset's leverage (up or down) given the state `s`. Propr refuses a change while any order rests on the asset and drops a bracket's legs when its entry is
    * cancelled, so with resting entry brackets this is one code-driven sequence (cancel, check nothing filled, set, verify, re-place identically; see releverBrackets). Without
@@ -163,12 +174,12 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
     const label = ASSETS[assetId].label, desc = `SET LEVERAGE ${assetId} ${from}x -> ${to}x | ${reason}`;
     const brackets = findBrackets(s.orders).filter((b) => b.asset === assetId);
     if (!brackets.length) {
+      const held = releverBlock(assetId, s);
+      if (held) throw new Error(held);
       return mutate(desc, async () => { const r = await client.setLeverage({ asset: assetId, leverage: to, note: reason }); levs = undefined; return r; });
     }
-    const ids = new Set(brackets.flatMap((b) => [b.entryId, ...b.legIds]));
-    if (s.positions.some((p) => p.asset === assetId) || s.orders.some((o) => o.asset === assetId && !ids.has(o.orderId))) {
-      throw new Error(`${label} has resting entries and also a position or other orders: Propr changes leverage only while no order rests on the asset, and re-placing the entries is only done on an otherwise clear asset. Cancel the other orders first (cancel_order), or leave the leverage`);
-    }
+    const blocked = releverBlock(assetId, s);
+    if (blocked) throw new Error(blocked);
     const what = `cancel [${bracketsText(brackets)}], set ${to}x, re-place the same`;
     if (paused()) { journal(`PAUSED, not sent: ${desc}: ${what}`); return `PAUSED: the operator paused the agent, nothing was sent. ${desc}`; }
     if (dry()) { journal(`DRY would: ${desc}: ${what}`); return `DRY_RUN: not sent. ${desc}: ${what}`; }
@@ -176,8 +187,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
     levs = undefined;
     if (r.status === "ok") return `ok: ${label} leverage ${from}x -> ${to}x; the ${brackets.length} resting entr${brackets.length > 1 ? "ies were" : "y was"} re-placed identically (${bracketsText(brackets)})`;
     if (r.status === "refused") throw new Error(`${r.why}: nothing was cancelled`);
-    if (r.status === "aborted") throw new Error(`${r.why}. The stop and take-profit legs were kept and leverage is unchanged: check get_state`);
-    throw new Error(`${r.why}. These brackets were cancelled and may not be placed: re-place the ones you still want (open_bracket, with a leverage the stop allows): ${bracketsText(brackets)}`);
+    throw new Error(`${releverHandover(r, to)}. ${r.status === "aborted" ? "Leverage is unchanged and a position appeared: check get_state and its stop. " : ""}Re-place the ones you still want with open_bracket, at a leverage the stop allows`);
   }
 
   return [
@@ -227,7 +237,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
           narrative: z.string().max(300).describe("a current NARRATIVE line of the digest, QUOTED VERBATIM, that supports the trade; \"\" = none"),
           rr: z.string().max(200).describe("reward:risk to the take profit; \"\" = not claimed"),
         }).describe("one short piece of evidence per factor; the code scores them (only the narrative depends on your quote)"),
-        leverage: z.number().int().min(1).max(MAX_LEVERAGE).optional().describe("optional whole leverage for this trade, 1 to the market's maximum; default: the highest at which the stop is inside the liquidation buffer. Changed only while the asset has no position or working orders"),
+        leverage: z.number().int().min(1).max(MAX_LEVERAGE).describe("REQUIRED: the whole leverage for this trade, 1 to the market's maximum. Choose it deliberately (it is a conviction tool); the stop must stay inside the liquidation buffer at it. Set before the entry fills; fixed once the asset has a position"),
         breakeven_at: z.number().positive().optional().describe("optional: once the price crosses this (between entry and take profit) the stop is moved to the entry, by code, without waking you"),
         reason,
       }),
@@ -235,7 +245,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
         guardAsset(a.asset);
         const bad = qtyError(a.asset as AssetId, a.quantity);
         if (bad) throw new Error(bad);
-        let s = await client.state();
+        const s = await client.state();
         const px = a.entry_price ?? mid(s, a.asset);
         const err = bracketError(a.side, px, a.stop, a.take_profit);
         if (err) throw new Error(err);
@@ -249,29 +259,25 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
         const verified = rules ? await checkEntryRules(rules, thesisFile, a, mid(s, a.asset)) : null;
         const cfg = (await client.leverage()).find((l) => l.asset === a.asset);
         if (!cfg || !leverageOk(cfg)) throw new Error(`no leverage known for ${a.asset}${cfg && !leverageOk(cfg) ? `: ${cfg.error}` : ""}`);
-        // The agent chooses the leverage: the one it asked for, else the highest at which the stop is inside the liquidation buffer.
+        // The agent chooses the leverage (the schema requires it; a direct caller without one gets the highest at which the stop passes).
         const label = ASSETS[id].label, max = ASSETS[id].maxLeverage;
         if (a.leverage !== undefined) { const bad = leverageError(a.leverage, id); if (bad) throw new Error(bad); }
-        // The stops already on the asset (positions, resting entries) must stay inside the buffer at the new leverage too.
-        const best = maxLeverage(a.side, px, a.stop, max), held = maxChangeLeverage(a.asset, s.positions, s.orders, max);
-        if (a.leverage === undefined && best === null) throw new Error(`no leverage from 1x to ${max}x puts the stop ${a.stop} inside the liquidation buffer: ${liquidationStopError(a.side, px, a.stop, 1)}`);
-        if (a.leverage === undefined && held === null) throw new Error(`${label} has a stop that no leverage keeps inside the liquidation buffer: move it first`);
-        const want = a.leverage ?? Math.min(best!, held!);
-        let lev = cfg.leverage;
-        if (want !== lev) {
-          const hold = leverageChangeError(id, want, s.positions, s.orders);
+        const best = maxLeverage(a.side, px, a.stop, max), held = maxChangeLeverage(a.asset, s.positions, s.orders, max); // the stops already on the asset must hold at the new leverage too
+        const asked = a.leverage ?? (best === null ? undefined : Math.min(best, held ?? best));
+        if (asked === undefined) throw new Error(`no leverage from 1x to ${max}x puts the stop ${a.stop} inside the liquidation buffer: ${liquidationStopError(a.side, px, a.stop, 1)}`);
+        const hasPosition = s.positions.some((p) => p.asset === a.asset);
+        const want = hasPosition ? cfg.leverage : asked; // leverage is fixed once a position is open: the current one, if the stop passes it
+        const relever = want !== cfg.leverage;
+        if (relever) {
+          const hold = leverageChangeError(id, want, s.positions, s.orders) ?? releverBlock(id, s);
           if (hold) throw new Error(hold);
-          const out = await applyLeverage(id, lev, want, `for the entry: ${a.reason}`, s);
-          levs = undefined;
-          if (!/^(PAUSED|DRY_RUN)/.test(out)) { // really changed: read it back, and the state (the brackets re-placed under it are new orders), before sizing on it
-            const now = (await client.leverage()).find((l) => l.asset === a.asset);
-            if (!now || !leverageOk(now) || now.leverage !== want) throw new Error(`${label} leverage did not change to ${want}x (it reads ${now && leverageOk(now) ? now.leverage + "x" : "unknown"}): not placing`);
-            s = await client.state();
-          }
-          lev = want;
         }
+        const lev = want;
         const guard = leverageGuardError({ asset: id, side: a.side, ref: px, stop: a.stop, leverage: lev, marginMode: cfg.marginMode });
-        if (guard) throw new Error(guard);
+        if (guard) throw new Error(`${guard}${hasPosition && asked !== lev ? ` (${label} has a position, so its leverage stays ${lev}x)` : ""}; ${best === null ? "no leverage fits this stop: move it" : `the highest leverage that passes for this stop is ${best}x`}`);
+        // margin: what the resting brackets that get re-placed under the new leverage will need changes with it
+        const rel = relever ? findBrackets(s.orders).filter((b) => b.asset === a.asset) : [];
+        const used = Number(s.account.totalInitialMargin) + rel.reduce((x, b) => x + (b.qty * b.price) / lev - (b.qty * b.price) / cfg.leverage, 0);
         // Confidence: scored in code, gates the entry and sizes it as a share of what the margin cap allows.
         let qty = a.quantity, conf: Confidence | null = null, sizeNote = "";
         if (rules && verified) {
@@ -283,7 +289,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
           const lines = FACTORS.map((f) => `${f}: ${conf!.factors[f].ok ? "yes" : "NO"} (${conf!.factors[f].why})`).join("; ");
           if (conf.score < c.minConfidence) throw new Error(`confidence ${conf.score}/5 is below the minimum ${c.minConfidence}: ${lines}`);
           const dec = ASSETS[id].szDecimals, d = 10 ** dec;
-          const allowed = Math.floor(marginQty(Number(s.account.balance), Number(s.account.totalInitialMargin), MAX_MARGIN_FRAC, lev, px, dec) * sizeFraction(conf.score, c.confidenceSize) * d + 1e-9) / d;
+          const allowed = Math.floor(marginQty(Number(s.account.balance), used, MAX_MARGIN_FRAC, lev, px, dec) * sizeFraction(conf.score, c.confidenceSize) * d + 1e-9) / d;
           if (allowed < 1 / d) throw new Error(`confidence ${conf.score}/5 allows no size: ${Math.round(sizeFraction(conf.score, c.confidenceSize) * 100)}% of the margin room is under one size tick (${lines})`);
           if (a.quantity > allowed) { qty = allowed; sizeNote = ` size cut from ${a.quantity} to ${allowed} (${Math.round(sizeFraction(conf.score, c.confidenceSize) * 100)}% of the margin-allowed size)`; }
         }
@@ -291,7 +297,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
         if (notional > MAX_ENTRY_NOTIONAL) throw new Error(`notional ${Math.round(notional)} exceeds cap ${MAX_ENTRY_NOTIONAL}`);
         const capErr = capError(id, exposureUsd(id, s.positions, s.orders, s.mids), notional); // the market's tournament cap covers everything already there
         if (capErr) throw new Error(capErr);
-        const margin = Number(s.account.totalInitialMargin) + notional / lev;
+        const margin = used + notional / lev;
         if (margin > MAX_MARGIN_FRAC * Number(s.account.balance)) {
           throw new Error(`margin would be ${Math.round(margin)}, over ${MAX_MARGIN_FRAC * 100}% of balance (at ${lev}x leverage)`);
         }
@@ -299,6 +305,14 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
         let placed: MutationResult | undefined;
         let out: string;
         try {
+          if (relever) { // the one live change before the entry itself: every check that can refuse has run, the slot is held
+            const done = await applyLeverage(id, cfg.leverage, want, `for the entry: ${a.reason}`, s);
+            levs = undefined;
+            if (!/^(PAUSED|DRY_RUN)/.test(done)) { // really changed: read it back before placing
+              const now = (await client.leverage()).find((l) => l.asset === a.asset);
+              if (!now || !leverageOk(now) || now.leverage !== want) throw new Error(`${label} leverage did not change to ${want}x (it reads ${now && leverageOk(now) ? now.leverage + "x" : "unknown"}): not placing`);
+            }
+          }
           const tag = conf ? `[${scoreTag(conf)}] ` : "";
           out = await mutate(
             `OPEN ${a.side} ${a.asset} qty=${qty} ${lev}x entry=${a.entry_price ?? "MKT"} SL=${a.stop} TP=${a.take_profit}${a.breakeven_at ? ` BE@${a.breakeven_at}` : ""} ${tag}| ${a.reason}`,
@@ -315,7 +329,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
           if (entryId) breakeven!.add(planFromOrder({ orderId: entryId, asset: a.asset, side: a.side, at: a.breakeven_at }, s.positions));
           else journal(`BREAKEVEN not armed for ${a.asset}: the order response had no entry order id`);
         }
-        return conf ? `${out}\nleverage ${lev}x; confidence ${conf.score}/5 (${factorsLine(conf)});${sizeNote || ` size ${qty}`}` : out;
+        return conf ? `${out}\nleverage ${lev}x${hasPosition && asked !== lev ? ` (fixed while ${label} has a position; ${asked}x was asked)` : ""}; confidence ${conf.score}/5 (${factorsLine(conf)});${sizeNote || ` size ${qty}`}` : out;
       },
     },
     {
@@ -337,13 +351,15 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
     },
     {
       name: "set_leverage",
-      description: `Change an asset's isolated leverage up or down at any time, including on an open position (1-${MAX_LEVERAGE}, whole numbers); the stop of every position and resting entry on the asset must stay inside the liquidation buffer at the new leverage. Propr changes leverage only while no order rests on the asset: with resting entry brackets this cancels them (legs go with them), sets the leverage, verifies it and re-places them identically, in one sequence; with a position Propr decides and its error is passed on.`,
+      description: `Change an asset's isolated leverage, up or down, BEFORE a position is open (1-${MAX_LEVERAGE}, whole numbers); it is fixed once a position exists. The stop of every resting entry on the asset must stay inside the liquidation buffer at the new leverage. Propr changes leverage only while no order rests on the asset: with resting entry brackets this cancels them (legs go with them), sets the leverage, verifies it and re-places them identically, in one sequence.`,
       inputSchema: z.object({ asset, leverage: z.number().int().min(1).max(MAX_LEVERAGE), reason }),
       run: async (a: { asset: string; leverage: number; reason: string }) => {
         guardAsset(a.asset);
         const bad = leverageError(a.leverage, a.asset as AssetId);
         if (bad) throw new Error(bad);
         const st = await client.state();
+        const blocked = releverBlock(a.asset as AssetId, st);
+        if (blocked) throw new Error(blocked);
         const hold = leverageChangeError(a.asset as AssetId, a.leverage, st.positions, st.orders); // fast local error; the desk checks again
         if (hold) throw new Error(hold);
         const was = (await client.leverage()).find((l) => l.asset === a.asset);

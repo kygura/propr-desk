@@ -99,7 +99,8 @@ test("the news digest uses Haiku with the web search version it supports and at 
 test("the prompt names all five markets with their caps; leverage is the agent's choice, not a target", () => {
   const p = systemPrompt(playbook);
   for (const m of ["SP500", "NASDAQ", "GOLD", "WTI", "BRENT", "xyz:BRENTOIL", "$770,000", "$680,000"]) expect(p).toContain(m);
-  expect(p).toContain("choose it per trade with open_bracket's leverage");
+  expect(p).toContain("every open_bracket must state its leverage");
+  expect(p).toContain("fixed once a position is open");
   expect(p).not.toContain("below that asset's target");
   expect(settingsText(DEFAULT_CONFIG)).not.toContain("Target leverage");
   expect(marketsText()).toContain("BRENT (xyz:BRENTOIL, max 10x");
