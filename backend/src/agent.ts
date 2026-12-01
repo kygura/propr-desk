@@ -113,3 +113,29 @@ agentRoutes.post("/heartbeat", async (c) => {
   await store.write(LIVE, { receivedAt: now, at: rest.at, host: rest.host, version, ...(conflict && { conflict }), ...(budget && { budget }), ...(events && { events }), ...(sessions && { sessions }), ...(regime && { regime }), ...(degraded && { degraded }), ...(recentEntries && { recentEntries }) });
   return c.json({ config, conflict: !!conflict });
 });
+
+const WATCHDOG = "agent/watchdog.json";
+const watchdogDoc = z.object({ down: z.boolean(), since: z.string() });
+export type Push = (title: string, body: string, priority: 3 | 5) => Promise<void>;
+
+/** ntfy push from the desk (topic NTFY_TOPIC). Throws on failure so the scheduler sees a failed run. */
+export const ntfyPush: Push = async (title, body, priority) => {
+  const topic = process.env.NTFY_TOPIC?.trim();
+  if (!topic) throw new Error("NTFY_TOPIC is not set");
+  const res = await fetch(`https://ntfy.sh/${encodeURIComponent(topic)}`, { method: "POST", body, headers: { Title: title, Priority: String(priority), Tags: priority === 5 ? "rotating_light" : "white_check_mark" }, signal: AbortSignal.timeout(5000) });
+  if (!res.ok) throw new Error(`ntfy ${res.status}`);
+};
+
+/** External liveness check: one urgent push when the agent's heartbeat goes stale, one when it returns. State lives in the store so each transition alerts once. */
+export async function watchdogCheck(push: Push, now = Date.now()): Promise<{ stale: boolean; alerted: boolean }> {
+  const live = await load(LIVE, liveSchema);
+  if (live.bad) throw new Error("live.json unreadable");
+  const stale = isStale(live.value, now);
+  const prev = (await load(WATCHDOG, watchdogDoc)).value ?? { down: false, since: new Date(now).toISOString() };
+  if (stale === prev.down) return { stale, alerted: false };
+  const last = live.value ? `last heartbeat ${live.value.receivedAt.slice(11, 16)}Z` : "no heartbeat on record";
+  if (stale) await push("Propr agent is DOWN", `No heartbeat for over ${Math.round(STALE_MS / 60000)} min (${last}). Resting orders keep their exchange-side stops; nothing is being managed.`, 5);
+  else await push("Propr agent is back", `Heartbeat resumed (${last}); it was down since ${prev.since.slice(11, 16)}Z.`, 3);
+  await store.write(WATCHDOG, { down: stale, since: new Date(now).toISOString() });
+  return { stale, alerted: true };
+}

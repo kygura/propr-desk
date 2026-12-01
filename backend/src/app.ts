@@ -4,7 +4,7 @@ import { deleteCookie, getSignedCookie, setSignedCookie } from "hono/cookie";
 import { csrf } from "hono/csrf";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
-import { agentConfigOrFail, agentRoutes } from "./agent.js";
+import { agentConfigOrFail, agentRoutes, ntfyPush, watchdogCheck } from "./agent.js";
 import { fetchCandles } from "./candles.js";
 import { entryGuardError, looserStopError, tightestStop } from "./guards.js";
 import { ASSETS } from "./assets.js";
@@ -127,6 +127,14 @@ app.post("/login", async (c) => {
 app.post("/logout", (c) => {
   deleteCookie(c, COOKIE, { prefix: "host", path: "/", secure: true });
   return c.json({ ok: true });
+});
+
+// External watchdog (a scheduler calls it every few minutes): bearer WATCHDOG_TOKEN, no session. Pushes to the phone when the agent goes stale or returns.
+app.post("/watchdog", async (c) => {
+  const token = process.env.WATCHDOG_TOKEN ?? "";
+  const given = c.req.header("authorization")?.replace(/^Bearer /, "") ?? "";
+  if (token.length < 24 || !timingSafeEqual(sha(given), sha(token))) return c.json({ error: "Unauthorized" }, 401);
+  return c.json(await watchdogCheck(ntfyPush));
 });
 
 // Everything registered below requires a valid, unexpired, correctly signed session cookie.
