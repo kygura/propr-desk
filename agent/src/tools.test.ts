@@ -150,7 +150,7 @@ describe("leverage", () => {
   });
   test("leverage changed behind the agent's back is re-read: the entry is sized and guarded at what the desk reports", async () => {
     let lev = levs(10);
-    const client = { ...fakeClient(), leverage: async () => lev, setLeverage: async (a: any) => { lev = lev.map((l) => (l.asset === a.asset ? { ...l, leverage: a.leverage } : l)); return { ok: true as const, orderIds: [], notify: "queued" as const }; } } as DeskClient;
+    const client = { ...fakeClient(), leverage: async () => lev, setLeverage: async (a: any) => { lev = lev.map((l) => (l.asset === a.asset ? { ...l, leverage: a.leverage } : l)); return { ok: true as const, orderIds: [], notify: "queued" as const }; } } as unknown as DeskClient;
     const t = makeTools({ client, dry: () => false, paused: () => false, journal: () => {}, thesisFile });
     const run = (i: object) => t.find((x) => x.name === "open_bracket")!.run(i);
     await run({ ...long, stop: 6800, leverage: 10 }); // 10x is what the desk has: liquidation 6650, so 6800 is fine
