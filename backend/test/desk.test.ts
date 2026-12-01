@@ -7,7 +7,7 @@ process.env.PROPR_ACCOUNT_ID = "urn:prp-account:TEST";
 process.env.APP_PASSWORD = PASSWORD;
 process.env.SESSION_SECRET = "s".repeat(32);
 
-import { setStore, type Store } from "../src/agent";
+import { setStore, blobStore, type Store } from "../src/agent";
 import { clearCandleCache, fetchCandles } from "../src/candles";
 import { app, bracketError, bracketSchema, qtyError, triggerError } from "../src/app";
 import { ASSET_IDS, ASSET_LIST, ASSETS, targetFor } from "../src/assets";
@@ -868,7 +868,7 @@ describe("entry rules (limit-only, level-safe)", () => {
       const cookie = await login();
       expect(await err(await post("/bracket", cookie, LONG))).toContain("only 0.143% from the mid"); // 0.5% offset now
       expect(await err(await post("/bracket", cookie, { ...LONG, entryPrice: 6960, stop: 6900, takeProfit: 7100 }))).toContain("below the minimum 3"); // 2.33R
-    } finally { docs.delete("agent/config.json"); }
+    } finally { setStore(blobStore); }
   });
 });
 

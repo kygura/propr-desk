@@ -12,6 +12,7 @@
     "typecheck": "tsc --noEmit -p . && tsc --noEmit -p frontend && tsc --noEmit -p tui && tsc --noEmit -p agent"
   },
   "dependencies": {
+    "@vercel/blob": "^2.9.0",
     "@vercel/functions": "^3.12.0",
     "aws4fetch": "1.0.20",
     "hono": "^4.13.23",

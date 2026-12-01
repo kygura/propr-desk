@@ -1,3 +1,4 @@
+import { get, put } from "@vercel/blob";
 import { AwsClient } from "aws4fetch";
 import { Hono } from "hono";
 import { UpstreamError } from "./propr.js";
@@ -10,6 +11,16 @@ export interface Store {
   write(name: string, data: unknown): Promise<void>;
 }
 
+export const blobStore: Store = {
+  async read(name) {
+    const r = await get(name, { access: "private", useCache: false }); // no CDN: a config change must be seen at once
+    if (!r || r.statusCode !== 200) return null;
+    return JSON.parse(await new Response(r.stream).text());
+  },
+  async write(name, data) {
+    await put(name, JSON.stringify(data), { access: "private", allowOverwrite: true, contentType: "application/json", cacheControlMaxAge: 60 });
+  },
+};
 /** The same two operations on an S3-compatible bucket (the Ample one): no per-operation quota, unlike Blob's 2K advanced ops a month that a 30s heartbeat burns in a day. */
 export function s3Store(env = process.env): Store | null {
   const { STATE_S3_ENDPOINT: endpoint, STATE_S3_BUCKET: bucket, STATE_S3_ACCESS_KEY: accessKeyId, STATE_S3_SECRET_KEY: secretAccessKey } = env;
@@ -29,9 +40,7 @@ export function s3Store(env = process.env): Store | null {
     },
   };
 }
-/** No silent fallback: without the bucket env the desk answers errors (the agent keeps its last config) instead of burning another quota. */
-const missingStore: Store = { read: () => Promise.reject(new Error("state store not configured (STATE_S3_*)")), write: () => Promise.reject(new Error("state store not configured (STATE_S3_*)")) };
-let store: Store = s3Store() ?? missingStore;
+let store: Store = s3Store() ?? blobStore;
 export const setStore = (s: Store) => { store = s; };
 
 const CONFIG = "agent/config.json", LIVE = "agent/live.json", STATUS = "agent/status.json", TICKS = "agent/ticks.json";
