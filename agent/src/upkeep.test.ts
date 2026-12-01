@@ -10,13 +10,13 @@ const ord = (o: Partial<Order> & { orderId: string; type: string }): Order => ({
 /** The live SP500 short: sell limit 66.435 @ 7424.9, stop 7506.5, TP 6900. */
 const spShort = (): Order[] => [
   ord({ orderId: "e1", type: "limit", price: "7424.9" }),
-  ord({ orderId: "s1", type: "stop_market", side: "buy", triggerPrice: "7506.5", reduceOnly: true }),
-  ord({ orderId: "t1", type: "take_profit_market", side: "buy", triggerPrice: "6900", reduceOnly: true }),
+  ord({ orderId: "s1", type: "stop_market", side: "buy", positionSide: "long", triggerPrice: "7506.5", reduceOnly: true }),
+  ord({ orderId: "t1", type: "take_profit_market", side: "buy", positionSide: "long", triggerPrice: "6900", reduceOnly: true }),
 ];
 const nqShort = (): Order[] => [
   ord({ orderId: "e2", type: "limit", price: "27480", asset: NQ, quantity: "15.7", orderGroupId: "g2" }),
-  ord({ orderId: "s2", type: "stop_market", side: "buy", triggerPrice: "27830", reduceOnly: true, asset: NQ, quantity: "15.7", orderGroupId: "g2" }),
-  ord({ orderId: "t2", type: "take_profit_market", side: "buy", triggerPrice: "25100", reduceOnly: true, asset: NQ, quantity: "15.7", orderGroupId: "g2" }),
+  ord({ orderId: "s2", type: "stop_market", side: "buy", positionSide: "long", triggerPrice: "27830", reduceOnly: true, asset: NQ, quantity: "15.7", orderGroupId: "g2" }),
+  ord({ orderId: "t2", type: "take_profit_market", side: "buy", positionSide: "long", triggerPrice: "25100", reduceOnly: true, asset: NQ, quantity: "15.7", orderGroupId: "g2" }),
 ];
 const lev = (asset: string, leverage: number, max: number): LeverageInfo => ({ asset, leverage, max, marginMode: "isolated", proprLimit: null });
 const levs = [lev(SP, 40, 40), lev(NQ, 25, 40)];

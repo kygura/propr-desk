@@ -20,7 +20,8 @@ export function findBrackets(orders: Order[]): Bracket[] {
   const entries = orders.filter((o) => o.reduceOnly !== true && o.type === "limit" && o.status !== "partially_filled" && isAsset(o.asset) && (o.positionSide === "long" || o.positionSide === "short"));
   return entries.flatMap((o) => {
     const lonely = !o.orderGroupId && entries.filter((e) => e.asset === o.asset && e.positionSide === o.positionSide).length === 1;
-    const legs = orders.filter((x) => x.reduceOnly === true && x.asset === o.asset && x.positionSide === o.positionSide && (o.orderGroupId ? x.orderGroupId === o.orderGroupId : lonely && !x.orderGroupId));
+    // Propr labels a bracket's exit legs by their own order side (a short's stop/TP come back positionSide "long"), so legs match on the order group, or on the opposite order side.
+    const legs = orders.filter((x) => x.reduceOnly === true && x.asset === o.asset && (o.orderGroupId ? x.orderGroupId === o.orderGroupId : lonely && !x.orderGroupId && x.side !== o.side));
     const stop = legs.find((x) => /stop/.test(x.type)), tp = legs.find((x) => /take_profit/.test(x.type));
     const [price, sl, tpPx, qty] = [Number(o.price), Number(stop?.triggerPrice), Number(tp?.triggerPrice), Number(o.quantity)];
     return stop && tp && price > 0 && sl > 0 && tpPx > 0 && qty > 0 ? [{ asset: o.asset, side: o.positionSide as Side, qty, price, stop: sl, tp: tpPx, entryId: o.orderId, legIds: [stop.orderId, tp.orderId] }] : [];
