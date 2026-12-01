@@ -258,12 +258,14 @@ app.post("/cancel", async (c) => {
 
 const ASSETS = asset.options;
 
+// proprLimit is Propr's own advisory cap: shown next to ours, never enforced (the account runs above it).
 app.get("/leverage", async (c) =>
-  c.json((await Promise.allSettled(ASSETS.map((a) => propr.getMarginConfig(a)))).map((r, i) => {
-    if (r.status === "rejected") return { asset: ASSETS[i]!, error: String(r.reason?.message ?? r.reason).slice(0, 200) };
-    const { configId: _, ...cfg } = r.value;
-    return { ...cfg, max: MAX_LEVERAGE };
-  })),
+  c.json(await Promise.all(ASSETS.map(async (a) => {
+    const [cfg, proprLimit] = await Promise.all([propr.getMarginConfig(a).then((v) => v, (e) => e as Error), propr.getProprLimit(a)]);
+    if (cfg instanceof Error) return { asset: a, error: String(cfg.message).slice(0, 200) };
+    const { configId: _, ...rest } = cfg;
+    return { ...rest, max: MAX_LEVERAGE, proprLimit };
+  }))),
 );
 
 // Propr's docs do not say what a leverage change does to a live position, and a resting entry would fill at the new leverage:

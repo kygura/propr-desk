@@ -1,6 +1,7 @@
 export interface Position { positionId: string; asset: string; positionSide: "long" | "short"; quantity: string; entryPrice: string; liquidationPrice?: string; unrealizedPnl: string }
 export interface Order { orderId: string; type: string; side: string; positionSide: string; status: string; asset: string; quantity: string; price?: string; triggerPrice?: string; reduceOnly?: boolean; orderGroupId?: string | null; createdAt?: string }
-export interface LeverageInfo { asset: string; leverage: number; max: number; marginMode: string }
+/** `proprLimit` is Propr's advisory max (null when unknown); only our own `max` is enforced. */
+export interface LeverageInfo { asset: string; leverage: number; max: number; marginMode: string; proprLimit: number | null }
 /** One asset's entry from GET /leverage: its failure does not hide the other asset. */
 export type LeverageEntry = LeverageInfo | { asset: string; error: string };
 export const leverageOk = (e: LeverageEntry): e is LeverageInfo => !("error" in e);

@@ -359,7 +359,7 @@ export function App({ client }: { client: DeskClient }) {
               <Text key={asset}>
                 <Text dimColor>{label} </Text>
                 <Text bold inverse={!!flash[asset]} color={color}>{money(mids[asset] ?? NaN, 1)}{d === 1 ? " ▲" : d === -1 ? " ▼" : ""}</Text>
-                <Text dimColor> {levs.find((l) => l.asset === asset)?.leverage ?? "-"}x</Text>
+                <Text dimColor> {levs.find((l) => l.asset === asset)?.leverage ?? "-"}x{levs.find((l) => l.asset === asset)?.proprLimit != null && ` (Propr limit ${levs.find((l) => l.asset === asset)!.proprLimit}x)`}</Text>
               </Text>
             );
           })}
@@ -377,7 +377,7 @@ export function App({ client }: { client: DeskClient }) {
       {mode.k === "lev" && <LeverageForm mode={mode} levs={levs} />}
       {mode.k === "stop" && <StopForm p={mode.p} text={mode.text} mid={mids[mode.p.asset]} />}
 
-      {view === "agent" ? <AgentPanel view={agent} error={agentError} rows={rows - 6} /> : <>
+      {view === "agent" ? <AgentPanel view={agent} error={agentError} rows={rows - 6} levs={levs} /> : <>
       <Title text="POSITIONS" focused={panel === "positions" && !form} extra={positions.length > pRows ? `${pSel + 1}/${positions.length}` : undefined} />
       <Text dimColor>{"  "}{cell("Asset", 8)}{cell("Side", 6)}{cell("Qty", 10, true)}{cell("Entry", 11, true)}{wide && cell("Mid", 11, true)}{cell("uPnL", 12, true)}{wide && cell("Liq", 11, true)}</Text>
       {!state ? <Text dimColor>  {error ? "Could not load state" : "Loading…"}</Text> : positions.length === 0 ? <Text dimColor>  No open positions</Text> : pw.rows.map((p, i) => {
@@ -483,14 +483,17 @@ function LeverageForm({ mode, levs }: { mode: Extract<Mode, { k: "lev" }>; levs:
       <Text bold>{mode.target ? "AGENT TARGET LEVERAGE " : `LEVERAGE ${mode.label} `}</Text>
       <Text inverse>{mode.text || " "}</Text><Text>x</Text>
       {!mode.target && <Text dimColor>  now {info ? `${info.leverage}x ${info.marginMode}, max ${info.max}x` : "-"}</Text>}
+      {!mode.target && info?.proprLimit != null && <Text dimColor>  Propr limit {info.proprLimit}x{Number(mode.text) > info.proprLimit ? " (above, advisory)" : ""}</Text>}
       {bad && <Text color="red">  {bad}</Text>}
     </Box>
   );
 }
 
-function AgentPanel({ view, error, rows }: { view: AgentView | null; error: string; rows: number }) {
+function AgentPanel({ view, error, rows, levs }: { view: AgentView | null; error: string; rows: number; levs: LeverageInfo[] }) {
   if (!view) return <Text dimColor>{error ? `Could not load agent: ${error}` : "Loading…"}</Text>;
   const { config, status, ticks, stale } = view;
+  const limits = levs.flatMap((l) => (l.proprLimit == null ? [] : [l.proprLimit]));
+  const levLimit = limits.length ? Math.min(...limits) : null;
   const recent = ticks.slice(0, 5);
   const thesis = (status?.thesis ?? "").split("\n");
   const room = Math.max(3, rows - 12); // status 2, banners 2, two titles, tick header + 5 rows
@@ -505,7 +508,7 @@ function AgentPanel({ view, error, rows }: { view: AgentView | null; error: stri
         {status && <Text>  host <Text bold>{status.host}</Text> v{status.version}  <Text dimColor>beat {ago(status.receivedAt)} ago</Text></Text>}
         {config.paused && <Text color="yellow" bold>  PAUSED</Text>}
         {config.dryRun && <Text color="cyan" bold>  DRY</Text>}
-        <Text dimColor>  target {config.targetLeverage}x · {config.aggressiveness} · news {config.newsEveryMinutes}m · stale {config.staleSetupHours}h/{config.maxEntryDistancePct}%</Text>
+        <Text dimColor>  target {config.targetLeverage}x{levLimit !== null && config.targetLeverage > levLimit ? ` (above Propr's advisory ${levLimit}x)` : ""} · {config.aggressiveness} · news {config.newsEveryMinutes}m · stale {config.staleSetupHours}h/{config.maxEntryDistancePct}%</Text>
       </Text>
       <Text dimColor wrap="truncate">last tick {status?.lastTick ? `${ago(status.lastTick.at)} ago (${status.lastTick.wake})` : "-"}  today ${cost.usd.toFixed(2)}{cost.partial ? "+" : ""}</Text>
       <Title text="THESIS" focused={false} />
@@ -532,7 +535,7 @@ function Help() {
         ["g", "toggle desk / agent view"], ["r", "refresh now (auto every 5s)"], ["?", "this help"], ["q", "quit"],
       ].map(([k, d]) => row(k!, d!))}
       <Text bold>In the agent view</Text>
-      {[["p", "pause / resume (y to confirm resume)"], ["d", "dry-run on / off (y to confirm going live)"], ["t", "tick now (not while paused)"], ["v", "agent target leverage"], ["n / s / e", "news interval (min) / stale entry age (h) / max entry distance (%)"], ["a", "cycle aggressiveness low / normal / high (also resets the tick interval)"]].map(([k, d]) => row(k!, d!))}
+      {[["p", "pause / resume (y to confirm resume)"], ["d", "dry-run on / off (y to confirm going live)"], ["t", "tick now (not while paused)"], ["v", "agent target leverage"], ["n / s / e", "news interval (min) / stale entry age (h) / max entry distance (%)"], ["a", "cycle aggressiveness low / normal / high (the bar for taking trades)"]].map(([k, d]) => row(k!, d!))}
       <Text bold>In the ticket</Text>
       {[["a", "toggle SP500 / NASDAQ"], ["l / s", "long / short"], ["tab ↑↓", "next / previous field"], ["enter", "send"], ["esc", "cancel"]].map(([k, d]) => row(k!, d!))}
       <Text dimColor>a/l/s are hotkeys in number fields and plain letters in the note. Any key closes this help.</Text>

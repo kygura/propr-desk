@@ -1,5 +1,6 @@
 import { deriveUlid, ulid } from "./ulid.js";
 
+import { parseProprLimit } from "./limits.js";
 const BASE = "https://api.propr.xyz/v1";
 export type Asset = "xyz:SP500" | "xyz:XYZ100";
 /** Allowed size decimals per asset (Propr playbook). */
@@ -176,4 +177,21 @@ export async function getMarginConfig(asset: Asset) {
 /** Always isolated: a cross position would put the whole account behind one trade. */
 export function setMarginConfig(configId: string, asset: Asset, leverage: number) {
   return propr("PUT", `/accounts/${accountId()}/margin-config/${configId}`, { exchange: "hyperliquid", asset, marginMode: "isolated", leverage });
+}
+
+const LIMITS_TTL_MS = 10 * 60_000, LIMITS_RETRY_MS = 60_000;
+let limits: { at: number; ok: boolean; json: Promise<unknown> } | null = null; // the promise is cached, so concurrent callers share one fetch
+export const resetLimitsCache = () => { limits = null; };
+
+/** Propr's public effective leverage limits, cached 10 min (a failure is remembered for 1 min). Advisory only: null when unavailable. */
+export async function getProprLimit(asset: Asset): Promise<number | null> {
+  if (!limits || Date.now() - limits.at > (limits.ok ? LIMITS_TTL_MS : LIMITS_RETRY_MS)) {
+    const entry = { at: Date.now(), ok: false, json: null as unknown as Promise<unknown> };
+    entry.json = fetch(`${BASE}/leverage-limits/effective`, { headers: { "User-Agent": "propr-desk/1.0" }, signal: AbortSignal.timeout(5_000) })
+      .then((res) => (res.ok ? res.json() : null))
+      .catch(() => null)
+      .then((j) => { entry.ok = j !== null; return j; });
+    limits = entry;
+  }
+  return parseProprLimit(await limits.json, asset);
 }

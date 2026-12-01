@@ -114,6 +114,8 @@ describe("leverage", () => {
     const one = await tool(fakeClient(state(), [{ asset: "xyz:SP500", error: "Propr 500" }, levs()[1]!] as any), false, "get_state")({});
     expect(one).toContain("LEV xyz:SP500 unavailable: Propr 500");
     expect(one).toContain("LEV xyz:XYZ100 25x isolated max=40");
+    const adv = await tool(fakeClient(state(), levs().map((l) => ({ ...l, proprLimit: 10 })) as any), false, "get_state")({});
+    expect(adv).toContain("LEV xyz:SP500 40x isolated max=40 propr_limit=10x (advisory only");
     const client = { ...fakeClient(), leverage: async () => { throw new Error("desk down"); } } as DeskClient;
     const all = await tool(client, false, "get_state")({});
     expect(all).toContain("LEV xyz:SP500 unavailable: desk down");

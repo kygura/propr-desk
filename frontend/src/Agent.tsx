@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import type { AgentConfig, AgentTick, AgentView } from "../../backend/src/schema";
-import { AGGRESSIVENESS, CONFIG_BOUNDS, TICK_DEFAULT } from "../../backend/src/limits";
-import { api, Unauthorized } from "./api";
+import { AGGRESSIVENESS, CONFIG_BOUNDS } from "../../backend/src/limits";
+import { api, Unauthorized, type LeverageInfo } from "./api";
 import { ago, health, todayCost } from "./agent-lib";
 import { Badge, Button, DataTable, EmptyBlock, ErrorBlock, NoteBlock, Panel, Stat, StatusDot, type Column } from "./ui/components";
 
@@ -12,7 +12,7 @@ const LABELS: Record<(typeof KEYS)[number], string> = {
 };
 const when = (iso: string) => new Date(iso).toLocaleString("en-GB", { hour12: false, month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 
-export function AgentTab({ onUnauthorized }: { onUnauthorized: () => void }) {
+export function AgentTab({ onUnauthorized, levs }: { onUnauthorized: () => void; levs: LeverageInfo[] }) {
   const [view, setView] = useState<AgentView | null>(null);
   const [error, setError] = useState("");
   const [msg, setMsg] = useState("");
@@ -101,7 +101,7 @@ export function AgentTab({ onUnauthorized }: { onUnauthorized: () => void }) {
       </Panel>
 
       <Panel title="Settings">
-        <Thresholds config={config} save={(b) => patch("Settings", b)} />
+        <Thresholds config={config} levs={levs} save={(b) => patch("Settings", b)} />
       </Panel>
 
       <div className="grid gap-[var(--gutter)] lg:grid-cols-2 items-start">
@@ -120,7 +120,7 @@ export function AgentTab({ onUnauthorized }: { onUnauthorized: () => void }) {
   );
 }
 
-function Thresholds({ config, save }: { config: AgentConfig; save: (b: Partial<AgentConfig>) => Promise<boolean> }) {
+function Thresholds({ config, levs, save }: { config: AgentConfig; levs: LeverageInfo[]; save: (b: Partial<AgentConfig>) => Promise<boolean> }) {
   const from = (c: AgentConfig) => Object.fromEntries(KEYS.map((k) => [k, String(c[k])])) as Record<(typeof KEYS)[number], string>;
   const [f, setF] = useState(from(config));
   const [aggr, setAggr] = useState(config.aggressiveness);
@@ -135,8 +135,7 @@ function Thresholds({ config, save }: { config: AgentConfig; save: (b: Partial<A
     <form onSubmit={submit} className="p-[var(--panel-pad)] flex flex-col gap-4">
       <div className="field-grid">
         <label className="field"><span className="label">Aggressiveness</span>
-          {/* The level also sets the default tick interval; the field below stays editable. */}
-          <select value={aggr} onChange={(e) => { const a = e.target.value as typeof aggr; setDirty(true); setAggr(a); setF({ ...f, tickSeconds: String(TICK_DEFAULT[a]) }); }}>
+          <select value={aggr} onChange={(e) => { setDirty(true); setAggr(e.target.value as typeof aggr); }}>
             {AGGRESSIVENESS.map((a) => <option key={a} value={a}>{a}</option>)}
           </select>
         </label>
@@ -147,6 +146,11 @@ function Thresholds({ config, save }: { config: AgentConfig; save: (b: Partial<A
           </label>
         ))}
       </div>
+      {(() => {
+        const limits = levs.flatMap((l) => (l.proprLimit == null ? [] : [l.proprLimit]));
+        const min = limits.length ? Math.min(...limits) : null;
+        return min !== null && Number(f.targetLeverage) > min && <p className="text-sm text-text-secondary">Target leverage is above Propr's advisory limit ({min}x). The account may still run it.</p>;
+      })()}
       <div className="flex flex-wrap items-center gap-3">
         <Button tier="neutral" disabled={!dirty}>Save settings</Button>
         <span className="text-sm text-text-secondary">Applies within ~30s of the next heartbeat.</span>

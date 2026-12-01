@@ -59,7 +59,7 @@ export function qtyError(a: z.infer<typeof asset>, qty: number): string | null {
   return Math.abs(qty * d - Math.round(qty * d)) < 1e-6 ? null : `quantity: ${a} allows at most ${DECIMALS[a]} decimals`;
 }
 
-export { AGGRESSIVENESS, CONFIG_BOUNDS, leverageError, TICK_DEFAULT, MAX_HEARTBEAT_BYTES, MAX_TICKS, STALE_MS, TEXT_MAX } from "./limits.js";
+export { AGGRESSIVENESS, CONFIG_BOUNDS, leverageError, MAX_HEARTBEAT_BYTES, MAX_TICKS, STALE_MS, TEXT_MAX } from "./limits.js";
 
 // --- Agent control center -------------------------------------------------------------------------------------------
 

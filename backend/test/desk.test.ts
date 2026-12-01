@@ -8,9 +8,10 @@ process.env.APP_PASSWORD = PASSWORD;
 process.env.SESSION_SECRET = "s".repeat(32);
 
 import { app, bracketError, bracketSchema, qtyError, triggerError } from "../src/app";
-import { MAX_LEVERAGE } from "../src/limits";
+import { MAX_LEVERAGE, parseProprLimit } from "../src/limits";
 import { leverageError, liquidationStopError } from "../src/schema";
 import { notify, queueNotify } from "../src/notify";
+import { resetLimitsCache } from "../src/propr";
 import { deriveUlid, ulid } from "../src/ulid";
 
 const realFetch = globalThis.fetch;
@@ -32,6 +33,7 @@ beforeEach(() => {
   calls = [];
   working = [];
   positions = [];
+  resetLimitsCache();
   place = okPlace;
   process.env.APP_PASSWORD = PASSWORD;
   process.env.SESSION_SECRET = "s".repeat(32);
@@ -47,6 +49,7 @@ beforeEach(() => {
       if (call.method === "POST" && u.endsWith("/orders")) return place(call.body);
       if (call.method === "POST" && u.endsWith("/cancel")) return Response.json({}, { status: 201 });
       if (u.includes("/orders?")) return Response.json({ data: working.filter((o) => o.status === new URL(u).searchParams.get("status")) });
+      if (u.endsWith("/leverage-limits/effective")) return Response.json({ defaults: { crypto: 2, index: 5 }, overrides: { "xyz:SP500": 10 } });
       if (u.includes("/margin-config/")) {
         if (call.method === "PUT") return Response.json({ configId: u.split("/").pop(), ...call.body, leverage: String(call.body.leverage) });
         const a = u.split("/margin-config/")[1]!;
@@ -467,9 +470,46 @@ describe("leverage", () => {
   test("GET lists leverage, margin mode and max per asset without leaking the configId", async () => {
     const res = await app.request("/api/leverage", { headers: { cookie: await login() } });
     expect(await res.json()).toEqual([
-      { asset: "xyz:SP500", leverage: 40, marginMode: "isolated", max: MAX_LEVERAGE },
-      { asset: "xyz:XYZ100", leverage: 25, marginMode: "isolated", max: MAX_LEVERAGE },
+      { asset: "xyz:SP500", leverage: 40, marginMode: "isolated", max: MAX_LEVERAGE, proprLimit: 10 }, // advisory: 40 is above it and still reported as is
+      { asset: "xyz:XYZ100", leverage: 25, marginMode: "isolated", max: MAX_LEVERAGE, proprLimit: 5 }, // no override: the index default
     ]);
+  });
+
+  test("Propr limit parsing: override, then index default, else null", () => {
+    const j = { defaults: { crypto: 2, index: 5 }, overrides: { "xyz:SP500": 10 } };
+    expect(parseProprLimit(j, "xyz:SP500")).toBe(10);
+    expect(parseProprLimit(j, "xyz:XYZ100")).toBe(5);
+    for (const bad of [null, {}, "x", { overrides: { "xyz:SP500": "10" } }, { defaults: { index: 0 } }]) expect(parseProprLimit(bad, "xyz:SP500")).toBeNull();
+  });
+
+  test("an unreachable or broken limits endpoint gives proprLimit null and never fails the route", async () => {
+    const f = globalThis.fetch;
+    for (const bad of [() => new Response("boom", { status: 500 }), () => { throw new Error("offline"); }, () => new Response("not json")]) {
+      resetLimitsCache();
+      globalThis.fetch = (async (url: any, init: any) => String(url).endsWith("/leverage-limits/effective") ? bad() : f(url, init)) as typeof fetch;
+      const res = await app.request("/api/leverage", { headers: { cookie: await login() } });
+      expect(res.status).toBe(200);
+      expect((await res.json() as any[]).map((e) => e.proprLimit)).toEqual([null, null]);
+    }
+  });
+
+  test("the limits are fetched once per 10 minutes, without credentials", async () => {
+    const cookie = await login();
+    await app.request("/api/leverage", { headers: { cookie } });
+    await app.request("/api/leverage", { headers: { cookie } });
+    const hits = calls.filter((c) => c.url.endsWith("/leverage-limits/effective"));
+    expect(hits).toHaveLength(1);
+    expect(hits[0]!.headers["X-API-Key"]).toBeUndefined();
+  });
+
+  test("a Propr rejection of the PUT reaches the caller verbatim", async () => {
+    const f = globalThis.fetch;
+    globalThis.fetch = (async (url: any, init: any) => init?.method === "PUT" && String(url).includes("/margin-config/")
+      ? Response.json({ code: "LEVERAGE_TOO_HIGH", message: "Leverage 40 exceeds the maximum of 10 for xyz:SP500" }, { status: 400 })
+      : f(url, init)) as typeof fetch;
+    const res = await put(await login(), { asset: "xyz:SP500", leverage: 40 });
+    expect(res.status).toBe(400);
+    expect((await res.json() as any).error).toContain("LEVERAGE_TOO_HIGH Leverage 40 exceeds the maximum of 10 for xyz:SP500");
   });
 
   test("PUT sets isolated leverage through the margin-config id and notifies", async () => {
@@ -507,7 +547,7 @@ describe("leverage", () => {
     const [sp, nq] = (await res.json()) as any[];
     expect(sp.asset).toBe("xyz:SP500");
     expect(sp.error).toContain("500");
-    expect(nq).toEqual({ asset: "xyz:XYZ100", leverage: 25, marginMode: "isolated", max: MAX_LEVERAGE });
+    expect(nq).toEqual({ asset: "xyz:XYZ100", leverage: 25, marginMode: "isolated", max: MAX_LEVERAGE, proprLimit: 5 });
   });
 
   test("PUT is refused with 409 while the asset has a working order", async () => {

@@ -87,17 +87,23 @@ describe("PUT /api/agent/config", () => {
     }
   });
 
-  test("new settings: defaults, aggressiveness enum, and its tick-interval default", async () => {
+  test("new settings: defaults, aggressiveness enum, and no coupling to the tick interval", async () => {
     const c = await login();
     expect(DEFAULT_CONFIG).toMatchObject({ aggressiveness: "high", tickSeconds: 1800, newsEveryMinutes: 60, staleSetupHours: 12, maxEntryDistancePct: 0.6 });
     expect((await call("PUT", "/agent/config", c, { aggressiveness: "extreme" })).status).toBe(400);
-    expect((await (await call("PUT", "/agent/config", c, { aggressiveness: "low" })).json()).config).toMatchObject({ aggressiveness: "low", tickSeconds: 7200 });
-    expect((await (await call("PUT", "/agent/config", c, { aggressiveness: "normal", tickSeconds: 600 })).json()).config).toMatchObject({ aggressiveness: "normal", tickSeconds: 600 });
-    // re-sending the level it already has leaves a hand-set interval alone
     await call("PUT", "/agent/config", c, { tickSeconds: 600 });
-    expect((await (await call("PUT", "/agent/config", c, { aggressiveness: "normal" })).json()).config.tickSeconds).toBe(600);
+    for (const aggressiveness of ["low", "normal", "high"]) {
+      expect((await (await call("PUT", "/agent/config", c, { aggressiveness })).json()).config).toMatchObject({ aggressiveness, tickSeconds: 600 });
+    }
     expect((await call("PUT", "/agent/config", c, { maxEntryDistancePct: 0.05 })).status).toBe(400);
     expect((await call("PUT", "/agent/config", c, { newsEveryMinutes: 90.5 })).status).toBe(400);
+  });
+
+  test("scheduling bounds are wide: 60s to a day between ticks, polls from 10s, wake gap from 30s", async () => {
+    const c = await login();
+    const put = async (k: string, v: number) => (await call("PUT", "/agent/config", c, { [k]: v })).status;
+    expect([await put("tickSeconds", 60), await put("tickSeconds", 86400), await put("pollSeconds", 10), await put("minGapSeconds", 30)]).toEqual([200, 200, 200, 200]);
+    expect([await put("tickSeconds", 59), await put("tickSeconds", 86401), await put("minGapSeconds", 29)]).toEqual([400, 400, 400]);
   });
 
   test("targetLeverage must be a whole number", async () => {

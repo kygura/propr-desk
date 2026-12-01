@@ -122,7 +122,7 @@ export function App() {
           </Panel>
 
           {error && <ErrorBlock message={`Refresh failed: ${error}`} />}
-          {tab === "agent" ? <AgentTab onUnauthorized={unauthorized} /> : (
+          {tab === "agent" ? <AgentTab onUnauthorized={unauthorized} levs={levs} /> : (
             <div className="grid gap-[var(--gutter)] xl:grid-cols-[minmax(0,26rem)_minmax(0,1fr)] items-start">
               <div className="flex flex-col gap-[var(--gutter)]">
                 <Ticket mids={state.mids} levs={levs} run={run} />
@@ -196,15 +196,24 @@ function Login({ onDone }: { onDone: () => void }) {
 
 type Run = (label: string, path: string, body: object, method?: string) => Promise<boolean>;
 
+/** Propr's advisory max next to ours, muted; says so when the leverage is above it (the account may still run it). */
+function ProprLimit({ info, leverage = info.leverage }: { info: LeverageInfo; leverage?: number }) {
+  if (info.proprLimit == null) return null;
+  return <span className="text-xs opacity-70">Propr limit {info.proprLimit}x{leverage > info.proprLimit ? ": above it, advisory only" : ""}</span>;
+}
+
 /** Leverage of one asset with a small edit form; a position that is open locks it (the server refuses the change too). */
 function LeverageControl({ asset, info, locked, run }: { asset: string; info: LeverageInfo | undefined; locked: boolean; run: Run }) {
   const [v, setV] = useState<string | null>(null);
   if (!info) return <span className="block text-sm text-text-secondary">lev -</span>;
   if (v === null) {
     return (
-      <span className="flex items-center gap-2 text-sm text-text-secondary">
-        {info.leverage}x {info.marginMode}
-        <button type="button" className="underline disabled:no-underline disabled:opacity-50" disabled={locked} title={locked ? "Close the position first" : ""} onClick={() => setV(String(info.leverage))}>Edit</button>
+      <span className="flex flex-col text-sm text-text-secondary">
+        <span className="flex items-center gap-2">
+          {info.leverage}x {info.marginMode}
+          <button type="button" className="underline disabled:no-underline disabled:opacity-50" disabled={locked} title={locked ? "Close the position first" : ""} onClick={() => setV(String(info.leverage))}>Edit</button>
+        </span>
+        <ProprLimit info={info} />
       </span>
     );
   }
@@ -219,6 +228,7 @@ function LeverageControl({ asset, info, locked, run }: { asset: string; info: Le
       <input className="w-14" inputMode="numeric" aria-label={`${labelOf(asset)} leverage`} value={v} onChange={(e) => setV(e.target.value)} autoFocus />
       <Button tier="ghost" disabled={!!bad} title={bad ?? ""}>Set</Button>
       <Button tier="ghost" type="button" onClick={() => setV(null)}>Cancel</Button>
+      {n > 0 && <ProprLimit info={info} leverage={n} />}
     </form>
   );
 }
@@ -238,7 +248,8 @@ function Ticket({ mids, levs, run }: { mids: Record<string, number>; levs: Lever
   // Mirrors the server-side check; the server stays authoritative.
   const sidesOk = side === "long" ? stop < ref && ref < tp : tp < ref && ref < stop;
   const ready = qty > 0 && ref > 0 && stop > 0 && tp > 0;
-  const lev = levs.find((l) => l.asset === asset)?.leverage;
+  const levInfo = levs.find((l) => l.asset === asset);
+  const lev = levInfo?.leverage;
   const liq = lev && ref > 0 ? liquidationPrice(side, ref, lev) : NaN;
   const stopBeyondLiq = ready && sidesOk && Number.isFinite(liq) && (side === "long" ? stop <= liq : stop >= liq);
   const warn = stopBeyondLiq ? `Stop is beyond the estimated liquidation price ${money(liq)}: the position would liquidate first.` : ready && !sidesOk ? (side === "long" ? "Long: stop must be below entry, TP above." : "Short: stop must be above entry, TP below.") : "";
@@ -280,6 +291,7 @@ function Ticket({ mids, levs, run }: { mids: Record<string, number>; levs: Lever
           <Stat label="Est. liq">{money(liq)}</Stat>
         </div>
         {warn && <p className="text-sm text-red-text">{warn}</p>}
+        {levInfo && <ProprLimit info={levInfo} />}
         <Button tier="neutral" type="submit" className={`w-full h-[var(--control-lg)] ${side === "long" ? "enabled:bg-green enabled:hover:bg-green/85" : "enabled:bg-red enabled:hover:bg-red/85"} enabled:text-body`} disabled={!ready || !sidesOk || busy}>
           {busy ? "Sending…" : `${side === "long" ? "Buy" : "Sell"} ${label} ${f.entry.trim() ? "limit" : "market"} + stop + TP`}
         </Button>

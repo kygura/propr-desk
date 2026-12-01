@@ -92,7 +92,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed }: Ct
       run: async () => {
         const why = (e: unknown) => String((e as Error)?.message ?? e).slice(0, 120);
         const levels = await leverages().then(
-          (r) => r.map((l) => (leverageOk(l) ? `LEV ${l.asset} ${l.leverage}x ${l.marginMode} max=${l.max}` : `LEV ${l.asset} unavailable: ${l.error}`)),
+          (r) => r.map((l) => (leverageOk(l) ? `LEV ${l.asset} ${l.leverage}x ${l.marginMode} max=${l.max}${l.proprLimit == null ? "" : ` propr_limit=${l.proprLimit}x (advisory only: the account really runs ${l.leverage}x)`}` : `LEV ${l.asset} unavailable: ${l.error}`)),
           (e) => ASSETS.map((a) => `LEV ${a} unavailable: ${why(e)}`),
         );
         return [fmt(takeSeed() ?? (await client.state())), ...levels].join("\n");

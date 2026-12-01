@@ -2,10 +2,10 @@
 
 /** Tunables the desk controls; the UI, the validation and the agent all read these numbers. */
 export const CONFIG_BOUNDS = {
-  tickSeconds: { min: 300, max: 7200, def: 1800 }, // 1800 = the default for aggressiveness "high"
+  tickSeconds: { min: 60, max: 86400, def: 1800 },
   movePct: { min: 0.05, max: 5, def: 0.35 },
   nearPct: { min: 0.02, max: 2, def: 0.15 },
-  minGapSeconds: { min: 60, max: 3600, def: 180 },
+  minGapSeconds: { min: 30, max: 3600, def: 180 },
   pollSeconds: { min: 10, max: 300, def: 30 },
   newsEveryMinutes: { min: 10, max: 720, def: 60 }, // a news search is required at least this often
   staleSetupHours: { min: 1, max: 72, def: 12 }, // an unfilled entry older than this is re-evaluated
@@ -18,6 +18,12 @@ export const MAX_LEVERAGE = 40;
 export const LIQ_BUFFER = 0.5;
 /** A stop must sit within this share of the entry-to-liquidation distance, leaving room for slippage and a fill away from the mid. */
 export const STOP_LIQ_SHARE = 0.8;
+/** Propr's advisory max leverage for an asset out of GET /leverage-limits/effective: its override, else the index default. Null when the shape is not what we expect. */
+export function parseProprLimit(json: unknown, asset: string): number | null {
+  const j = json as { defaults?: Record<string, unknown>; overrides?: Record<string, unknown> } | null;
+  const v = j?.overrides?.[asset] ?? j?.defaults?.index;
+  return typeof v === "number" && v > 0 ? v : null;
+}
 /** Whole numbers from 1 to MAX_LEVERAGE. */
 export function leverageError(leverage: number): string | null {
   return Number.isInteger(leverage) && leverage >= 1 && leverage <= MAX_LEVERAGE ? null : `leverage must be a whole number from 1 to ${MAX_LEVERAGE}`;
@@ -27,9 +33,8 @@ export function liquidationPrice(side: "long" | "short", entry: number, leverage
   const d = (entry / leverage) * (1 - LIQ_BUFFER);
   return side === "long" ? entry - d : entry + d;
 }
-/** How hard the agent hunts for trades; it also sets the default scheduled tick interval (seconds). */
+/** How hard the agent hunts for trades (the prompt's bar only; it does not touch scheduling). */
 export const AGGRESSIVENESS = ["low", "normal", "high"] as const;
-export const TICK_DEFAULT = { low: 7200, normal: 3600, high: 1800 } as const;
 export const MAX_HEARTBEAT_BYTES = 128 * 1024;
 export const MAX_TICKS = 50;
 export const STALE_MS = 5 * 60_000;
