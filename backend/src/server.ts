@@ -1,4 +1,4 @@
-import { app, misconfigured } from "./app";
+import { app, misconfigured } from "./app.js";
 
 if (misconfigured()) {
   console.error("Refusing to start: APP_PASSWORD must be >= 24 chars and SESSION_SECRET >= 32 chars");

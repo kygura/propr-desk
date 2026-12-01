@@ -4,9 +4,9 @@ import { deleteCookie, getSignedCookie, setSignedCookie } from "hono/cookie";
 import { csrf } from "hono/csrf";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
-import { queueNotify, type OrderEvent } from "./notify";
-import * as propr from "./propr";
-import { DECIMALS } from "./propr";
+import { queueNotify, type OrderEvent } from "./notify.js";
+import * as propr from "./propr.js";
+import { DECIMALS } from "./propr.js";
 
 const COOKIE = "session"; // sent as __Host-session (Secure, Path=/, no Domain)
 const SESSION_MS = 24 * 3600 * 1000;

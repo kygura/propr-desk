@@ -1,4 +1,4 @@
-import { deriveUlid, ulid } from "./ulid";
+import { deriveUlid, ulid } from "./ulid.js";
 
 const BASE = "https://api.propr.xyz/v1";
 export type Asset = "xyz:SP500" | "xyz:XYZ100";
