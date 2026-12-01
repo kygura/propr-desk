@@ -32,7 +32,8 @@ test("health: never / stale / live / degraded", () => {
   expect(health(view({ lastTick: ok }), NOW).state).toBe("live");
   expect(health(view(), NOW).state).toBe("live"); // just started, no tick yet
   expect(health(view({ lastTick: { ...ok, stopReason: "error: Error: boom" } }), NOW)).toMatchObject({ state: "degraded", why: expect.stringContaining("boom") });
-  const old = { ...ok, at: "2026-12-02T06:00:00Z" }; // 6h > 3 x 1800s
+  const old = { ...ok, at: "2026-12-02T04:00:00Z" }; // 8h > 3 x the quiet tick (7200s = 6h)
+  expect(health(view({ lastTick: { ...ok, at: "2026-12-02T07:00:00Z" } }), NOW).state).toBe("live"); // 5h of quiet is normal
   expect(health(view({ lastTick: old }), NOW).state).toBe("degraded");
   expect(health(view({ lastTick: old, paused: true }), NOW).state).toBe("live"); // paused is not degraded
 });

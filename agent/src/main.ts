@@ -1,12 +1,12 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { betaZodTool } from "@anthropic-ai/sdk/helpers/beta/zod";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
-import { stateIssues, writeAtomic } from "./atomic.js";
+import { noteIssue, resolveIssue, stateIssues, writeAtomic } from "./atomic.js";
 import { join } from "node:path";
 import { clientFromEnv, type DeskClient, type Heartbeat, type Order, type Position } from "../../client/src/index.js";
 import { TEXT_MAX } from "../../backend/src/limits.js";
 import { callCost, createLedger, PRICES, type LedgerHandle, type PricedModel, type Usage } from "./budget.js";
-import { atr1h, INTERVALS, fetchCandles, isBigMove, newsDue, staleLine, staleSetups, summarizeAsset } from "./context.js";
+import { atr1h, createAtrBook, INTERVALS, fetchCandles, isBigMove, newsDue, staleLine, staleSetups, summarizeAsset } from "./context.js";
 import { BEAT_MS, createControl, type Control } from "./control.js";
 import { settingsText, systemPrompt } from "./prompt.js";
 import { runTier } from "./run.js";
@@ -16,15 +16,16 @@ import { eventLine, parseEvents } from "./events.js";
 import { detectStopouts, snapshotSeen } from "./entries.js";
 import { decide } from "./decide.js";
 import { nextSessions } from "./sessions.js";
-import { anyActive, regimeLine, regimes } from "./regime.js";
+import { anyActive, quietAssets, regimeLine, regimes } from "./regime.js";
 import { levelsInReach, thesisLevels } from "./levels.js";
-import { TUNE_KEYS, TUNES_PER_DAY, type TuneCfg } from "./tune.js";
+import { applyTune, TUNE_KEYS, TUNES_PER_DAY, type TuneCfg } from "./tune.js";
+import { createUpkeep } from "./upkeep.js";
 import { buildSnapshot, parseScreen, triggers } from "./screen.js";
 import { capReached, createSoftGate } from "./soft.js";
 import { createBreakevenStore, runBreakevens, type BreakevenStore } from "./breakeven.js";
 import { ASSET_IDS, labelOf, type AssetId } from "../../backend/src/assets.js";
 import { journalTo, makeTools, type EntryRules } from "./tools.js";
-import { classifyWake, fetchDesk, fetchMids, levelsOf, wakeReason, type Level, type Snap } from "./wake.js";
+import { classifyWake, fetchDesk, fetchMids, levelsOf, unarm, wakeReason, type Level, type Snap } from "./wake.js";
 
 // THESIS.md and journal.md live here: set AGENT_STATE_DIR to a persistent volume on hosts with an ephemeral disk.
 const STATE_DIR = process.env.AGENT_STATE_DIR ?? new URL("..", import.meta.url).pathname;
@@ -88,19 +89,18 @@ type Pay = (model: PricedModel, usage: Usage, kind?: string) => number;
 let lastMode: string = "ok";
 
 const armed = new Set<string>(); // levels already announced by an approach wake (re-armed when price moves away)
-const atrCache: Record<string, number | null> = {};
-/** 1h ATR14 per asset (candles cached 15 min); a failed refresh keeps the last value. */
-async function atrs(): Promise<Record<string, number | null>> {
-  await Promise.all(ASSET_IDS.map(async (a) => { atrCache[a] = (await atr1h(a)) ?? atrCache[a] ?? null; }));
-  return atrCache;
-}
+/** 1h ATR14 per asset (candles cached 15 min). A failure shows as degraded in the heartbeat and backs the asset off for 5 min; a value older than 2h is dropped. */
+const atrIssue = (a: string) => `candles unavailable for ${labelOf(a)}: ATR wakes fall back to percent rules`;
+const atrBook = createAtrBook((a) => atr1h(a), { onFail: (a) => noteIssue(atrIssue(a)), onOk: (a) => resolveIssue(atrIssue(a)) });
+const atrs = () => atrBook(ASSET_IDS);
 const regimeNow = () => regimes(Date.now(), ledger.state.events);
 /** The thesis table's levels, from THESIS.md (seeded from the playbook). */
-const thesisLevelsNow = (): Level[] => { try { return thesisLevels(loadThesis(readFileSync(PLAYBOOK, "utf8"))); } catch { return []; } };
+const thesisLevelsNow = (mids: Record<string, number>): Level[] => { try { return thesisLevels(loadThesis(readFileSync(PLAYBOOK, "utf8")), mids); } catch { return []; } };
 
 const gate = createSoftGate();
 const escalationTimes: number[] = []; // when the LLM was last woken, for the hourly cap
 let breakevens!: BreakevenStore; // set in main()
+let upkeep!: ReturnType<typeof createUpkeep>; // set in main()
 
 /** The entry rules, read live from the desk config and the ledger. */
 const entryRules = (): EntryRules => ({
@@ -123,7 +123,7 @@ const tuneCtx = (desk: DeskClient) => ({
   used: () => ledger.state.tunesToday,
   reserve: () => ledger.reserveTune(TUNES_PER_DAY),
   release: () => ledger.releaseTune(),
-  apply: async (patch: Partial<TuneCfg>) => { await desk.agentConfig(patch); await ctl.beat(undefined, true); }, // the heartbeat reply brings the saved config back
+  apply: async (patch: Partial<TuneCfg>) => { await applyTune(desk, patch); await ctl.beat(undefined, true); }, // the heartbeat reply brings the saved config back
 });
 
 export interface TickResult {
@@ -143,7 +143,7 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
   if (wake === "manual" && ledger.corrupt) { ledger.recover(); journal("spend file was unreadable: the user's tick restarted the budget at $0"); }
   const mode = ledger.mode(cfg.dailyBudgetUsd);
   if (mode !== lastMode) { lastMode = mode; journal(`BUDGET ${mode}: ${ledger.info(cfg.dailyBudgetUsd).spentUsd} of ${cfg.dailyBudgetUsd} USD spent today (UTC)`); }
-  if (mode === "exhausted") return { beat: null, handled: false }; // exchange-side stops protect positions until midnight UTC
+  if (mode === "exhausted") { unarm(wake, armed); return { beat: null, handled: false }; } // exchange-side stops protect positions until midnight UTC
 
   let spent = 0;
   const pay: Pay = (model, u, kind) => {
@@ -160,8 +160,8 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
     Promise.all(ASSET_IDS.map(async (a) => summarizeAsset(a, Object.fromEntries(await Promise.all(INTERVALS.map(
       (iv) => fetchCandles(a, iv, CANDLE_HOURS[iv]).then((rows) => [iv, rows] as const, () => [iv, []] as const)))))))
   ]);
-  const stale = staleSetups(state.orders, state.mids, state.positions, nowMs, cfg, flaggedStale).map((s) => ({ orderId: s.orderId, asset: s.asset, text: staleLine(s) }));
-  const reg = regimeNow(), quiet = new Set(ASSET_IDS.filter((a) => reg[a] === "quiet"));
+  const reg = regimeNow(), quiet = quietAssets(reg, [...state.positions, ...state.orders]); // an asset with a position or order is never quiet for triggers
+  const stale = staleSetups(state.orders, state.mids, state.positions, nowMs, { ...cfg, tickSeconds: anyActive(reg) ? cfg.activeTickSeconds : cfg.quietTickSeconds }, flaggedStale, quiet).map((s) => ({ orderId: s.orderId, asset: s.asset, text: staleLine(s) }));
   if (mode === "ok") await refreshNews(anthropic, wake, nowMs, pay);
 
   const last = ledger.state.lastEscalationAt;
@@ -173,7 +173,7 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
   const be = Object.values(breakevens.all()).map((p) => `breakeven armed: ${p.asset} ${p.side} at ${p.at} (stop to entry when crossed)`);
   // plan wakes (T-90 of a session or event) also get the levels within reach of price this session
   const planWake = classifyWake(wake).some((w) => (w.kind === "session" || w.kind === "event") && /T-\d/.test(w.text));
-  const reach = planWake ? levelsInReach([...levelsOf(state.orders), ...thesisLevelsNow()], state.mids, await atrs(), labelOf) : null;
+  const reach = planWake ? levelsInReach([...levelsOf(state.orders), ...thesisLevelsNow(state.mids)], state.mids, await atrs(), labelOf) : null;
   const snapshotText = buildSnapshot({
     now: nowMs, wake, state, candles, stale: stale.map((s) => s.text), thesis: loadThesis(playbook), lastDecision: tail(1), news: ledger.state.news ? withoutEvents(ledger.state.news.text) : null, upcoming: [...ledger.upcoming(3).map((e) => `event: ${eventLine(e, nowMs)}`), ...nextSessions(nowMs, 2).map((s) => `session: ${s.at} ${s.name} (${s.markets})`)],
     sinceEscalationMin: last === null ? null : Math.floor((nowMs - last) / 60_000), aggressiveness: cfg.aggressiveness, watch: soft.waiting, breakevens: be, reach,
@@ -181,6 +181,7 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
 
   const d = decide({ triggers: trig, mode, escalationTimes, now: nowMs, maxPerHour: cfg.maxEscalationsPerHour, gate: soft });
   let { tier, why } = d;
+  if (d.dropped || mode !== "ok") unarm(wake, armed); // an approach that reached no model is announced again
   if (d.dropped) console.log(`${new Date(nowMs).toISOString()} wake="${wake}" hourly cap (${cfg.maxEscalationsPerHour}) reached: not escalating (${why})`);
   if (!tier && d.needsScreen) {
     const v = await screen(anthropic, snapshotText, pay);
@@ -194,7 +195,7 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
   const left = END.getTime() - nowMs;
   const header = `Competition ends in ${Math.floor(left / 86_400_000)}d ${Math.floor((left % 86_400_000) / 3_600_000)}h. Escalated because: ${why}\n\n${settingsText(cfg)}\n\n${snapshotText}\n\n` +
     `Full thesis (THESIS.md, may be stale):\n${loadThesis(playbook)}\n\nRecent journal:\n${tail(15)}\n`;
-  const baseTools = (seed?: typeof state) => makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS, seed, target: () => ctl.cfg.targetLeverage, breakeven: breakevens, rules: entryRules(), tune: tuneCtx(desk) })
+  const baseTools = (seed?: typeof state) => makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS, seed, target: () => ctl.cfg.targetLeverage, breakeven: breakevens, rules: entryRules(), tune: ONCE ? undefined : tuneCtx(desk) })
     .map((t) => betaZodTool({ name: t.name, description: t.description, inputSchema: t.inputSchema, run: t.run }));
   const run = await runTier(anthropic, {
     tier, cfg, system: systemPrompt(playbook), header, pay, journal, state,
@@ -267,14 +268,15 @@ async function waitForWake(desk: DeskClient, last: Snap): Promise<Wake> {
       if (at - stateAt >= STATE_MS) {
         ({ positions, levels, full, orders } = await fetchDesk(desk));
         stateAt = at;
-        thesis = thesisLevelsNow();
+        thesis = thesisLevelsNow(mids);
         for (const asset of detectStopouts(ledger.state.seen, full, mids)) ledger.recordStopout(asset); // a position that ended at its stop: no quick re-entry
         ledger.setSeen(snapshotSeen(full, orders, mids));
       }
       await breakevenPass(desk, { positions: full, orders }, mids); // code, not LLM: a crossed breakeven moves the stop to the entry
+      try { await upkeep({ positions: full, orders }); } catch (e) { console.error("upkeep pass failed:", (e as Error).message); } // code, not LLM: stops and entries inside the liquidation buffer
       const { activeTickSeconds, quietTickSeconds, movePct, moveAtr, approachAtr, nearPct, minGapSeconds: minGapSec } = ctl.cfg;
       const reg = regimeNow(), atr = await atrs();
-      const quiet = new Set(ASSET_IDS.filter((a) => reg[a] === "quiet"));
+      const quiet = quietAssets(reg, [...full, ...orders]);
       const tickSec = anyActive(reg) ? activeTickSeconds : quietTickSeconds; // scheduled backstop: often while a market is active, rarely when all are quiet
       const reason = wakeReason({ tickSec, movePct, moveAtr, approachAtr, nearPct, minGapSec }, last, { at, mids, positions }, [...levels, ...thesis], { atr, quiet, armed });
       if (reason) return { wake: reason, keys: [] };
@@ -301,6 +303,8 @@ async function main() {
   ledger = createLedger(join(STATE_DIR, "spend.json"));
   breakevens = createBreakevenStore(join(STATE_DIR, "breakeven.json"));
   ctl = createControl(desk, ENV_DRY, { stateFile: CONFIG_FILE, offline: ONCE, journal, budget: () => ledger.info(ctl.cfg.dailyBudgetUsd), recentEntries: () => ledger.state.entryLog.slice(-5), sessions: () => nextSessions(Date.now(), 4), regime: () => regimeLine(regimeNow()), events: () => ledger.upcoming(5).map((e) => ({ at: new Date(e.t).toISOString().slice(0, 16) + "Z", name: e.name.slice(0, 100), markets: e.markets.slice(0, 100) })) });
+  const moveStop = makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS }).find((t) => t.name === "move_stop")!;
+  upkeep = createUpkeep({ client: desk, moveStop: (a) => moveStop.run(a), dry: ctl.dry, paused: () => ctl.paused, journal, fail: noteIssue, breakeven: breakevens });
   console.log(`config source: ${await ctl.start()}`); // desk down: saved config, else paused
   setInterval(() => void ctl.beat(), BEAT_MS / 3).unref(); // throttled to BEAT_MS; keeps the card live through long ticks
   let next: Wake | null = { wake: "startup", keys: [] };

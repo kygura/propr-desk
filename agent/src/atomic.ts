@@ -18,6 +18,7 @@ export function writeAtomic(file: string, data: string): void {
 const issues = new Set<string>();
 export const stateIssues = () => (issues.size ? [...issues].join("; ").slice(0, 200) : undefined);
 export const noteIssue = (s: string) => void issues.add(s);
+export const resolveIssue = (s: string) => void issues.delete(s);
 export const clearIssues = () => issues.clear();
 
 export interface ReadResult<T> { value: T | null; corrupt: boolean }

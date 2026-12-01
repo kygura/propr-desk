@@ -155,3 +155,11 @@ test("a quiet market drops its soft triggers (move, stop, level, stale) but not 
 test("plan wakes carry the levels-in-reach line", () => {
   expect(buildSnapshot({ now: NOW, wake: "session T-90: US", state: state(), candles: [], stale: [], thesis: "t", lastDecision: "", news: null, sinceEscalationMin: 5, aggressiveness: "high", reach: "levels in reach this session: SP500 7025 thesis 0.4ATR above" })).toContain("levels in reach this session: SP500 7025");
 });
+
+import { exemptFromCap } from "./soft";
+test("an approach to a level with an order or stop is exempt from the hourly cap; a thesis level (manager) is not", () => {
+  const t = (w: string) => triggers({ ...base, wake: w });
+  expect(exemptFromCap(t("SP500 7421 approaching order level 7425 (0.4 ATR)"))).toBe(true);
+  expect(exemptFromCap(t("SP500 7421 approaching stop level 7425 (0.4 ATR)"))).toBe(true);
+  expect(exemptFromCap(t("SP500 7421 approaching thesis level 7425 (0.4 ATR)"))).toBe(false);
+});

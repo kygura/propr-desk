@@ -36,3 +36,15 @@ export function planTune(input: unknown, cfg: TuneCfg, o: { usedToday: number; a
   if (!keys.length) throw new Error("no change: give at least one setting with a new value");
   return { patch, line: `${keys.map((k) => `${k} ${cfg[k]} -> ${patch[k]}`).join(", ")} (${reason})` };
 }
+
+/**
+ * Save a tune through the desk's config endpoint. If the call errors or times out, read the config back: a patch that did land counts as done (its slot stays used).
+ */
+export async function applyTune(desk: { agentConfig: (p: Partial<TuneCfg>) => Promise<unknown>; agent: () => Promise<{ config: object }> }, patch: Partial<TuneCfg>): Promise<void> {
+  try {
+    await desk.agentConfig(patch);
+  } catch (e) {
+    const landed = await desk.agent().then((v) => Object.entries(patch).every(([k, x]) => (v.config as Record<string, unknown>)[k] === x), () => false);
+    if (!landed) throw e;
+  }
+}

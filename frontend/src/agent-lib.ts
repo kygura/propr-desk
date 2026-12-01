@@ -16,7 +16,7 @@ export function todayCost(ticks: AgentTick[], now = Date.now()): { usd: number; 
 }
 
 export type Health = { state: "never" | "stale" | "degraded" | "live"; why: string };
-/** Is the agent beating, and is it ticking? Degraded = beating, but the last tick errored or none finished for 3x the tick interval (paused is not degraded). */
+/** Is the agent beating, and is it ticking? Degraded = beating, but the last tick errored or none finished for 3x the longest tick interval (paused is not degraded). */
 export function health(v: AgentView, now = Date.now()): Health {
   const { status, config, stale } = v;
   if (!status) return { state: "never", why: "never reported" };
@@ -25,7 +25,7 @@ export function health(v: AgentView, now = Date.now()): Health {
   const last = status.lastTick;
   if (!config.paused && last) {
     if (last.stopReason?.startsWith("error")) return { state: "degraded", why: `last tick failed: ${last.stopReason}` };
-    if (now - Date.parse(last.at) > 3 * config.tickSeconds * 1000) return { state: "degraded", why: `no tick finished for ${ago(last.at, now)}` };
+    if (now - Date.parse(last.at) > 3 * Math.max(config.activeTickSeconds, config.quietTickSeconds) * 1000) return { state: "degraded", why: `no tick finished for ${ago(last.at, now)}` };
   }
   return { state: "live", why: "" };
 }

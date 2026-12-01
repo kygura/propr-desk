@@ -5,9 +5,9 @@ const ALIAS = new Map<string, AssetId>(ASSET_LIST.flatMap((a) => [[a.id.slice(4)
 
 /**
  * The prices of the thesis Levels table: a markdown table whose header names markets (SP500, XYZ100 / NASDAQ, GOLD, CL / WTI, BRENTOIL / BRENT) in its columns;
- * every number in a cell under such a column is a level ("7398-7437" gives both edges, "27,350" has its thousands comma). Cells and tables that do not parse are skipped.
+ * every number in a cell under such a column and within ±25% of that asset's current mid (no mid: skipped) is a level ("7398-7437" gives both edges, "27,350" has its thousands comma). Cells and tables that do not parse are skipped.
  */
-export function thesisLevels(text: string): Level[] {
+export function thesisLevels(text: string, mids: Mids): Level[] {
   const out = new Map<string, Level>();
   let cols: (AssetId | undefined)[] | null = null;
   for (const line of text.split("\n")) {
@@ -20,9 +20,10 @@ export function thesisLevels(text: string): Level[] {
     cells.forEach((c, i) => {
       const asset = cols![i];
       if (!asset) return;
-      for (const m of c.replace(/\d+(?:\.\d+)?%/g, "").matchAll(/\d[\d,]*(?:\.\d+)?/g)) {
+      for (const m of c.replace(/\d+(?:\.\d+)?%/g, "").matchAll(/\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?/g)) {
         const px = Number(m[0].replace(/,/g, ""));
-        if (px >= 10) out.set(`${asset}|${px}`, { asset, px, kind: "thesis" });
+        const mid = mids[asset];
+        if (mid && Math.abs(px - mid) <= 0.25 * mid) out.set(`${asset}|${px}`, { asset, px, kind: "thesis" });
       }
     });
   }

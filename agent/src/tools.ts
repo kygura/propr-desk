@@ -8,15 +8,16 @@ import { factorsLine, FACTORS, marginQty, scoreEntry, scoreTag, sizeFraction, ty
 import { breakevenError, currentStop, planFromOrder, planFromPosition, type BreakevenStore } from "./breakeven.js";
 import { BLACKOUT_AFTER_MIN, BLACKOUT_BEFORE_MIN, eventForAsset, type EventRec } from "./events.js";
 import { candleLines, fetchCandles } from "./context.js";
+import { MAX_ENTRY_NOTIONAL, MAX_MARGIN_FRAC } from "./constants.js";
 import type { Regime } from "./regime.js";
+export { MAX_ENTRY_NOTIONAL, MAX_MARGIN_FRAC };
+import { liqLines } from "./upkeep.js";
 import { planTune, tuneSchema, TUNE_KEYS, TUNES_PER_DAY, type TuneCfg } from "./tune.js";
 import { MAX_LEVERAGE } from "../../backend/src/limits.js";
 import { bracketError, capError, exposureUsd, leverageError, leverageGuardError, qtyError, triggerError, type EntryRecord } from "../../backend/src/schema.js";
 import { leverageOk, type DeskClient, type LeverageEntry, type MutationResult, type State } from "../../client/src/index.js";
 
-export const MAX_MARGIN_FRAC = 0.8; // total initial margin incl. the new order must stay under this share of balance
 const SEED_MS = 30_000;
-export const MAX_ENTRY_NOTIONAL = 600_000; // per new entry
 
 /** What the entry rules need from the outside: the live settings, candles, the event blackout and the day's entry / stop-out record. Unset = the rules are not applied (tests). */
 export interface EntryRules {
@@ -162,11 +163,13 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, targ
       inputSchema: z.object({}),
       run: async () => {
         const why = (e: unknown) => String((e as Error)?.message ?? e).slice(0, 120);
+        const got: { r?: LeverageEntry[] } = {};
         const levels = await leverages().then(
-          (r) => r.map((l) => (leverageOk(l) ? `LEV ${l.asset} ${l.leverage}x ${l.marginMode} max=${l.max}${l.proprLimit == null ? "" : ` propr_limit=${l.proprLimit}x (advisory only: the account really runs ${l.leverage}x)`}` : `LEV ${l.asset} unavailable: ${l.error}`)),
+          (r) => (got.r = r).map((l) => (leverageOk(l) ? `LEV ${l.asset} ${l.leverage}x ${l.marginMode} max=${l.max}${l.proprLimit == null ? "" : ` propr_limit=${l.proprLimit}x (advisory only: the account really runs ${l.leverage}x)`}` : `LEV ${l.asset} unavailable: ${l.error}`)),
           (e) => ASSET_IDS.map((a) => `LEV ${a} unavailable: ${why(e)}`),
         );
-        return [fmt(takeSeed() ?? (await client.state())), ...levels].join("\n");
+        const st = takeSeed() ?? (await client.state());
+        return [fmt(st), ...levels, ...(got.r ? liqLines(st, got.r) : [])].join("\n");
       },
     },
     {

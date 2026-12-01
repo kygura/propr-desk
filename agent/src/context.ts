@@ -52,7 +52,28 @@ export function summarizeAsset(asset: string, byInterval: Record<string, Candle[
 
 /** The 1h ATR14 of an asset, from candles cached for 15 minutes (Hyperliquid candles are free). Null without enough candles or when the API is down. */
 export async function atr1h(asset: string, now = Date.now()): Promise<number | null> {
-  try { return atr(closedOnly(await fetchCandles(asset, "1h", 48, { cacheMs: 15 * 60_000, timeoutMs: 5_000 }), "1h", now)); } catch { return null; }
+  return atr(closedOnly(await fetchCandles(asset, "1h", 48, { cacheMs: 15 * 60_000, timeoutMs: 5_000 }), "1h", now)); // throws when the API is down
+}
+
+export const ATR_RETRY_MS = 5 * 60_000; // an asset whose candles failed is not asked again for this long
+export const ATR_MAX_AGE_MS = 2 * 3_600_000; // and a value older than this is dropped, so a stale ATR never gates a wake
+
+/** The 1h ATR per asset, refreshed through `load`. A failure keeps the last value (for ATR_MAX_AGE_MS), reports through `onFail` and backs that asset off for ATR_RETRY_MS. */
+export function createAtrBook(load: (asset: string) => Promise<number | null>, hooks: { onFail: (asset: string, e: Error) => void; onOk: (asset: string) => void }, now: () => number = Date.now) {
+  const value: Record<string, number | null> = {}, okAt: Record<string, number> = {}, retryAt: Record<string, number> = {};
+  return async function refresh(assets: readonly string[]): Promise<Record<string, number | null>> {
+    await Promise.all(assets.map(async (a) => {
+      if (now() >= (retryAt[a] ?? 0)) {
+        try {
+          const v = await load(a);
+          if (v !== null) { value[a] = v; okAt[a] = now(); }
+          hooks.onOk(a);
+        } catch (e) { retryAt[a] = now() + ATR_RETRY_MS; hooks.onFail(a, e as Error); }
+      }
+      if (okAt[a] === undefined || now() - okAt[a]! > ATR_MAX_AGE_MS) value[a] = null;
+    }));
+    return value;
+  };
 }
 
 export const BIG_MOVE_PCT = 0.8;
@@ -86,10 +107,13 @@ export function staleSetups(
   now: number,
   cfg: { staleSetupHours: number; maxEntryDistancePct: number; tickSeconds: number },
   flagged: Map<string, number> = new Map(),
+  /** Assets whose soft triggers are not escalated: an order there is not flagged (it would be marked seen without anyone looking). */
+  skip: ReadonlySet<string> = new Set(),
 ): StaleSetup[] {
   for (const id of flagged.keys()) if (!orders.some((o) => o.orderId === id)) flagged.delete(id);
   return orders.flatMap((o) => {
     const price = Number(o.price), mid = mids[o.asset];
+    if (skip.has(o.asset)) return [];
     if (o.type !== "limit" || o.reduceOnly === true || !(price > 0) || !mid || o.status === "partially_filled") return [];
     if (positions.some((p) => p.asset === o.asset && p.positionSide === (o.side === "buy" ? "long" : "short"))) return [];
     const born = Date.parse(o.createdAt ?? "");

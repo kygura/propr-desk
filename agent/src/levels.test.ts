@@ -1,10 +1,11 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { labelOf } from "../../backend/src/assets";
+const MIDS = { "xyz:SP500": 7400, "xyz:XYZ100": 27000, "xyz:GOLD": 4000 };
 import { levelsInReach, reachAtr, thesisLevels } from "./levels";
 
 test("the PLAYBOOK Levels table maps its columns to assets, ranges give both edges", () => {
-  const lv = thesisLevels(readFileSync(new URL("../../PLAYBOOK.md", import.meta.url), "utf8"));
+  const lv = thesisLevels(readFileSync(new URL("../../PLAYBOOK.md", import.meta.url), "utf8"), MIDS);
   const sp = lv.filter((l) => l.asset === "xyz:SP500").map((l) => l.px), nq = lv.filter((l) => l.asset === "xyz:XYZ100").map((l) => l.px);
   expect(sp).toEqual(expect.arrayContaining([7650, 7487, 7398, 7437, 7359, 7269, 6888]));
   expect(nq).toEqual(expect.arrayContaining([28586, 27350, 27530, 24926]));
@@ -14,8 +15,12 @@ test("the PLAYBOOK Levels table maps its columns to assets, ranges give both edg
 
 test("thousands commas, other header names, and unparseable cells are handled", () => {
   const t = "## Levels\n| | NASDAQ | GOLD | Notes |\n|-|-|-|-|\n| shelf | 27,350-27,530 | tbd | 9999 |\n| x | n/a | ~4,010 (approx) | |\n\n| 1 | 2 |\n";
-  expect(thesisLevels(t).map((l) => `${labelOf(l.asset)} ${l.px}`)).toEqual(["NASDAQ 27350", "NASDAQ 27530", "GOLD 4010"]);
-  expect(thesisLevels("no table here")).toEqual([]);
+  expect(thesisLevels(t, MIDS).map((l) => `${labelOf(l.asset)} ${l.px}`)).toEqual(["NASDAQ 27350", "NASDAQ 27530", "GOLD 4010"]);
+  expect(thesisLevels("no table here", MIDS)).toEqual([]);
+  // only numbers within 25% of the asset's mid, and none without a mid; comma-separated lists split
+  const far = "| | SP500 |\n|-|-|\n| a | 7,398, 7437 |\n| b | 120 |\n| c | 2000 |\n";
+  expect(thesisLevels(far, MIDS).map((l) => l.px)).toEqual([7398, 7437]);
+  expect(thesisLevels(far, {})).toEqual([]);
 });
 
 test("levels in reach: within 2 x sqrt(2h) ATRs, nearest first, with the order flag", () => {

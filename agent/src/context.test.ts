@@ -94,3 +94,35 @@ test("hysteresis: a flagged order comes back only after staleSetupHours/2, and t
   staleSetups([], mids, [], NOW + 7 * H, cfg, flagged);
   expect(flagged.size).toBe(0);
 });
+
+import { ATR_MAX_AGE_MS, ATR_RETRY_MS, createAtrBook } from "./context";
+
+test("ATR book: a failure is reported and backs the asset off 5 min, a value older than 2h is dropped, a recovery clears the report", async () => {
+  let t = 0, fail = false, calls = 0;
+  const log: string[] = [];
+  const book = createAtrBook(async () => { calls++; if (fail) throw new Error("down"); return 10; }, { onFail: (a, e) => log.push(`fail ${a} ${e.message}`), onOk: (a) => log.push(`ok ${a}`) }, () => t);
+  expect(await book(["a"])).toEqual({ a: 10 });
+  fail = true; t = 1000;
+  expect(await book(["a"])).toEqual({ a: 10 }); // keeps the last value
+  expect(log.at(-1)).toBe("fail a down");
+  const n = calls;
+  t += ATR_RETRY_MS - 1;
+  await book(["a"]);
+  expect(calls).toBe(n); // backing off
+  t = 1000 + ATR_RETRY_MS;
+  await book(["a"]);
+  expect(calls).toBe(n + 1);
+  t = ATR_MAX_AGE_MS + 1; // 2h since the last good value
+  expect(await book(["a"])).toEqual({ a: null });
+  fail = false; t += ATR_RETRY_MS;
+  expect(await book(["a"])).toEqual({ a: 10 });
+  expect(log.at(-1)).toBe("ok a");
+});
+
+test("staleSetups does not flag an order of a skipped (quiet) asset", () => {
+  const flagged = new Map<string, number>();
+  const o = [entry({ createdAt: new Date(NOW - 12 * H).toISOString() })];
+  expect(staleSetups(o, mids, [], NOW, cfg, flagged, new Set(["xyz:SP500"]))).toEqual([]);
+  expect(flagged.size).toBe(0);
+  expect(staleSetups(o, mids, [], NOW, cfg, flagged)).toHaveLength(1);
+});

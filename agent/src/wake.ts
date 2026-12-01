@@ -1,4 +1,4 @@
-import { ASSET_IDS, labelOf } from "../../backend/src/assets.js";
+import { ASSET_IDS, idOf, labelOf } from "../../backend/src/assets.js";
 import type { DeskClient, State } from "../../client/src/index.js";
 
 export type Mids = Record<string, number>;
@@ -25,7 +25,7 @@ export function approaching(levels: Level[], last: Mids, cur: Mids, ctx: WakeCtx
   const out: string[] = [];
   for (const { asset, px, kind = "order" } of levels) {
     const [from, to, a] = [last[asset], cur[asset], ctx.atr[asset]];
-    if (!to || !a) continue;
+    if (!to || !a || ctx.quiet.has(asset)) continue; // a quiet market is never announced (nor armed): nobody would act on it
     const key = `${asset}|${kind}|${px}`, d = Math.abs(to - px);
     if (d > REARM_ATR * a) ctx.armed.delete(key);
     else if (!ctx.armed.has(key) && d <= approachAtr * a && from && d < Math.abs(from - px)) {
@@ -34,6 +34,14 @@ export function approaching(levels: Level[], last: Mids, cur: Mids, ctx: WakeCtx
     }
   }
   return out;
+}
+
+/** Forget the approaches in this wake (it was not delivered to a model: budget or hourly cap), so the next poll announces them again. */
+export function unarm(wake: string, armed: Set<string>): void {
+  for (const w of classifyWake(wake)) {
+    const px = w.kind === "approach" ? w.text.match(/ level (\S+) \(/)?.[1] : undefined;
+    if (px) armed.delete(`${idOf(w.label!)}|${w.level}|${Number(px)}`);
+  }
 }
 
 /** Pure but for `ctx.armed`: why should we run a tick now? null = keep sleeping. `levels` are working-order prices / triggers, position stops and thesis levels; without `ctx` only the percent rules apply. */

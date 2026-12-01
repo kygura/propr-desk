@@ -14,7 +14,7 @@ export interface SessionWindow {
   /** Minutes before the window to wake and plan (null = no pre-window wake), and minutes after it to wake and react. */
   pre: number | null;
   post: number | null;
-  /** Minutes after the window the markets stay active (regime.ts); defaults to `post`. The active period starts `pre` minutes before it. */
+  /** Minutes after the window the markets stay active (regime.ts); at least `post` + 15 (regime.ts). The active period starts `pre` minutes before it. */
   active?: number;
 }
 

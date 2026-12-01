@@ -80,3 +80,15 @@ describe("tune_wakes tool", () => {
     expect(MANAGER_TOOLS.has("tune_wakes")).toBe(true);
   });
 });
+
+import { applyTune } from "./tune";
+describe("applyTune", () => {
+  const cfgNow = (v: object) => ({ config: v });
+  test("a failed PUT whose patch is already on the desk counts as saved; one that is not is an error", async () => {
+    const boom = async () => { throw new Error("timeout"); };
+    await applyTune({ agentConfig: boom, agent: async () => cfgNow({ moveAtr: 1.5 }) }, { moveAtr: 1.5 }); // landed
+    await expect(applyTune({ agentConfig: boom, agent: async () => cfgNow({ moveAtr: 1 }) }, { moveAtr: 1.5 })).rejects.toThrow("timeout");
+    await expect(applyTune({ agentConfig: boom, agent: boom as any }, { moveAtr: 1.5 })).rejects.toThrow("timeout"); // cannot tell: not saved
+    await applyTune({ agentConfig: async () => ({}), agent: boom as any }, { moveAtr: 1.5 }); // a good PUT never reads back
+  });
+});

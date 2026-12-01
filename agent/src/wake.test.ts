@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { approaching, classifyWake, fetchDesk, fetchMids, wakeReason, type Snap, type WakeCfg, type WakeCtx } from "./wake";
+import { approaching, unarm, classifyWake, fetchDesk, fetchMids, wakeReason, type Snap, type WakeCfg, type WakeCtx } from "./wake";
 
 const cfg: WakeCfg = { movePct: 0.35, nearPct: 0.15, minGapSec: 180, tickSec: 1800 };
 const T0 = 1_000_000_000_000;
@@ -139,5 +139,22 @@ describe("ATR-normalized moves and level approaches", () => {
     expect(wakeReason(cfg, near, snap(T0 + min(5), 7027), [{ asset: "xyz:SP500", px: 7030, kind: "thesis" }])).toBeNull();
     expect(wakeReason(cfg, near, snap(T0 + min(5), 7029), [{ asset: "xyz:SP500", px: 7030, kind: "stop" }])).toBe("SP500 7029 within 0.15% of order level 7030");
     expect(classifyWake("SP500 7021 approaching stop level 7025 (0.4 ATR)")).toMatchObject([{ kind: "approach", label: "SP500", level: "stop" }]);
+  });
+});
+
+describe("approach delivery", () => {
+  test("a quiet market is neither announced nor armed", () => {
+    const c: WakeCtx = { atr: { "xyz:SP500": 10 }, quiet: new Set(["xyz:SP500"]), armed: new Set() };
+    expect(approaching([{ asset: "xyz:SP500", px: 7025, kind: "order" }], { "xyz:SP500": 7012 }, { "xyz:SP500": 7021 }, c, 0.5)).toEqual([]);
+    expect(c.armed.size).toBe(0);
+  });
+  test("unarm forgets the levels of a wake that reached no model, so the next poll announces them again", () => {
+    const lv = [{ asset: "xyz:SP500", px: 7025, kind: "thesis" as const }, { asset: "xyz:XYZ100", px: 27480.5, kind: "order" as const }];
+    const c: WakeCtx = { atr: { "xyz:SP500": 10, "xyz:XYZ100": 100 }, quiet: new Set(), armed: new Set() };
+    const wake = approaching(lv, { "xyz:SP500": 7012, "xyz:XYZ100": 27400 }, { "xyz:SP500": 7021, "xyz:XYZ100": 27450 }, c, 0.5).join(" | ");
+    expect(c.armed.size).toBe(2);
+    unarm(wake, c.armed);
+    expect(c.armed.size).toBe(0);
+    expect(approaching(lv, { "xyz:SP500": 7012, "xyz:XYZ100": 27400 }, { "xyz:SP500": 7021, "xyz:XYZ100": 27450 }, c, 0.5)).toHaveLength(2);
   });
 });

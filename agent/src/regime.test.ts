@@ -6,11 +6,12 @@ const at = (iso: string) => Date.parse(iso + "Z");
 const r = (iso: string, events: EventRec[] = []) => regimes(at(iso), events);
 const ev = (t: string, markets: string): EventRec => ({ t: at(t), name: "X", markets, pre: false, post: false });
 
-test("US cash session (08:00-16:10 NY in winter, with the T-90 plan wake) is active for all markets, then quiet", () => {
+test("US cash session (08:00-16:25 NY in winter, with the T-90 plan wake) is active for all markets, then quiet", () => {
   expect(r("2026-12-02T12:59")["xyz:CL"]).toBe("quiet");
   expect(r("2026-12-02T13:00")).toMatchObject({ "xyz:SP500": "active", "xyz:CL": "active", "xyz:GOLD": "active" });
-  expect(r("2026-12-02T21:09")["xyz:SP500"]).toBe("active"); // the close window ends 10 minutes after 16:00 NY
-  expect(r("2026-12-02T21:10")["xyz:SP500"]).toBe("quiet");
+  expect(r("2026-12-02T21:10")["xyz:SP500"]).toBe("active"); // the T+10 react wake of the close still runs active
+  expect(r("2026-12-02T21:24")["xyz:SP500"]).toBe("active");
+  expect(r("2026-12-02T21:25")["xyz:SP500"]).toBe("quiet");
 });
 
 test("DST: the same local hours land an hour earlier in UTC in summer", () => {
@@ -35,4 +36,12 @@ test("a scheduled event makes its group active from T-90m to T+60m", () => {
 
 test("regimeLine summarizes per group", () => {
   expect(regimeLine(r("2026-12-02T23:00"))).toBe("indices active, gold quiet, oil quiet");
+});
+
+import { quietAssets } from "./regime";
+test("an asset with a position or a working order is never quiet for triggers", () => {
+  const q = r("2026-12-02T03:00");
+  expect([...quietAssets(q, [])].sort()).toEqual(["xyz:BRENTOIL", "xyz:CL", "xyz:GOLD", "xyz:SP500", "xyz:XYZ100"]);
+  expect(quietAssets(q, [{ asset: "xyz:SP500" }, { asset: "xyz:CL" }]).has("xyz:SP500")).toBe(false);
+  expect(quietAssets(r("2026-12-02T14:00"), []).size).toBe(0); // the US session is active everywhere
 });
