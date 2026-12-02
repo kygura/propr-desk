@@ -1142,6 +1142,32 @@ describe("confidence score gates and sizes entries", () => {
   test("an allowed size under one tick refuses the entry", async () => {
     await expect(open({ client: fakeClient(state({ balance: "10000", totalInitialMargin: "7999.99" })) })(order)).rejects.toThrow("allows no size");
   });
+
+  describe("risk floor by confidence", () => {
+    const minRiskPct = { 2: 10, 3: 15, 4: 20, 5: 25 };
+    const floorQty = (pct: number) => Math.ceil(((pct / 100) * 10_000 / 60) * 1000 - 1e-9) / 1000; // entry 6990, stop 6930: 60 a unit
+    const cap = (frac: number) => Math.floor(fullQty * frac * 1000 + 1e-9) / 1000;
+
+    test("a small order is raised to the score's minimum risk", async () => {
+      const out = await open({ cfg: { minRiskPct } })({ ...big, quantity: 5 }); // 4/5 -> 20% of 10K = $2K at 60 a unit
+      expect(sent[0]!.args.quantity).toBe(floorQty(20));
+      expect(out).toContain(`size raised from 5 to ${floorQty(20)} (minimum risk 20% of equity at confidence 4/5)`);
+      expect(floorQty(20) * 60).toBeGreaterThanOrEqual(2_000);
+    });
+
+    test("the raise stops at the margin-allowed size and says so", async () => {
+      const out = await open({ trend: 1, cfg: { minRiskPct: { ...minRiskPct, 5: 50 } } })({ ...big, quantity: 5 }); // 5/5 wants $5K = 83.3 units; the margin allows less
+      expect(sent[0]!.args.quantity).toBe(cap(1));
+      expect(out).toContain(`capped at ${cap(1)} by the margin and notional limits`);
+    });
+
+    test("an order already over the floor is not raised; without a map nothing changes", async () => {
+      await open({ cfg: { minRiskPct } })({ ...order, quantity: 60 }); // 3/5: cut to 60% of the margin room, which is over the 15% floor
+      expect(sent[0]!.args.quantity).toBe(cap(0.6));
+      await open()({ ...big, quantity: 5 });
+      expect(sent[1]!.args.quantity).toBe(5);
+    });
+  });
 });
 
 describe("other guards", () => {

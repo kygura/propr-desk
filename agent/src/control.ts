@@ -42,6 +42,7 @@ const wireConfig = agentConfigSchema.extend({
   minConfidence: shape.minConfidence.default(CONFIG_BOUNDS.minConfidence.def),
   catalystHorizonH: shape.catalystHorizonH.default(CONFIG_BOUNDS.catalystHorizonH.def),
   confidenceSize: shape.confidenceSize.default({ ...DEFAULT_CONFIG.confidenceSize }),
+  minRiskPct: shape.minRiskPct.default({ ...DEFAULT_CONFIG.minRiskPct }),
   moveAtr: shape.moveAtr.default(CONFIG_BOUNDS.moveAtr.def),
   approachAtr: shape.approachAtr.default(CONFIG_BOUNDS.approachAtr.def),
   activeTickSeconds: shape.activeTickSeconds.default(CONFIG_BOUNDS.activeTickSeconds.def),

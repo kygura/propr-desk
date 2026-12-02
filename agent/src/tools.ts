@@ -4,7 +4,7 @@ import { z } from "zod";
 import { ASSET_IDS, ASSET_LIST, ASSETS, isAsset, labelOf, type AssetId } from "../../backend/src/assets.js";
 import { closedOnly, type Candle } from "../../backend/src/candles.js";
 import { atr, atrStopError, entryGuardError, extremeError, looserStopError, levelError, limitEntryError, rrError, SWING_BARS, swingLevels, thesisPrices, type LevelSource } from "../../backend/src/guards.js";
-import { factorsLine, FACTORS, marginQty, scoreEntry, scoreTag, sizeFraction, type Claims, type Confidence } from "./confidence.js";
+import { factorsLine, FACTORS, marginQty, minRiskFrac, scoreEntry, scoreTag, sizeFraction, type Claims, type Confidence, type RiskMap } from "./confidence.js";
 import { breakevenError, currentStop, planFromOrder, planFromPosition, type BreakevenStore } from "./breakeven.js";
 import { BLACKOUT_AFTER_MIN, BLACKOUT_BEFORE_MIN, eventForAsset, type EventRec } from "./events.js";
 import { candleLines, fetchCandles } from "./context.js";
@@ -27,7 +27,7 @@ const SEED_MS = 30_000;
 
 /** What the entry rules need from the outside: the live settings, candles, the event blackout and the day's entry / stop-out record. Unset = the rules are not applied (tests). */
 export interface EntryRules {
-  cfg: () => { minEntryOffsetPct: number; levelTolerancePct: number; minStopAtr: number; minRR: number; maxNewEntriesPerDay: number; reentryCooldownMin: number; minConfidence: number; catalystHorizonH: number; confidenceSize: { 3: number; 4: number; 5: number }; quietEntries?: boolean; chaseMaxSlipPct?: number };
+  cfg: () => { minEntryOffsetPct: number; levelTolerancePct: number; minStopAtr: number; minRR: number; maxNewEntriesPerDay: number; reentryCooldownMin: number; minConfidence: number; catalystHorizonH: number; confidenceSize: { 3: number; 4: number; 5: number }; minRiskPct?: RiskMap; quietEntries?: boolean; chaseMaxSlipPct?: number };
   /** The asset's activity regime now. Unset = no regime rule (tests). */
   regime?: (asset: AssetId) => Regime;
   candles?: (asset: string, interval: string, hours: number) => Promise<Candle[]>;
@@ -349,6 +349,15 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
           const allowed = Math.floor(marginQty(accountEquity(s.account), used, MAX_MARGIN_FRAC, lev, px, dec) * sizeFraction(conf.score, c.confidenceSize) * d + 1e-9) / d;
           if (allowed < 1 / d) throw new Error(`confidence ${conf.score}/5 allows no size: ${Math.round(sizeFraction(conf.score, c.confidenceSize) * 100)}% of the margin room is under one size tick (${lines})`);
           if (a.quantity > allowed) { qty = allowed; sizeNote = ` size cut from ${a.quantity} to ${allowed} (${Math.round(sizeFraction(conf.score, c.confidenceSize) * 100)}% of the margin-allowed size)`; }
+          // The risk floor: an order whose loss at the stop is under the score's share of equity is raised to it, but never past what the margin, per-entry notional and market caps allow (so the raise itself is never what refuses the entry).
+          const floor = minRiskFrac(conf.score, c.minRiskPct), per = Math.abs(px - a.stop);
+          if (floor > 0 && per > 0) {
+            const want = Math.ceil(((floor * accountEquity(s.account)) / per) * d - 1e-9) / d;
+            const room = Math.max(0, ASSETS[id].capNotional - exposureUsd(id, s.positions, s.orders, s.mids));
+            const top = Math.min(allowed, Math.floor((MAX_ENTRY_NOTIONAL / px) * d + 1e-9) / d, Math.floor((room / px) * d + 1e-9) / d);
+            const to = Math.min(want, top);
+            if (to > qty) { sizeNote = ` size raised from ${qty} to ${to} (minimum risk ${Math.round(floor * 100)}% of equity at confidence ${conf.score}/5${to < want ? `, capped at ${to} by the margin and notional limits` : ""})`; qty = to; }
+          }
         }
         // A ladder: the sized total is split over the rungs; one that rounds to zero is dropped, and fewer than two left is no ladder.
         const split = shape ? splitLadder(shape, qty, ASSETS[id].szDecimals) : null;

@@ -71,6 +71,10 @@ export function sizeFraction(score: number, map: SizeMap): number {
   return (score >= 5 ? map[5] : score === 4 ? map[4] : (map[3] * Math.max(score, 0)) / 3) / 100;
 }
 
+/** The minimum risk of an entry as a fraction of equity at this score (2 or less uses 2); 0 without a map. */
+export type RiskMap = { 2: number; 3: number; 4: number; 5: number };
+export const minRiskFrac = (score: number, map?: RiskMap): number => (map ? map[Math.min(5, Math.max(2, score)) as 2 | 3 | 4 | 5] / 100 : 0);
+
 /** The largest quantity (whole size ticks) the margin cap allows at this price and leverage, from the account's margin room. */
 export function marginQty(equity: number, usedMargin: number, marginFrac: number, leverage: number, price: number, szDecimals: number): number {
   const room = Math.max(0, marginFrac * equity - usedMargin); // equity (marginBalance), NOT the wallet balance: that one already lost the isolated margin the usedMargin counts again

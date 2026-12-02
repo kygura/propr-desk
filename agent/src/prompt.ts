@@ -83,7 +83,7 @@ export const systemPrompt = (playbook: string) => SYSTEM.replace("{playbook}", (
 export interface SettingsCfg {
   aggressiveness: keyof typeof BAR; staleSetupHours: number; maxEntryDistancePct: number;
   minEntryOffsetPct: number; levelTolerancePct: number; minStopAtr: number; minRR: number; maxNewEntriesPerDay: number; reentryCooldownMin: number;
-  minConfidence: number; catalystHorizonH: number; confidenceSize: { 3: number; 4: number; 5: number }; quietEntries?: boolean;
+  minConfidence: number; catalystHorizonH: number; confidenceSize: { 3: number; 4: number; 5: number }; minRiskPct?: { 2: number; 3: number; 4: number; 5: number }; quietEntries?: boolean;
 }
 /** The settings the guards enforce, for the top of the user message (so the cached system prompt does not change when a setting does). */
 export const settingsText = (c: SettingsCfg) =>
@@ -91,6 +91,7 @@ export const settingsText = (c: SettingsCfg) =>
   `Entry limits rest at least ${c.minEntryOffsetPct}% from the mid, within ${c.levelTolerancePct}% of their level; stop at least ${c.minStopAtr} x the 4h ATR from the entry; reward:risk at least ${c.minRR}; ` +
   `at most ${c.maxNewEntriesPerDay} new entries per UTC day; ${c.reentryCooldownMin} min without a re-entry after a stop-out on that asset.\n` +
   `Confidence: at least ${c.minConfidence}/5 to enter; size at 3/4/5 = ${c.confidenceSize[3]}% / ${c.confidenceSize[4]}% / ${c.confidenceSize[5]}% of the margin-allowed size; the catalyst point needs an event or session window within ${c.catalystHorizonH}h.\n` +
+  (c.minRiskPct ? `Risk floor (code-enforced): an entry risks at least ${c.minRiskPct[2]}% / ${c.minRiskPct[3]}% / ${c.minRiskPct[4]}% / ${c.minRiskPct[5]}% of equity at confidence 2 / 3 / 4 / 5 (entry to stop); a smaller quantity is raised to it, within the margin and notional caps.\n` : "") +
   `Stale entry: older than ${c.staleSetupHours}h or farther than ${c.maxEntryDistancePct}% from price.` +
   (c.quietEntries ? `\nQuiet entries are allowed: new entries may be placed in any market at any hour, session window or not.` : "");
 
