@@ -20,6 +20,11 @@ export const MANAGER_TOOLS = new Set(["get_state", "get_candles", "move_stop", "
 export const MANAGER_NOTE = `You are the first-line manager (a cheaper model, at most ${MANAGER_MAX_TURNS} turns). You can look, tighten stops, cancel orders, reduce or close, arm a breakeven, tune the wake settings and journal; you cannot open positions or edit the thesis. For a new position, a flip, a large change of risk, or when you are unsure, call escalate_to_senior with the reason and stop.\n`;
 
 export interface RunStats { iterations: number; input: number; cacheWrite: number; cached: number; output: number; searches: number; thesisUpdates: number; final?: Anthropic.Beta.BetaMessage; handoff?: string }
+/** Two runs of one tick as one: the counts add up and the later run's last message stands. */
+export const addStats = (a: RunStats, b: RunStats): RunStats => ({
+  iterations: a.iterations + b.iterations, input: a.input + b.input, cacheWrite: a.cacheWrite + b.cacheWrite, cached: a.cached + b.cached,
+  output: a.output + b.output, searches: a.searches + b.searches, thesisUpdates: a.thesisUpdates + b.thesisUpdates, final: b.final,
+});
 export type Pay = (model: PricedModel, usage: Usage, kind?: string) => number;
 
 /** One model run over the tool loop, paid turn by turn. With `handoff`, a call of escalate_to_senior ends the run (its reason is returned). */
@@ -69,8 +74,5 @@ export async function runTier(anthropic: Anthropic, i: TierIn): Promise<RunStats
   if (i.canHandOff && !i.canHandOff()) { i.journal(`MANAGER wanted to escalate (${m.handoff}) but the budget no longer allows it`); return { ...m, handoff: undefined }; }
   i.journal(`MANAGER escalated to senior: ${m.handoff}`);
   const s = await senior(`${i.header}The manager handed this to you: ${m.handoff}\nIt may already have acted: call get_state first.\nDecide now.`);
-  return {
-    iterations: m.iterations + s.iterations, input: m.input + s.input, cacheWrite: m.cacheWrite + s.cacheWrite, cached: m.cached + s.cached,
-    output: m.output + s.output, searches: m.searches + s.searches, thesisUpdates: m.thesisUpdates + s.thesisUpdates, final: s.final,
-  };
+  return addStats(m, s);
 }

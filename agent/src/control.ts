@@ -52,6 +52,9 @@ const wireConfig = agentConfigSchema.extend({
   chaseMaxSlipPct: shape.chaseMaxSlipPct.default(CONFIG_BOUNDS.chaseMaxSlipPct.def),
   chaseMaxPct: shape.chaseMaxPct.default(CONFIG_BOUNDS.chaseMaxPct.def),
   chaseMaxMin: shape.chaseMaxMin.default(CONFIG_BOUNDS.chaseMaxMin.def),
+  volExpansionAtr: shape.volExpansionAtr.default(CONFIG_BOUNDS.volExpansionAtr.def),
+  volCooldownMin: shape.volCooldownMin.default(CONFIG_BOUNDS.volCooldownMin.def),
+  volReview: shape.volReview.default(DEFAULT_CONFIG.volReview),
 });
 const replySchema = z.object({ config: wireConfig, conflict: z.boolean().optional() });
 

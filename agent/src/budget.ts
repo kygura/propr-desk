@@ -49,10 +49,11 @@ export interface Ledger {
   outcomes: Outcome[]; // closed positions, newest last (the last 10 are kept): the risk ladder's win / loss streaks
   seen: Seen[]; // positions as last seen (with their stops), to recognise how one ended
   eventWakesToday: number; // event-driven hard wakes this UTC day (capped)
+  volFiredAt: Record<string, number>; // asset -> when its last volatility wake was handled: survives a restart and midnight, so neither refires it
   corruptUntil: number | null; // the spend file was unreadable: treated as spent until this time (the next UTC midnight) or a user tick
 }
 const utcDay = (t: number) => new Date(t).toISOString().slice(0, 10);
-const fresh = (t: number, keep?: Pick<Ledger, "lastEscalationAt" | "news" | "pendingFlip" | "events" | "stopouts" | "sessionsFired" | "corruptUntil" | "seen" | "entryLog" | "outcomes">): Ledger => ({ day: utcDay(t), usd: 0, calls: 0, screens: 0, escalations: 0, lastEscalationAt: keep?.lastEscalationAt ?? null, news: keep?.news ?? null, pendingFlip: keep?.pendingFlip ?? null, events: keep?.events ?? [], entriesToday: 0, tunesToday: 0, stopouts: keep?.stopouts ?? {}, sessionsFired: keep?.sessionsFired ?? {}, eventWakesToday: 0, corruptUntil: keep?.corruptUntil ?? null, seen: keep?.seen ?? [], entryLog: keep?.entryLog ?? [], outcomes: keep?.outcomes ?? [] });
+const fresh = (t: number, keep?: Pick<Ledger, "lastEscalationAt" | "news" | "pendingFlip" | "events" | "stopouts" | "sessionsFired" | "corruptUntil" | "seen" | "entryLog" | "outcomes" | "volFiredAt">): Ledger => ({ day: utcDay(t), usd: 0, calls: 0, screens: 0, escalations: 0, lastEscalationAt: keep?.lastEscalationAt ?? null, news: keep?.news ?? null, pendingFlip: keep?.pendingFlip ?? null, events: keep?.events ?? [], entriesToday: 0, tunesToday: 0, stopouts: keep?.stopouts ?? {}, sessionsFired: keep?.sessionsFired ?? {}, eventWakesToday: 0, volFiredAt: keep?.volFiredAt ?? {}, corruptUntil: keep?.corruptUntil ?? null, seen: keep?.seen ?? [], entryLog: keep?.entryLog ?? [], outcomes: keep?.outcomes ?? [] });
 
 const RETRY_MS = 5 * 60_000;
 const eventKey = (e: { t: number; name: string }, phase: "pre" | "post") => `event|${e.t}|${phase}|${e.name}`;
@@ -123,6 +124,8 @@ export function createLedger(file: string | null, now: () => number = Date.now) 
     logEntry(e: EntryRecord) { roll(); l.entryLog = [...l.entryLog, e].slice(-8); save(); },
     recordOutcomes(os: Outcome[]) { if (!os.length) return; roll(); l.outcomes = [...l.outcomes, ...os].slice(-10); save(); },
     setSeen(seen: Seen[]) { roll(); l.seen = seen; save(); },
+    /** The tick for this asset's volatility wake was handled: the debounce in vol.ts reads this. */
+    markVol(asset: string) { roll(); l.volFiredAt[asset] = now(); save(); },
     recordStopout(asset: string) { roll(); l.stopouts[asset] = now(); save(); },
     clearFlip() { roll(); if (l.pendingFlip) { l.pendingFlip = null; save(); } },
     info(cap: number): BudgetInfo { roll(); return { day: l.day, spentUsd: Math.round(l.usd * 1e4) / 1e4, capUsd: cap, mode: closed() ? "exhausted" : budgetMode(l.usd, cap), screens: l.screens, escalations: l.escalations }; },

@@ -32,6 +32,8 @@ export const CONFIG_BOUNDS = {
   reentryCooldownMin: { min: 10, max: 1440, def: 30 }, // quiet time on an asset after a stop-out
   minConfidence: { min: 1, max: 5, def: 2 }, // confidence score (0-5) an entry needs
   catalystHorizonH: { min: 1, max: 72, def: 12 }, // an event or session window within this many hours gives the catalyst point
+  volExpansionAtr: { min: 1, max: 5, def: 1.8 }, // a closed 1h candle whose true range is this many times its ATR14 wakes the decider (vol watcher)
+  volCooldownMin: { min: 15, max: 480, def: 60 }, // at most one volatility wake per asset per this many minutes
   targetLeverage: { min: 1, max: 40, def: 40 }, // the leverage the agent aims for; the competition cap is 40x
 } as const;
 /** The highest leverage of any market (each asset has its own, lower or equal, cap in assets.ts). Propr's public /leverage-limits/effective says 10x but the competition account runs 40x, so this is ours; Propr stays the authority. */

@@ -174,6 +174,10 @@ export const configSchema = z.object({
   chaseMaxMin: bounded("chaseMaxMin").int(),
   /** false = no NEW entries while the asset is in the quiet regime (no session window or scheduled event near). Management of open positions is never blocked. */
   quietEntries: z.boolean(),
+  volExpansionAtr: bounded("volExpansionAtr"),
+  volCooldownMin: bounded("volCooldownMin").int(),
+  /** true = a second model reviews the decider's refusals on a volatility wake, and can send it back once. */
+  volReview: z.boolean(),
   minGapSeconds: bounded("minGapSeconds").int(),
   pollSeconds: bounded("pollSeconds").int(),
   targetLeverage: bounded("targetLeverage").int(),
@@ -210,7 +214,7 @@ export const configPatchSchema = configSchema.partial().strict().refine((p) => O
 export const agentConfigSchema = configSchema.extend({ tickNowAt: z.string().nullable() });
 export type AgentConfig = z.infer<typeof agentConfigSchema>;
 export const DEFAULT_CONFIG: AgentConfig = {
-  paused: false, dryRun: false, tickNowAt: null, quietEntries: true, aggressiveness: "high", manualEntryRules: "strict", confidenceSize: { ...CONFIDENCE_SIZE_DEFAULT }, riskLadder: RISK_LADDER_DEFAULT.map((r) => ({ ...r })), deciderModel: "claude-opus-5-5", deciderEffort: "medium", managerModel: "claude-sonnet-5-5",
+  paused: false, dryRun: false, tickNowAt: null, quietEntries: true, volReview: true, aggressiveness: "high", manualEntryRules: "strict", confidenceSize: { ...CONFIDENCE_SIZE_DEFAULT }, riskLadder: RISK_LADDER_DEFAULT.map((r) => ({ ...r })), deciderModel: "claude-opus-5-5", deciderEffort: "medium", managerModel: "claude-sonnet-5-5",
   ...(Object.fromEntries(Object.entries(CONFIG_BOUNDS).map(([k, b]) => [k, b.def])) as Record<keyof typeof CONFIG_BOUNDS, number>),
 };
 

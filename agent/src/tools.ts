@@ -18,6 +18,7 @@ import { notify } from "./notify.js";
 import { pickRung, type Band } from "./rung.js";
 import type { Outcome } from "./entries.js";
 import type { RaceStanding } from "./race.js";
+import { dutyKey, heldSide, JUDGMENT_CHECKS, VOL_CHECKS, type DutyRun } from "./vol.js";
 import { thesisZones } from "./levels.js";
 import { avgPrice, findLadders, ladderLine, MAX_ZONE_ATR, partialRungs, zoneError, ladderShape, ladderView, splitLadder, withLadderMates, type Distribution } from "./ladder.js";
 import { afterTrouble, bracketsText, cancelQuiet, findBrackets, liqLines, maxLeverage, releverBrackets, releverHandover } from "./upkeep.js";
@@ -30,7 +31,7 @@ const SEED_MS = 30_000;
 
 /** What the entry rules need from the outside: the live settings, candles, the event blackout and the day's entry / stop-out record. Unset = the rules are not applied (tests). */
 export interface EntryRules {
-  cfg: () => { minEntryOffsetPct: number; levelTolerancePct: number; minStopAtr: number; minRR: number; maxNewEntriesPerDay: number; reentryCooldownMin: number; minConfidence: number; catalystHorizonH: number; confidenceSize: { 3: number; 4: number; 5: number }; riskLadder?: Band[]; quietEntries?: boolean; chaseMaxSlipPct?: number };
+  cfg: () => { minEntryOffsetPct: number; levelTolerancePct: number; minStopAtr: number; minRR: number; maxNewEntriesPerDay: number; reentryCooldownMin: number; minConfidence: number; catalystHorizonH: number; confidenceSize: { 3: number; 4: number; 5: number }; riskLadder?: Band[]; quietEntries?: boolean; chaseMaxSlipPct?: number; targetLeverage?: number };
   /** The asset's activity regime now. Unset = no regime rule (tests). */
   regime?: (asset: AssetId) => Regime;
   candles?: (asset: string, interval: string, hours: number) => Promise<Candle[]>;
@@ -68,6 +69,8 @@ export interface Ctx {
   chase?: ChaseStore;
   /** Self-tuning of the wake settings (tune_wakes). Unset = the tool does not exist. */
   tune?: { cfg: () => TuneCfg; anyActive: () => boolean; used: () => number; reserve: () => boolean; release: () => void; apply: (patch: Partial<TuneCfg>) => Promise<void> };
+  /** The duties of this tick (a volatility wake to enter, a T-90 event wake to plan): decline_required exists only with it (and `rules`), open_bracket records the entries on it. */
+  duties?: DutyRun;
   /** A desk state fetched at the start of the tick: the first get_state reuses it (briefly, and never after a mutation). */
   seed?: State;
 }
@@ -171,7 +174,7 @@ const mid = (s: State, a: string): number => {
 const summary = (r: MutationResult) =>
   JSON.stringify({ ok: r.ok, orderIds: r.orderIds, cancelled: r.cancelled, failed: r.failed, warning: r.warning });
 
-export function makeTools({ client, dry, paused, journal, thesisFile, seed, breakeven, rules, tune, chase: chases }: Ctx): ToolSpec[] {
+export function makeTools({ client, dry, paused, journal, thesisFile, seed, breakeven, rules, tune, chase: chases, duties }: Ctx): ToolSpec[] {
   const seededAt = Date.now();
   const takeSeed = () => { const s = seed && Date.now() - seededAt < SEED_MS ? seed : undefined; seed = undefined; return s; };
   // get_state shows leverage from a per-tick cache (makeTools runs per tick); open_bracket never trusts it and re-reads right before its guard.
@@ -456,6 +459,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
           rules?.releaseEntry();
           throw e;
         }
+        duties?.entered.add(a.asset); // placed, or paused / dry: the decider did decide to enter
         if (!placed) { rules?.releaseEntry(); return out; } // paused or dry: nothing was placed, the slot goes back
         const entryId = placed.orderIds[0]; // the bracket is entry, stop, take profit, in that order; a ladder lists its rung entries, nearest first
         if (chase && entryId) {
@@ -472,6 +476,36 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
         return conf ? `${out}\nleverage ${lev}x${hasPosition && asked !== lev ? ` (fixed while ${label} has a position; ${asked}x was asked)` : ""}; confidence ${conf.score}/5 (${factorsLine(conf)});${sizeNote || ` size ${qty}`}` : out;
       },
     },
+    ...(duties && rules ? [{
+      name: "decline_required",
+      description: `Answer a VOLATILITY or EVENT T-90 block without an entry or a plan: name the ONE check that blocks it. ${VOL_CHECKS.filter((c) => !JUDGMENT_CHECKS.includes(c)).join(", ")} are verified by code at this moment and a false claim is rejected (blackout is false before T-30 of an event); ${JUDGMENT_CHECKS.join(", ")} are your judgment, accepted and marked unverified. A reviewer reads unverified refusals.`,
+      inputSchema: z.object({ trigger: z.enum(["vol", "event"]), asset, check: z.enum(VOL_CHECKS), detail: z.string().min(1).max(400).describe("the concrete blocker: the level, the number or the position it rests on") }),
+      run: async (a: { trigger: "vol" | "event"; asset: string; check: (typeof VOL_CHECKS)[number]; detail: string }) => {
+        guardAsset(a.asset);
+        const duty = duties.duties.find((d) => d.trigger === a.trigger && d.asset === a.asset);
+        if (!duty) throw new Error(`no ${a.trigger} duty for ${a.asset} in this tick (${duties.duties.map((d) => `${d.trigger} ${d.asset}`).join(", ")})`);
+        const c = rules.cfg(), id = a.asset as AssetId, now = rules.now?.() ?? Date.now();
+        const bias = rules.bias?.() ?? null, side = duty.dir ? (duty.dir === "up" ? "long" : "short") : bias === "long" || bias === "short" ? bias : null; // an event has no move: the thesis side, else any side
+        let bad: string | null = null;
+        if (a.check === "blackout") bad = rules.blackout() ? null : "no scheduled event blackout is active now";
+        else if (a.check === "entry_limit_reached") bad = rules.entriesToday() >= c.maxNewEntriesPerDay ? null : `${rules.entriesToday()} of ${c.maxNewEntriesPerDay} entries used today`;
+        else if (a.check === "reentry_cooldown") { const out = rules.lastStopoutAt(id); bad = out !== null && now - out < c.reentryCooldownMin * 60_000 ? null : `no stop-out of ${ASSETS[id].label} within the last ${c.reentryCooldownMin} min`; }
+        else if (a.check === "quiet_regime") bad = !c.quietEntries && rules.regime?.(id) === "quiet" ? null : c.quietEntries ? "quiet entries are allowed in the settings" : `${ASSETS[id].label} is not in the quiet regime`;
+        else if (a.check === "already_positioned" || a.check === "margin_full") {
+          const s = await client.state();
+          if (a.check === "already_positioned") bad = heldSide(s, id, side) ? null : `no ${side ?? ""} position or resting ${side ?? ""} entry on ${ASSETS[id].label}`.replace(/\s+/g, " ");
+          else {
+            const lev = Math.min(c.targetLeverage ?? MAX_LEVERAGE, ASSETS[id].maxLeverage);
+            bad = marginQty(accountEquity(s.account), Number(s.account.totalInitialMargin), MAX_MARGIN_FRAC, lev, mid(s, id), ASSETS[id].szDecimals) > 0 ? `there is margin room for at least one size tick at ${lev}x` : null;
+          }
+        }
+        if (bad) throw new Error(`${a.check} is not true: ${bad}. ${a.trigger === "vol" ? "Open an entry" : "Place the plan"}, or decline with the check that really blocks it`);
+        const verified = !JUDGMENT_CHECKS.includes(a.check);
+        duties.declined.set(dutyKey(a.trigger, a.asset), { check: a.check, detail: a.detail, verified });
+        journal(`${a.trigger.toUpperCase()} DECLINED ${a.asset} ${a.check} (${verified ? "verified" : "unverified"}): ${a.detail}`);
+        return `ok: declined ${a.asset} on ${a.check} (${verified ? "verified" : "unverified: a reviewer may reject it"})`;
+      },
+    }] : []),
     {
       name: "set_breakeven",
       description: "Arm a breakeven on an EXISTING position: once the price crosses `price` (above the entry for a long, below for a short) code moves the stop to the entry, without waking you. Replaces any earlier breakeven on that asset and side. A local plan, not an order.",

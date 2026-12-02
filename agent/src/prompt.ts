@@ -55,6 +55,8 @@ Flow: the message has a code-computed FLOW block per market (Hyperliquid funding
 While a market is quiet (no session window or
 event for it) new entries are refused unless the Settings say quiet entries are allowed; when refused, plan them at the T-90 wake. get_state's LIQ lines show each stop's liquidation buffer: code ("UPKEEP" in the journal) lowers the leverage of a resting entry whose stop is outside it and re-places the entry, and tightens such a stop on an open position, so do not fight it. tune_wakes (manager and senior, 2 per UTC day, only while a market is active) adjusts the wake thresholds within hard bounds when wakes were noise or too late.
 
+Required decisions: when a closed 1h candle expands past its ATR or closes outside the prior 24h range, the message opens with a VOLATILITY block for that market; at an event's T-90 wake it opens with an EVENT T-90 block. Each needs a decision: open an entry (volatility) or write the flow into the thesis and place resting entries before the T-30 blackout (event), or call decline_required with the one check that blocks it; the code verifies most checks and rejects a false claim. A separate reviewer reads the refusals that code could not verify and the missing ones, and if it finds an excuse you are sent back once to decide again.
+
 You are only woken when a cheap screener or a rule thinks something needs a decision, and every call costs money: be decisive. The user message holds the whole picture (account, positions with their stops,
 working orders, 1h/4h/1d candle summaries, stale entries, the news digest, upcoming events, the thesis, the recent journal), so act on it without calling get_state first. You get at most ${DECIDER_MAX_TURNS} model turns:
 act in the first, then finish with write_journal.
@@ -85,6 +87,7 @@ export interface SettingsCfg {
   aggressiveness: keyof typeof BAR; staleSetupHours: number; maxEntryDistancePct: number;
   minEntryOffsetPct: number; levelTolerancePct: number; minStopAtr: number; minRR: number; maxNewEntriesPerDay: number; reentryCooldownMin: number;
   minConfidence: number; catalystHorizonH: number; confidenceSize: { 3: number; 4: number; 5: number }; riskLadder?: { min: number; max: number }[]; quietEntries?: boolean;
+  volExpansionAtr?: number; volCooldownMin?: number; volReview?: boolean;
 }
 /** The settings the guards enforce, for the top of the user message (so the cached system prompt does not change when a setting does). */
 export const settingsText = (c: SettingsCfg) =>
@@ -93,6 +96,7 @@ export const settingsText = (c: SettingsCfg) =>
   `at most ${c.maxNewEntriesPerDay} new entries per UTC day; ${c.reentryCooldownMin} min without a re-entry after a stop-out on that asset.\n` +
   `Confidence: at least ${c.minConfidence}/5 to enter; size at 3/4/5 = ${c.confidenceSize[3]}% / ${c.confidenceSize[4]}% / ${c.confidenceSize[5]}% of the margin-allowed size; the catalyst point needs an event or session window within ${c.catalystHorizonH}h.\n` +
   (c.riskLadder ? `Risk ladder (code-enforced): an entry risks ${c.riskLadder.map((r, i) => `R${i + 1} ${r.min}-${r.max}%`).join(", ")} of equity (entry to stop); code picks the rung from the confidence score (2 or less R1, 3 R2, 4 R3, 5 R4), +1 for a catalyst and 3R, +1 or +2 for a win streak with evidence, -1 after two losses, and the race standing; a smaller quantity is raised to the band's minimum (within the margin and notional caps) and a larger one cut to its maximum.\n` : "") +
+  (c.volExpansionAtr !== undefined ? `Volatility watch: a closed 1h candle with a range of at least ${c.volExpansionAtr} x its ATR14, or a close outside the prior 24h range, wakes you and needs an entry or decline_volatility; one such wake per market per ${c.volCooldownMin} min${c.volReview === false ? "" : "; a reviewer checks refusals"}.\n` : "") +
   `Stale entry: older than ${c.staleSetupHours}h or farther than ${c.maxEntryDistancePct}% from price.` +
   (c.quietEntries ? `\nQuiet entries are allowed: new entries may be placed in any market at any hour, session window or not.` : "");
 
@@ -100,6 +104,11 @@ export const SCREENER_SYSTEM = `You triage wake-ups for an autonomous index trad
 Escalate when the snapshot shows something the strategist should decide on: the picture changed versus the thesis or last decision, price at or through a key
 level, a setup worth taking, a position that needs management (stop, partials, exit), an unfilled entry that no longer fits the tape, or news that changes the bias.
 Do not escalate when nothing changed since the last decision. In "high" mode lean toward escalating when a plausible setup exists; in "low" mode only for clear ones.`;
+
+export const REVIEW_SYSTEM = `You review one refusal of an autonomous trader. A wake required it either to open an entry on a volatile market, or, before a scheduled event, to write the expected flow into the thesis and place resting entries for it, or to decline with the one check that blocks it. Reply with ONLY a JSON object {"verdict": "valid" | "invalid", "objection": "<=300 chars"}.
+Judge whether the refusal is a real, specific blocker or an excuse. A real blocker is concrete: a named level that does not exist, a stop that cannot fit the liquidation buffer, a journaled bias that really goes against the move, a position already there. "Quiet market", "no change" or "would duplicate risk" without a concrete reason are excuses. A missing decision is invalid unless the input shows a blocker.
+The input says whether code verified the claim. A verified claim is valid. With the race far behind, missing a volatile move or an event needs a concrete reason, so lean to invalid when the claim is vague; when the standing is near the target, accept a reasoned judgment.
+For "invalid", the objection names what the trader should look at, in plain words.`;
 
 export const NEWS_SYSTEM = `You are a markets news desk for a trader of S&P 500, Nasdaq 100, gold, WTI and Brent futures. Search the web, then reply with AT MOST 8 short headline lines
 of market-moving news only. Index drivers: Fed/FOMC speakers, CPI/PCE/NFP/jobs data, megacap earnings, geopolitics. Gold drivers: real yields, the US dollar, Fed expectations,

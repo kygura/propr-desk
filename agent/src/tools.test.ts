@@ -10,6 +10,7 @@ import { createBreakevenStore } from "./breakeven";
 import { marginQty } from "./confidence";
 import { makeTools, MAX_ENTRY_NOTIONAL } from "./tools";
 import { chasePrice, createChaseStore, type ChaseStore } from "./chase";
+import { createDutyRun, type Duty } from "./vol";
 
 const realFetch = globalThis.fetch;
 let fetched: string[]; // every URL anything tried to fetch
@@ -1305,5 +1306,86 @@ describe("paused", () => {
   test("the same call goes through when not paused", async () => {
     await tool(fakeClient(), false, "cancel_order")({ order_id: "o1", reason: "t" });
     expect(sent).toHaveLength(1);
+  });
+});
+
+describe("decline_required: the code checks what it can, the rest is marked unverified", () => {
+  const NOW = Date.UTC(2026, 11, 3, 12, 0);
+  const vol: Duty = { trigger: "vol", asset: "xyz:SP500", dir: "up", reason: "r" }, ev: Duty = { trigger: "event", asset: "xyz:SP500", reason: "US CPI (indices) at 2026-12-03T13:30Z" };
+  const cfg = { minEntryOffsetPct: 0.1, levelTolerancePct: 0.15, minStopAtr: 0.5, minRR: 2, maxNewEntriesPerDay: 3, reentryCooldownMin: 120, minConfidence: 0, catalystHorizonH: 24, confidenceSize: { 3: 60, 4: 80, 5: 100 } };
+  const make = (o: { duties?: Duty[]; state?: State; blackout?: boolean; entries?: number; stopout?: number | null; regime?: "quiet" | "active"; quietEntries?: boolean; bias?: "long" | "short" | "flat" | null } = {}) => {
+    const duties = createDutyRun(o.duties ?? [vol]);
+    const t = makeTools({
+      client: fakeClient(o.state), dry: () => false, paused: () => false, journal: (l) => journal.push(l), thesisFile, duties,
+      rules: { cfg: () => ({ ...cfg, quietEntries: o.quietEntries ?? true }), regime: () => o.regime ?? "active", bias: () => o.bias ?? null, now: () => NOW, blackout: () => (o.blackout ? { name: "CPI" } : null), events: () => [], entriesToday: () => o.entries ?? 0, reserveEntry: () => true, releaseEntry: () => {}, lastStopoutAt: () => o.stopout ?? null, digest: () => null, logEntry: () => {} },
+    }).find((x) => x.name === "decline_required");
+    return { duties, run: (i: object) => t!.run({ trigger: "vol", asset: "xyz:SP500", check: "blackout", detail: "d", ...i }) };
+  };
+  const pos = (side: "long" | "short") => ({ ...state(), positions: [{ positionId: "p", asset: "xyz:SP500", positionSide: side, quantity: "1", entryPrice: "7000", unrealizedPnl: "0" }] as any });
+  const resting = (side: "buy" | "sell") => ({ ...state(), orders: [{ orderId: "x", asset: "xyz:SP500", type: "limit", side, positionSide: side === "buy" ? "long" : "short", status: "open", quantity: "1", price: "6900", reduceOnly: false }] as any });
+
+  test("the tool exists only for a tick with duties", () => {
+    expect(makeTools({ client: fakeClient(), dry: () => false, paused: () => false, journal: () => {}, thesisFile }).some((t) => t.name === "decline_required")).toBe(false);
+    expect(make().run).toBeDefined();
+  });
+  test("a duty that is not in this tick is refused", async () => {
+    await expect(make().run({ asset: "xyz:GOLD" })).rejects.toThrow("no vol duty for xyz:GOLD");
+    await expect(make().run({ trigger: "event" })).rejects.toThrow("no event duty for xyz:SP500");
+  });
+  test("blackout: false when none is active (also at an event's T-90), true inside one", async () => {
+    await expect(make().run({})).rejects.toThrow("blackout is not true");
+    await expect(make({ duties: [ev] }).run({ trigger: "event" })).rejects.toThrow("blackout is not true: no scheduled event blackout is active now");
+    const ok = make({ blackout: true });
+    expect(await ok.run({ detail: "CPI in 20m" })).toContain("verified");
+    expect(journal).toContain("VOL DECLINED xyz:SP500 blackout (verified): CPI in 20m");
+    expect(ok.duties.outcome(vol)).toBe("declined");
+  });
+  test("entry_limit_reached needs the day's entries used up", async () => {
+    await expect(make({ entries: 2 }).run({ check: "entry_limit_reached" })).rejects.toThrow("2 of 3 entries used today");
+    expect(await make({ entries: 3 }).run({ check: "entry_limit_reached" })).toContain("verified");
+  });
+  test("reentry_cooldown needs a stop-out inside the cooldown", async () => {
+    await expect(make().run({ check: "reentry_cooldown" })).rejects.toThrow("no stop-out");
+    await expect(make({ stopout: NOW - 200 * 60_000 }).run({ check: "reentry_cooldown" })).rejects.toThrow("no stop-out");
+    expect(await make({ stopout: NOW - 30 * 60_000 }).run({ check: "reentry_cooldown" })).toContain("verified");
+  });
+  test("quiet_regime needs a quiet asset AND quietEntries off", async () => {
+    await expect(make({ regime: "quiet", quietEntries: true }).run({ check: "quiet_regime" })).rejects.toThrow("allowed in the settings");
+    await expect(make({ regime: "active", quietEntries: false }).run({ check: "quiet_regime" })).rejects.toThrow("not in the quiet regime");
+    expect(await make({ regime: "quiet", quietEntries: false }).run({ check: "quiet_regime" })).toContain("verified");
+  });
+  test("already_positioned: a position or resting entry in the move's direction (the thesis side for an event)", async () => {
+    const claim = { check: "already_positioned" };
+    await expect(make().run(claim)).rejects.toThrow("no long position or resting long entry");
+    await expect(make({ state: pos("short") }).run(claim)).rejects.toThrow("not true"); // against an up move
+    await expect(make({ state: resting("sell") }).run(claim)).rejects.toThrow("not true");
+    expect(await make({ state: pos("long") }).run(claim)).toContain("verified");
+    expect(await make({ state: resting("buy") }).run(claim)).toContain("verified");
+    const e = { trigger: "event", check: "already_positioned" };
+    await expect(make({ duties: [ev], state: pos("long"), bias: "short" }).run(e)).rejects.toThrow("not true");
+    expect(await make({ duties: [ev], state: pos("short"), bias: "short" }).run(e)).toContain("verified");
+    expect(await make({ duties: [ev], state: resting("sell"), bias: null }).run(e)).toContain("verified"); // no directional bias: any side
+  });
+  test("margin_full: no room for one size tick at the target leverage", async () => {
+    await expect(make().run({ check: "margin_full" })).rejects.toThrow("margin room for at least one size tick at 40x");
+    expect(await make({ state: state({ totalInitialMargin: "40000" }) }).run({ check: "margin_full" })).toContain("verified"); // 80% of 50k is used up
+  });
+  test("the judgment checks are accepted and marked unverified", async () => {
+    for (const check of ["no_valid_level", "bias_against_move", "stop_beyond_liquidation"]) {
+      journal = [];
+      const m = make();
+      expect(await m.run({ check, detail: "no level near" })).toContain("unverified");
+      expect(journal).toEqual([`VOL DECLINED xyz:SP500 ${check} (unverified): no level near`]);
+      expect(m.duties.declined.get("vol|xyz:SP500")).toEqual({ check, detail: "no level near", verified: false });
+    }
+  });
+  test("open_bracket marks the asset entered; a refused one does not", async () => {
+    const duties = createDutyRun([vol]);
+    const run = (i: object) => makeTools({ client: fakeClient(), dry: () => false, paused: () => false, journal: () => {}, thesisFile, duties }).find((x) => x.name === "open_bracket")!.run(i);
+    await expect(run({ ...bracket, quantity: 1.0001 })).rejects.toThrow();
+    expect(duties.outcome(vol)).toBe("ignored");
+    await run({ ...bracket, entry_price: 7010 });
+    expect(duties.outcome(vol)).toBe("entered");
+    expect(createDutyRun([ev]).outcome(ev)).toBe("ignored");
   });
 });

@@ -9,8 +9,8 @@ import { callCost, createLedger, PRICES, type LedgerHandle, type PricedModel, ty
 import { atr1h, createAtrBook, INTERVALS, fetchCandles, isBigMove, newsDue, staleLine, staleSetups, summarizeAsset } from "./context.js";
 import { BEAT_MS, createControl, type Control } from "./control.js";
 import { settingsText, systemPrompt } from "./prompt.js";
-import { runTier } from "./run.js";
-import { deciderParams, NEWS_MODEL, newsParams, SCREENER_MODEL, screenerParams } from "./requests.js";
+import { addStats, runTier } from "./run.js";
+import { deciderParams, NEWS_MODEL, newsParams, SCREENER_MODEL, screenerParams, reviewParams } from "./requests.js";
 import { assembleDigest, narrativeFlips, withoutEvents } from "./narrative.js";
 import { eventLine, parseEvents } from "./events.js";
 import { detectCloses, detectStopouts, snapshotSeen } from "./entries.js";
@@ -21,6 +21,8 @@ import { createFingerprintStore, fingerprint, skipReason } from "./gate.js";
 import { createChaser, createChaseStore, parseBias, type ChaseStore } from "./chase.js";
 import { levelsInReach, thesisLevels } from "./levels.js";
 import { createFlow } from "./flow.js";
+import { biasLine, bookLines, createDutyRun, dutiesOf, dutyBlocks, heldSide, levelsLines, raceLine, reviewInput, volFollowUp, volSignals, volsOf, volWake, VOL_RETRY_MS, type VolSignal } from "./vol.js";
+import { closedOnly } from "../../backend/src/candles.js";
 import { COMP_END, createRace } from "./race.js";
 import { applyTune, TUNE_KEYS, TUNES_PER_DAY, type TuneCfg } from "./tune.js";
 import { dedupeStale, wakeBrackets } from "./ladder.js";
@@ -229,17 +231,41 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
     book: new Set([...state.positions.map((p) => p.asset), ...state.orders.map((o) => o.asset)]),
     orderPxs: state.orders.map((o) => Number(o.price ?? o.triggerPrice)).filter((p) => p > 0),
   }), race.block()]);
-  const header = `Competition ends in ${Math.floor(left / 86_400_000)}d ${Math.floor((left % 86_400_000) / 3_600_000)}h. Escalated because: ${why}\n\n${settingsText(cfg)}\n\n${snapshotText}\n\n${flowText}\n\n${raceText}\n\n` +
+  const duties = dutiesOf(wake), required = duties.length ? createDutyRun(duties) : undefined; // volatility wakes and T-90 event wakes of this tick: a decision is required on each
+  const header = `Competition ends in ${Math.floor(left / 86_400_000)}d ${Math.floor((left % 86_400_000) / 3_600_000)}h. Escalated because: ${why}\n\n${duties.length ? dutyBlocks(duties).join("\n") + "\n\n" : ""}${settingsText(cfg)}\n\n${snapshotText}\n\n${flowText}\n\n${raceText}\n\n` +
     `Full thesis (THESIS.md, may be stale):\n${loadThesis(playbook)}\n\nRecent journal:\n${tail(15)}\n`;
-  const baseTools = (seed?: typeof state) => makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS, seed, breakeven: breakevens, rules: entryRules(), chase: chases, tune: ONCE ? undefined : tuneCtx(desk) })
+  const baseTools = (seed?: typeof state) => makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS, seed, breakeven: breakevens, rules: entryRules(), duties: required, chase: chases, tune: ONCE ? undefined : tuneCtx(desk) })
     .map((t) => betaZodTool({ name: t.name, description: t.description, inputSchema: t.inputSchema, run: t.run }));
-  const run = await runTier(anthropic, {
-    tier, cfg, system: systemPrompt(playbook), header, pay, journal, state,
+  const ranTier = tier;
+  const tierIn = {
+    tier: ranTier, cfg, system: systemPrompt(playbook), header, pay, journal, state,
     tools: baseTools,
     canHandOff: () => ledger.mode(cfg.dailyBudgetUsd) === "ok",
     // only a big move gets the live web on the senior run; otherwise the news digest is enough
     seniorExtra: isBigMove(wake) ? [{ type: "web_search_20260209" as const, name: "web_search" as const, max_uses: 2 }] : [],
-  });
+  };
+  let run = await runTier(anthropic, tierIn);
+  if (required) { // journal what became of each duty; a refusal the code could not verify (or none) is reviewed, and a rejected one sends the decider back once, in this tick
+    try {
+      if (duties.some((d) => d.trigger === "event")) { // an event plan also stands when a position or resting entry already sits on the thesis side
+        const [held, bias] = [await desk.state(), existsSync(JOURNAL) ? parseBias(readFileSync(JOURNAL, "utf8")) : null];
+        for (const d of duties) if (d.trigger === "event" && heldSide(held, d.asset, bias === "long" || bias === "short" ? bias : null)) required.standing.add(d.asset);
+      }
+      await volFollowUp({
+        run: required, on: cfg.volReview, journal,
+        budgetOk: () => ledger.mode(cfg.dailyBudgetUsd) === "ok",
+        review: async (d, decline) => {
+          const [fresh, journalText] = [await desk.state(), existsSync(JOURNAL) ? readFileSync(JOURNAL, "utf8") : ""];
+          const m = await anthropic.messages.create(reviewParams(cfg.managerModel, reviewInput({ duty: d, decline, levels: levelsLines(loadThesis(playbook)), bias: biasLine(journalText), book: bookLines(fresh, d.asset), race: raceLine(race.standing()) })));
+          pay(cfg.managerModel, m.usage, "vol-review");
+          return text(m);
+        },
+        rerun: async (prefix) => { run = addStats(run, await runTier(anthropic, { ...tierIn, header: `${prefix}${header}`, state: await desk.state() })); }, // a fresh state: the seed of the first get_state must not predate the first run's orders
+      });
+    } catch (e) {
+      journal(`follow-up of the required decisions failed: ${String((e as Error).message).slice(0, 200)}`);
+    }
+  }
   lastEval.set(evalFp());
   ledger.escalated(); // only now: a run that threw above leaves lastEscalationAt and the count alone
   const { final, iterations, input, cacheWrite, cached, output, searches, thesisUpdates } = run;
@@ -293,7 +319,23 @@ async function breakevenPass(desk: DeskClient, cached: { positions: Position[]; 
 
 /** Cheap loop, no LLM: allMids every pollSeconds, desk state every STATE_MS. Resolves with the reason to tick. Paused = idle. */
 /** What woke the agent, and the scheduled moments (event / session keys) it covers: they are marked done only once the tick for them has completed. */
-interface Wake { wake: string; keys: string[] }
+interface Wake { wake: string; keys: string[]; /** the assets whose volatility wake this is: marked fired once its tick completes, retried if it does not */ vols?: string[] }
+
+const volNext = new Map<string, number>(); // asset -> the earliest time its 1h candles are read again: once per closed candle, or after a failure
+/** The volatility signals on the last closed 1h candle of each asset. Reads the candles (free API) once per asset per closed candle. */
+async function volWakes(now: number): Promise<VolSignal[]> {
+  const { volExpansionAtr: k, volCooldownMin: cooldownMin } = ctl.cfg, out: VolSignal[] = [];
+  await Promise.all(ASSET_IDS.map(async (asset) => {
+    if (now < (volNext.get(asset) ?? 0)) return;
+    try {
+      const closed1h = closedOnly(await fetchCandles(asset, "1h", 48, { timeoutMs: 5_000 }), "1h", now), last = closed1h.at(-1);
+      volNext.set(asset, last ? last.t + 2 * 3_600_000 : now + VOL_RETRY_MS); // the next candle closes then
+      const s = volSignals({ asset, closed1h, now, k, lastFiredAt: ledger.state.volFiredAt[asset] ?? null, cooldownMin });
+      if (s) out.push(s);
+    } catch { volNext.set(asset, now + VOL_RETRY_MS); }
+  }));
+  return out;
+}
 
 async function waitForWake(desk: DeskClient, last: Snap): Promise<Wake> {
   const lastPnl: Record<string, number> = {}; // last seen unrealized P&L per "asset side", for a close alert
@@ -333,10 +375,12 @@ async function waitForWake(desk: DeskClient, last: Snap): Promise<Wake> {
       const quiet = quietAssets(reg, [...full, ...orders]);
       const tickSec = anyActive(reg) ? activeTickSeconds : quietTickSeconds; // scheduled backstop: often while a market is active, rarely when all are quiet
       const reason = wakeReason({ tickSec, movePct, moveAtr, approachAtr, nearPct, minGapSec }, last, { at, mids, positions }, [...levels, ...thesis], { atr, quiet, armed, thesisSeen, sessionOf: (a) => sessionKey(at, a, ledger.state.events), brackets: wakeBrackets(findBrackets(orders)), missed: missedAt, justOpened: justOpened(at, ledger.state.events) });
-      if (reason) {
-        const alert = positionAlert(reason, mids, full, lastPnl); // opened / closed / changed: a phone alert from what this poll already holds
+      const vols = await volWakes(at);
+      if (reason || vols.length) {
+        const alert = reason && positionAlert(reason, mids, full, lastPnl); // opened / closed / changed: a phone alert from what this poll already holds
         if (alert) notify(alert);
-        return { wake: reason, keys: [] };
+        const wake = [reason, ...vols.map(volWake)].filter((w): w is string => !!w && !(w === "scheduled" && vols.length > 0)).join(" | ");
+        return { wake, keys: [], vols: vols.map((v) => v.asset) };
       }
     } catch (e) {
       console.error("poll failed:", (e as Error).message); // transient: keep polling, the scheduled tick still comes
@@ -372,12 +416,14 @@ async function main() {
   setInterval(() => void ctl.beat(), BEAT_MS / 3).unref(); // throttled to BEAT_MS; keeps the card live through long ticks
   let next: Wake | null = { wake: "startup", keys: [] };
   while (Date.now() < END.getTime()) {
+    let handled = false;
     if (next && !ctl.paused) { // checked right before the tick: a pause that landed while waiting wins
-      const { wake, keys } = next;
+      const { wake, keys, vols = [] } = next;
       try {
         const r = await tick(anthropic, desk, wake);
         await ctl.beat(r.beat ?? undefined, true); // null = nothing decided: only a light beat
-        if (r.handled) ledger.markDone(keys); // a dropped wake (budget, cap) leaves its moments pending: they come round again
+        handled = r.handled;
+        if (handled) { ledger.markDone(keys); for (const a of vols) ledger.markVol(a); } // a dropped wake (budget, cap) leaves its moments pending: they come round again
       } catch (e) {
         // Keep the loop alive; exchange-side SL/TP protect positions meanwhile. The wake's scheduled moments stay pending too.
         const msg = `${(e as Error).name}: ${String((e as Error).message).slice(0, 200)}`;
@@ -386,6 +432,7 @@ async function main() {
         await ctl.beat({ at: new Date().toISOString(), wake, stopReason: `error: ${msg}`.slice(0, TEXT_MAX.stopReason) }, true);
       }
     }
+    if (next && !handled) for (const a of next.vols ?? []) volNext.set(a, Date.now() + VOL_RETRY_MS); // a volatility wake that no model saw (dropped, paused, failed) is read again soon
     if (ONCE) return;
     next = await waitForWake(desk, await snapshot(desk));
   }

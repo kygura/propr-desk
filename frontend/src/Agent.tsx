@@ -16,6 +16,7 @@ const LABELS: Record<(typeof KEYS)[number], string> = {
   minEntryOffsetPct: "Min entry offset from mid (%)", levelTolerancePct: "Level tolerance (%)", minStopAtr: "Min stop (x 4h ATR)", minRR: "Min reward:risk",
   minConfidence: "Min confidence score (0-5)", catalystHorizonH: "Catalyst horizon (h)",
   maxNewEntriesPerDay: "Max new entries per day", reentryCooldownMin: "Re-entry cooldown after stop-out (min)",
+  volExpansionAtr: "Volatility wake: 1h range (x ATR14)", volCooldownMin: "Volatility wake cooldown per asset (min)",
   softPersist: "Soft trigger persists (wakes)", softCooldownMin: "Soft trigger cooldown (min)", maxEscalationsPerHour: "Max escalations per hour",
 };
 const when = (iso: string) => new Date(iso).toLocaleString("en-GB", { hour12: false, month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
