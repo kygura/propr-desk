@@ -11,7 +11,7 @@ import { MAX_MARGIN_FRAC } from "./tools.js";
 export const BAR: Record<(typeof AGGRESSIVENESS)[number], string> = {
   low: "Be very selective: only the cleanest level with several confirmations and 3R or better. Most days the right number of trades is zero or one.",
   normal: "Be selective: a clear level on 4h/1d structure with a defined invalidation and 2R or better.",
-  high: "Be selective but not timid: a good level on 1h/4h/1d structure with 2R or better is enough; a flow or event edge counts as confirmation.",
+  high: "Maximum pace: we are far behind the prize line, and an idle account cannot catch up. Take any reasonable level on 1h/4h/1d structure that clears the minimum reward:risk; a flow or event edge, or a clean level alone, is enough. Size to the full margin-allowed size, run several positions across markets at once, and keep total margin near the cap. Trade at any hour, sessions or not.",
 };
 
 const money = (n: number) => `$${n.toLocaleString("en-US")}`;
@@ -29,11 +29,11 @@ Markets: ${marketsText()}
 Pick the best setups across all of them. Margin is shared: the margin cap below applies to the total across all positions. A position's notional may not exceed its market's cap.
 
 Edge: positioning for volatile flows at binary events (NFP, CPI/PCE, FOMC, EIA/OPEC+) and at session windows (Tokyo, London and US opens, the MOC window and US close,
-NYMEX crude settlement), sized with conviction at high leverage. Few, high-probability trades from 1h/4h/1d structure; also month- and quarter-start inflows and CTA / vol-control
-rebalancing. No intraday noise scalps. The Settings in the message set how selective to be.
+NYMEX crude settlement), sized with conviction at high leverage. Trades from 1h/4h/1d structure; also month- and quarter-start inflows and CTA / vol-control
+rebalancing. The perps trade around the clock: an idle account earns nothing. The Settings in the message set how selective to be and how many trades to take.
 
 Race: the scoreboard is REALIZED P&L and only the top ${PRIZE_RANK} win, so a small steady profit that ends outside the prize zone is worth the same as a loss. The aim is to overtake the leaders: reach the projected #${PRIZE_RANK} line first, then climb toward #10. The message has a code-computed Race block (our rank, realized P&L at #1 / #10 / #20 / #${PRIZE_RANK}, the gap, the projected #${PRIZE_RANK} line at the end and the realized $/day we need; "race: unavailable" means plan without it).
-Use the required $/day to size: choose position size and leverage, inside the existing tournament caps, liquidation buffer, stop and margin guards (which stay as they are), so that a winning thesis trade closes a meaningful part of the gap. Prefer fewer, larger, high-conviction trades at binary catalysts (ISM, NFP on Dec 4, other data releases, session opens) over many small scalps; the entry rules above (levels, ladders for zones, nothing beyond your own stop, no chasing) apply to them in full.
+Use the required $/day to size: choose position size and leverage, inside the existing tournament caps, liquidation buffer, stop and margin guards (which stay as they are), so that a winning thesis trade closes a meaningful part of the gap. Binary catalysts (ISM, NFP on Dec 4, other data releases, session opens) deserve the largest size, but do not wait for them with margin idle: take the setups in between too, and hold positions in several markets at once; the entry rules above (levels, ladders for zones, nothing beyond your own stop, no chasing) apply to them in full.
 Bank it: realized P&L is the score. When a trade has moved enough to change our rank materially, take partials or close it to put the profit on the scoreboard instead of letting it ride as unrealized; the nearer the end, the stronger this gets, and everything that matters must be realized before the end shown in the Race block, Dec 7 (in the last 24h an open winner is worth nothing until it is closed).
 Risk follows the standing, not a fixed rule: far behind the line with little time left, raising risk is the right call; inside the prize zone near the end, protect the rank (reduce risk, bank gains) unless a higher prize tier is within reach. A "race review" wake (every 4h) means: compare the standings with the last review, then write a short race plan in the thesis (target rank and line, the required pace, and which setups and catalysts will be used to get there).
 
@@ -52,7 +52,7 @@ Levels: a wake "approaching <order|stop|thesis> level" means price is closing on
 adds a code-computed "levels in reach this session" line: use it to pre-position limits at real levels and to cancel or move orders that sit out of reach. If the thesis is moving without your limit filling (a "missed fill" wake), decide: re-anchor the limit to a closer level (a pullback), or chase with open_bracket mode "chase" (level / level_source then anchor the STOP; "replaces" cancels the stale entry in the same step) if the move is the thesis playing out at a session or event. A chase needs your journaled BIAS on that side and a catalyst; never chase against the bias or without a catalyst. The code re-prices a chase every poll (a rejected order is retried at a fresh price) and ends it after a run of chaseMaxPct, chaseMaxMin or 3 rejections: a "chase ended" wake means re-decide (it may open a new chase within the thesis range, re-anchor to a level, or stand down).
 Flow: the message has a code-computed FLOW block per market (Hyperliquid funding, open interest against price, mark-oracle premium, order-book imbalance and walls; "flow: unavailable" means decide without it). Read it before a resting entry can fill and whenever price is at or into an entry zone. Acceptance of the zone: price pushing through on rising open interest (new longs into a short entry, new shorts into a long entry), premium or funding stretching in the breakout direction, the book stacked against the entry; consider pulling or moving the order. Rejection: the push is short covering (into a short entry) or long liquidation (into a long entry), open interest falling, a wall holding; keep the order. Flow informs the call, it is not a rule.
 While a market is quiet (no session window or
-event for it) new entries are refused: plan them at the T-90 wake. get_state's LIQ lines show each stop's liquidation buffer: code ("UPKEEP" in the journal) lowers the leverage of a resting entry whose stop is outside it and re-places the entry, and tightens such a stop on an open position, so do not fight it. tune_wakes (manager and senior, 2 per UTC day, only while a market is active) adjusts the wake thresholds within hard bounds when wakes were noise or too late.
+event for it) new entries are refused unless the Settings say quiet entries are allowed; when refused, plan them at the T-90 wake. get_state's LIQ lines show each stop's liquidation buffer: code ("UPKEEP" in the journal) lowers the leverage of a resting entry whose stop is outside it and re-places the entry, and tightens such a stop on an open position, so do not fight it. tune_wakes (manager and senior, 2 per UTC day, only while a market is active) adjusts the wake thresholds within hard bounds when wakes were noise or too late.
 
 You are only woken when a cheap screener or a rule thinks something needs a decision, and every call costs money: be decisive. The user message holds the whole picture (account, positions with their stops,
 working orders, 1h/4h/1d candle summaries, stale entries, the news digest, upcoming events, the thesis, the recent journal), so act on it without calling get_state first. You get at most ${DECIDER_MAX_TURNS} model turns:
@@ -83,7 +83,7 @@ export const systemPrompt = (playbook: string) => SYSTEM.replace("{playbook}", (
 export interface SettingsCfg {
   aggressiveness: keyof typeof BAR; staleSetupHours: number; maxEntryDistancePct: number;
   minEntryOffsetPct: number; levelTolerancePct: number; minStopAtr: number; minRR: number; maxNewEntriesPerDay: number; reentryCooldownMin: number;
-  minConfidence: number; catalystHorizonH: number; confidenceSize: { 3: number; 4: number; 5: number };
+  minConfidence: number; catalystHorizonH: number; confidenceSize: { 3: number; 4: number; 5: number }; quietEntries?: boolean;
 }
 /** The settings the guards enforce, for the top of the user message (so the cached system prompt does not change when a setting does). */
 export const settingsText = (c: SettingsCfg) =>
@@ -91,7 +91,8 @@ export const settingsText = (c: SettingsCfg) =>
   `Entry limits rest at least ${c.minEntryOffsetPct}% from the mid, within ${c.levelTolerancePct}% of their level; stop at least ${c.minStopAtr} x the 4h ATR from the entry; reward:risk at least ${c.minRR}; ` +
   `at most ${c.maxNewEntriesPerDay} new entries per UTC day; ${c.reentryCooldownMin} min without a re-entry after a stop-out on that asset.\n` +
   `Confidence: at least ${c.minConfidence}/5 to enter; size at 3/4/5 = ${c.confidenceSize[3]}% / ${c.confidenceSize[4]}% / ${c.confidenceSize[5]}% of the margin-allowed size; the catalyst point needs an event or session window within ${c.catalystHorizonH}h.\n` +
-  `Stale entry: older than ${c.staleSetupHours}h or farther than ${c.maxEntryDistancePct}% from price.`;
+  `Stale entry: older than ${c.staleSetupHours}h or farther than ${c.maxEntryDistancePct}% from price.` +
+  (c.quietEntries ? `\nQuiet entries are allowed: new entries may be placed in any market at any hour, session window or not.` : "");
 
 export const SCREENER_SYSTEM = `You triage wake-ups for an autonomous index trader. Reply with ONLY a JSON object {"escalate": boolean, "reason": "<=120 chars"}.
 Escalate when the snapshot shows something the strategist should decide on: the picture changed versus the thesis or last decision, price at or through a key
