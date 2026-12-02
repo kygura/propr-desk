@@ -1,7 +1,7 @@
 import { readState, stateIssues, writeAtomic } from "./atomic.js";
 import { hostname } from "node:os";
 import { z } from "zod";
-import { CONFIG_BOUNDS } from "../../backend/src/limits.js";
+import { CONFIG_BOUNDS, TEXT_MAX } from "../../backend/src/limits.js";
 import { agentConfigSchema, DEFAULT_CONFIG, type BudgetInfo, type EntryRecord } from "../../backend/src/schema.js";
 import type { AgentConfig, DeskClient, Heartbeat } from "../../client/src/index.js";
 import pkg from "../package.json" with { type: "json" };
@@ -53,6 +53,20 @@ const wireConfig = agentConfigSchema.extend({
   chaseMaxMin: shape.chaseMaxMin.default(CONFIG_BOUNDS.chaseMaxMin.def),
 });
 const replySchema = z.object({ config: wireConfig, conflict: z.boolean().optional() });
+
+/** Clip every text field to the desk's TEXT_MAX: one over-long field (a wake reason is built from live data) makes the desk reject the whole heartbeat. The journal tail keeps its newest end. */
+export function clipHeartbeat<T extends Partial<Heartbeat>>(b: T): T {
+  const out: any = { ...b };
+  for (const [k, max] of Object.entries(TEXT_MAX) as [keyof typeof TEXT_MAX, number][]) {
+    const v = out[k];
+    if (typeof v !== "string" || v.length <= max) continue;
+    out[k] = k === "journalTail" ? v.slice(-max) : `${v.slice(0, max - 1)}…`;
+  }
+  return out;
+}
+
+/** The desk refused the report itself (validation 400, too large 413): resending it unchanged can only fail again. */
+const rejected = (e: unknown) => { const s = (e as { status?: unknown })?.status; return s === 400 || s === 413; };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export interface ControlOptions {
@@ -96,8 +110,9 @@ export function createControl(desk: Pick<DeskClient, "agentHeartbeat">, envDry: 
   async function send(extra?: Partial<Heartbeat>): Promise<boolean> {
     lastBeat = Date.now();
     const body = { at: new Date().toISOString(), host: host(), version: pkg.version, ...(opts.budget && { budget: opts.budget() }), ...(opts.events && { events: opts.events() }), ...(opts.sessions && { sessions: opts.sessions() }), ...(opts.regime && { regime: opts.regime() }), ...(opts.recentEntries && { recentEntries: opts.recentEntries() }), ...(stateIssues() && { degraded: stateIssues() }), ...(extra ?? pending) } as Heartbeat;
+    const clipped = clipHeartbeat(body);
     try {
-      const reply = replySchema.safeParse(await desk.agentHeartbeat(body));
+      const reply = replySchema.safeParse(await desk.agentHeartbeat(clipped));
       if (!reply.success) throw new Error("unexpected heartbeat reply");
       cfg = reply.data.config;
       persist();
@@ -110,7 +125,11 @@ export function createControl(desk: Pick<DeskClient, "agentHeartbeat">, envDry: 
       }
       return true;
     } catch (e) {
-      if (extra?.wake) pending = extra; // resend with the next beat
+      if (rejected(e)) {
+        // Keep beating: drop the report the desk refused instead of resending it with every beat (which kept the agent stale and deaf to pause).
+        if (extra?.wake || pending) log(`desk refused a tick report (${(e as Error).message}): dropped so heartbeats resume`);
+        pending = null;
+      } else if (extra?.wake) pending = extra; // network / desk down: resend with the next beat
       console.error("heartbeat failed, keeping last config:", (e as Error).message);
       return false;
     }

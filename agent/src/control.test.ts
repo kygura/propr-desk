@@ -3,8 +3,8 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentConfig } from "../../client/src/index.js";
-import { DEFAULT_CONFIG } from "../../backend/src/schema.js";
-import { BEAT_MS, createControl, envConfig, host } from "./control.js";
+import { DEFAULT_CONFIG, heartbeatSchema, TEXT_MAX } from "../../backend/src/schema.js";
+import { BEAT_MS, clipHeartbeat, createControl, envConfig, host } from "./control.js";
 
 // A fake desk: replies with `config` or throws while `down`; records every heartbeat body.
 let config: AgentConfig, down: boolean, conflict: boolean, sent: any[], lines: string[];
@@ -283,4 +283,49 @@ test("a corrupt saved config is moved aside and the agent starts paused, not on 
     expect(c.paused).toBe(true);
   } finally { console.error = quiet; clearIssues(); }
   expect(readdirSync(d).some((n) => n.startsWith("agent-config.json.corrupt-"))).toBe(true);
+});
+
+test("an over-long wake reason is clipped to the desk's limit instead of failing the heartbeat", async () => {
+  const c = createControl(desk, false, opts());
+  const wake = "SP500 7398.45 approaching thesis level 7398 (0.0 ATR) | ".repeat(10);
+  expect(wake.length).toBeGreaterThan(TEXT_MAX.wake);
+  expect(await c.beat({ at: new Date().toISOString(), wake, decision: "x".repeat(TEXT_MAX.decision + 50), journalTail: `old ${"y".repeat(TEXT_MAX.journalTail)} newest` }, true)).toBe(true);
+  const b = sent.at(-1);
+  expect(b.wake.length).toBe(TEXT_MAX.wake);
+  expect(b.wake.startsWith("SP500 7398.45")).toBe(true);
+  expect(b.decision.length).toBe(TEXT_MAX.decision);
+  expect(b.journalTail.length).toBe(TEXT_MAX.journalTail);
+  expect(b.journalTail.endsWith("newest")).toBe(true);
+  expect(heartbeatSchema.safeParse(b).success).toBe(true); // the desk's own schema accepts it
+});
+
+test("clipHeartbeat leaves fields within the limits untouched", () => {
+  const b = { wake: "scheduled", decision: "hold", stopReason: null, at: "2026-12-02T00:00:00.000Z" };
+  expect(clipHeartbeat(b)).toEqual(b);
+});
+
+test("a tick report the desk refuses (400) is dropped, so the next beats go through", async () => {
+  const strict = {
+    agentHeartbeat: async (b: any) => {
+      sent.push(b);
+      if (b.wake) throw Object.assign(new Error("wake: invalid"), { status: 400 });
+      return { config, conflict };
+    },
+  };
+  const c = createControl(strict, false, opts());
+  expect(await c.beat({ at: new Date().toISOString(), wake: "scheduled" }, true)).toBe(false);
+  clock += BEAT_MS;
+  expect(await c.beat()).toBe(true); // light beat: the refused report is not resent
+  expect(sent.at(-1).wake).toBeUndefined();
+  expect(lines.some((l) => l.includes("desk refused a tick report"))).toBe(true);
+});
+
+test("a desk that is down (no status) still gets the tick report resent", async () => {
+  const c = createControl(desk, false, opts());
+  down = true;
+  await c.beat({ at: new Date().toISOString(), wake: "scheduled" }, true);
+  down = false;
+  clock += BEAT_MS;
+  expect(await c.beat()).toBe(true);
+  expect(sent.at(-1).wake).toBe("scheduled");
 });
