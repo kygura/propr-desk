@@ -6,7 +6,10 @@ export const COMP_START = Date.parse("2026-11-30T14:30:00Z");
 export const COMP_END = Date.parse("2026-12-07T23:59:00Z");
 export const COMP_END_TEXT = "2026-12-07T23:59Z";
 export const PRIZE_RANK = 55;
-export const LINE_RANKS = [1, 10, 20, PRIZE_RANK] as const;
+export const TARGET_RANK = 1;
+export const LINE_RANKS = [1, 3, 10, 20, PRIZE_RANK] as const;
+/** The climb, lowest first: the prize line, then the higher tiers, then the target. */
+export const CHECKPOINTS = [PRIZE_RANK, 10, 3, TARGET_RANK] as const;
 export const REFRESH_MS = 60 * 60_000; // standings change by the minute upstream; hourly is enough to plan on
 export const RETRY_MS = 5 * 60_000; // after a failed pull
 const DAY = 86_400_000, HOUR = 3_600_000;
@@ -65,11 +68,15 @@ export function renderRace({ now, board, fetchedAt, history, staleNote }: RaceIn
   out.push(`Realized P&L by rank: ${LINE_RANKS.filter((r) => lines[r] !== undefined).map((r) => `#${r} ${usd(lines[r]!)}`).join(" | ")}${pace55 ? ` | #${PRIZE_RANK} line rising ~${usd(pace55.perDay)}/day (${pace55.basis === "observed" ? "last day" : "average since the start"})` : ""}.`);
   if (me) {
     const gap = (r: number) => (lines[r] === undefined ? null : `${usd(lines[r]! - me.realizedPnl)} to #${r}`);
-    out.push(`Gap: ${[gap(PRIZE_RANK), gap(10)].filter(Boolean).join(", ")}.`);
-    if (p55 !== undefined && pace55) {
-      const proj = projectLine(p55, pace55.perDay, now), need = requiredPerDay(me.realizedPnl, proj, now), el = (now - COMP_START) / DAY;
-      out.push(`Projected #${PRIZE_RANK} line at the end ~${usd(proj)}: we need ${need === null ? "n/a" : `~${usd(need)} realized per day`}${el > 0.05 ? ` (we have averaged ${usd(me.realizedPnl / el)}/day so far)` : ""}.`);
-    }
+    out.push(`Gap: ${CHECKPOINTS.map(gap).filter(Boolean).join(", ")}.`);
+    const est = CHECKPOINTS.flatMap((r) => {
+      const l = lines[r], pace = l === undefined ? null : linePace(history, r, l, now);
+      if (l === undefined || !pace) return [];
+      const need = requiredPerDay(me.realizedPnl, projectLine(l, pace.perDay, now), now);
+      return [`#${r} ~${usd(projectLine(l, pace.perDay, now))} (we need ${need === null ? "n/a" : `~${usd(need)}/day`})`];
+    });
+    const el = (now - COMP_START) / DAY;
+    if (est.length) out.push(`Straight-line estimate of each line at the end, if it keeps its pace: ${est.join(" | ")}${el > 0.05 ? `; we have averaged ${usd(me.realizedPnl / el)}/day so far` : ""}. Target: #${TARGET_RANK}.`);
   }
   const top = board.rows.filter((r) => r.rank <= 10);
   if (top.length) {

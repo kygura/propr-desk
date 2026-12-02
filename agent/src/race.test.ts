@@ -16,7 +16,7 @@ const rows = (scale = 1) => Array.from({ length: 60 }, (_, i) => row(i + 1, Math
 const board = (scale = 1, me: Standing | null = { ...row(812, 450), unrealizedPnl: -30 }): Leaderboard => ({ total: 3665, snapshotAt: "x", rows: rows(scale), me });
 
 test("linesOf picks the cutoff ranks", () => {
-  expect(linesOf(rows())).toEqual({ 1: 60_000, 10: 54_600, 20: 48_600, 55: 27_600 });
+  expect(linesOf(rows())).toEqual({ 1: 60_000, 3: 58_800, 10: 54_600, 20: 48_600, 55: 27_600 });
   expect(linesOf([row(1, 5)])).toEqual({ 1: 5 });
 });
 
@@ -44,10 +44,12 @@ test("the block: time left, rank, cutoffs, gaps, projected line and the pace we 
   const need = (proj - 450) / ((COMP_END - T) / DAY);
   expect(t).toContain("standings pulled 11:40Z, 20m old");
   expect(t).toContain("Time left 5d 11h (ends 2026-12-07T23:59Z). Us: #812 of 3665, realized +$450, unrealized -$30.");
-  expect(t).toContain("#1 +$60.0K | #10 +$54.6K | #20 +$48.6K | #55 +$27.6K");
+  expect(t).toContain("#1 +$60.0K | #3 +$58.8K | #10 +$54.6K | #20 +$48.6K | #55 +$27.6K");
   expect(t).toContain(`#55 line rising ~+$${(pace / 1e3).toFixed(1)}K/day (average since the start)`);
-  expect(t).toContain("Gap: +$27.1K to #55, +$54.1K to #10.");
-  expect(t).toContain(`Projected #55 line at the end ~+$${(proj / 1e3).toFixed(1)}K: we need ~+$${(need / 1e3).toFixed(1)}K realized per day`);
+  const k = (n: number) => `+$${(n / 1e3).toFixed(1)}K`;
+  expect(t).toContain(`Gap: ${k(27_600 - 450)} to #55, ${k(54_600 - 450)} to #10, ${k(58_800 - 450)} to #3, ${k(60_000 - 450)} to #1.`);
+  expect(t).toContain(`Straight-line estimate of each line at the end, if it keeps its pace: #55 ~${k(proj)} (we need ~${k(need)}/day) | #10 `);
+  expect(t).toContain("Target: #1.");
   expect(t.split("\n").length).toBeLessThanOrEqual(7);
   expect(t).not.toContain("urn:");
 });
