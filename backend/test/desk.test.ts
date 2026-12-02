@@ -73,7 +73,7 @@ beforeEach(() => {
       if (u.includes("/orders?")) return Response.json({ data: working.filter((o) => o.status === new URL(u).searchParams.get("status")) });
       if (u.includes("/leaderboard/competitions/")) {
         const r = { rank: "812", userId: "urn:prp-user:secret", username: "nca", realizedPnl: "450.5", unrealizedPnl: "-30", equity: "50420", marginUsed: "1000" };
-        return Response.json(u.endsWith("/me") ? { competitionId: "c", data: [{ ...r, accountId: "a" }] } : { data: [{ ...r, rank: "1", username: "top" }], total: 3665, snapshotAt: "2026-12-02T12:00:00Z" });
+        return Response.json(u.endsWith("/me") ? { competitionId: "c", data: [{ ...r, accountId: "a" }] } : { data: [{ ...r, rank: "1", username: "top" }, { ...r, rank: "2", username: "garbled", realizedPnl: undefined }], total: 3665, snapshotAt: "2026-12-02T12:00:00Z" });
       }
       if (u.endsWith("/leverage-limits/effective")) return Response.json({ defaults: { crypto: 2, index: 5 }, overrides: { "xyz:SP500": 10 } });
       if (u.includes("/margin-config/")) {
@@ -516,7 +516,7 @@ test("foreign Origin on JSON POST is rejected before reaching Propr", async () =
 });
 
 describe("leaderboard", () => {
-  test("read-only GETs with the key and a User-Agent; numbers parsed, no user ids on the wire", async () => {
+  test("read-only GETs with the key and a User-Agent; numbers parsed, garbled rows dropped, no user ids on the wire", async () => {
     const cookie = await login();
     const res = await app.request("/api/leaderboard", { headers: { cookie } });
     expect(res.status).toBe(200);

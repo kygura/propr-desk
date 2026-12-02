@@ -307,7 +307,7 @@ async function waitForWake(desk: DeskClient, last: Snap): Promise<Wake> {
     polledAt = Date.now();
     try {
       const at = polledAt, mids = await fetchMids();
-      await race.sample(); // the standings, at most once an hour: keeps the history the race block's pace comes from
+      void race.sample(); // not awaited: a hung leaderboard must not delay the stop/breakeven passes below. The standings, at most once an hour: keeps the history the race block's pace comes from
       await flow.sample(); // keeps the open interest history the flow block compares against (one call per 4 minutes at most)
       if (at - stateAt >= STATE_MS) {
         ({ positions, levels, full, orders } = await fetchDesk(desk));

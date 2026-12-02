@@ -94,7 +94,9 @@ export function createRace(fetchBoard: FetchBoard, now: () => number = Date.now)
   let failedAt = -Infinity, failure = "";
 
   /** Pull when the snapshot is older than REFRESH_MS (and the last failure older than RETRY_MS). Never throws. */
-  async function refresh(): Promise<void> {
+  let inflight: Promise<void> | null = null;
+  const refresh = (): Promise<void> => (inflight ??= pull().finally(() => { inflight = null; }));
+  async function pull(): Promise<void> {
     const t = now();
     if ((board && t - board.at < REFRESH_MS) || t - failedAt < RETRY_MS) return;
     try {

@@ -72,7 +72,11 @@ const COMPETITION = "1m-max-trading-tournament";
 /** One leaderboard row, numbers parsed; userId (an urn) is dropped on purpose. */
 export interface Standing { rank: number; username: string; realizedPnl: number; unrealizedPnl: number; equity: number; marginUsed: number }
 export interface Leaderboard { total: number; snapshotAt: string; rows: Standing[]; me: Standing | null }
-const standing = (r: any): Standing => ({ rank: Number(r.rank), username: String(r.username ?? "?").slice(0, 40), realizedPnl: Number(r.realizedPnl), unrealizedPnl: Number(r.unrealizedPnl), equity: Number(r.equity), marginUsed: Number(r.marginUsed) });
+const standing = (r: any): Standing | null => {
+  const s: Standing = { rank: Number(r.rank), username: String(r.username ?? "?").slice(0, 40), realizedPnl: Number(r.realizedPnl), unrealizedPnl: Number(r.unrealizedPnl), equity: Number(r.equity), marginUsed: Number(r.marginUsed) };
+  // A garbled number must drop the row, never become a silent +$0 the agent reads as the prize line.
+  return [s.rank, s.realizedPnl, s.unrealizedPnl, s.equity, s.marginUsed].every(Number.isFinite) ? s : null;
+};
 
 /** The competition's top 60 by realized P&L plus our own row (read-only GETs). */
 export async function getLeaderboard(): Promise<Leaderboard> {
@@ -80,7 +84,7 @@ export async function getLeaderboard(): Promise<Leaderboard> {
     propr("GET", `/leaderboard/competitions/${COMPETITION}?limit=60&offset=0`),
     propr("GET", `/leaderboard/competitions/${COMPETITION}/me`),
   ]);
-  const rows = (Array.isArray(board.data) ? board.data : []).map(standing);
+  const rows = (Array.isArray(board.data) ? board.data : []).map(standing).filter((r: Standing | null): r is Standing => r !== null);
   const mine = Array.isArray(me.data) && me.data[0] ? standing(me.data[0]) : null;
   return { total: Number(board.total) || rows.length, snapshotAt: String(board.snapshotAt ?? ""), rows, me: mine };
 }
