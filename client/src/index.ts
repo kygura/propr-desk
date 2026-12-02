@@ -1,5 +1,6 @@
 import type { z } from "zod";
 import type { AgentConfig, AgentView, bracketSchema, cancelSchema, closeSchema, configPatchSchema, Heartbeat, leverageSchema, moveStopSchema, reduceSchema } from "../../backend/src/schema.js";
+import type { Leaderboard } from "../../backend/src/propr.js";
 import { ulid } from "../../backend/src/ulid.js";
 import type { LeverageEntry, LeverageInfo, MutationResult, State } from "../../frontend/src/api.js";
 
@@ -15,6 +16,7 @@ export type CloseArgs = Body<typeof closeSchema>;
 export type CancelArgs = z.input<typeof cancelSchema>; // cancel has no clientId: cancelling twice is harmless
 export type LeverageArgs = z.input<typeof leverageSchema>; // PUT is idempotent: no clientId
 export type { AgentConfig, AgentView, Heartbeat };
+export type { Leaderboard, Standing } from "../../backend/src/propr.js";
 export type ConfigPatch = z.input<typeof configPatchSchema>;
 
 export const DEFAULT_URL = "https://propr-desk-xi.vercel.app";
@@ -102,6 +104,7 @@ export function createClient({ baseUrl, password }: ClientOptions) {
     moveStop: (a: MoveStopArgs) => mutate("/move-stop", a),
     close: (a: CloseArgs) => mutate("/close", a),
     cancel: (a: CancelArgs) => call<MutationResult>("/cancel", a),
+    leaderboard: () => call<Leaderboard>("/leaderboard"),
     leverage: () => call<LeverageEntry[]>("/leverage"),
     setLeverage: (a: LeverageArgs) => call<MutationResult>("/leverage", a, "PUT"),
     agent: () => call<AgentView>("/agent"),

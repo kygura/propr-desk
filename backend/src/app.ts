@@ -158,6 +158,8 @@ app.get("/state", async (c) => {
   return c.json({ account, positions, orders, mids });
 });
 
+app.get("/leaderboard", async (c) => c.json(await propr.getLeaderboard()));
+
 async function liveMid(a: z.infer<typeof asset>): Promise<number> {
   const mid = (await propr.getMids())[a]!;
   if (!Number.isFinite(mid)) throw new propr.UpstreamError(502, "No live mid price available");

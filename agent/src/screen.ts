@@ -38,7 +38,7 @@ export function levelsNear(s: Book, nearPct: number): { key: string; asset: stri
  * HARD triggers go to the senior decider at once: a position that opened, changed or closed, a manual tick, a narrative flip, a move of 0.8% or more.
  * SOFT ones (a stop or order level near price, a stale entry, a smaller move, the quiet backstop) are debounced by their key and go to the manager.
  */
-export type TriggerKind = "fill-open-close" | "fill-change" | "event" | "session" | "flip" | "manual" | "bigmove" | "first" | "stop" | "level" | "stale" | "move" | "quiet" | "approach" | "upkeep" | "missed" | "chase";
+export type TriggerKind = "fill-open-close" | "fill-change" | "event" | "session" | "race" | "flip" | "manual" | "bigmove" | "first" | "stop" | "level" | "stale" | "move" | "quiet" | "approach" | "upkeep" | "missed" | "chase";
 /** `to: "manager"`: a hard trigger that starts with the manager (which can still hand over) instead of the senior. `asset`: the market it is about (soft triggers of a quiet market are dropped). */
 export interface Trigger { tier: "hard" | "soft"; kind: TriggerKind; key: string; reason: string; asset?: string; to?: "manager" }
 
@@ -66,6 +66,7 @@ export function triggers(i: TriggerIn): Trigger[] {
   for (const w of wakes) if (w.kind === "upkeep") out.push({ tier: "hard", kind: "upkeep", key: `upkeep:${w.text}`, reason: w.text }); // a safety problem the code cannot fix itself
   if (i.mode === "restricted") return out;
   for (const w of wakes) if (w.kind === "event" || w.kind === "session") out.push({ tier: "hard", kind: w.kind, key: `scheduled:${w.text}`, reason: w.text }); // a scheduled catalyst or session window: plan before, react after
+  for (const w of wakes) if (w.kind === "race") out.push({ tier: "hard", kind: "race", key: `race:${w.text}`, reason: w.text }); // the 4-hourly race review: re-plan against the standings (not cap-exempt: a cap hit leaves it pending for a retry)
   if (i.flip) out.push({ tier: "hard", kind: "flip", key: i.flip, reason: i.flip });
   if (wakes.some((w) => w.kind === "manual")) out.push({ tier: "hard", kind: "manual", key: "manual", reason: "manual tick" });
   const big = isBigMove(i.wake);

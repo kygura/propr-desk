@@ -68,6 +68,23 @@ export async function getMids(): Promise<Record<string, number>> {
   return Object.fromEntries(ASSET_IDS.map((a) => [a, Number(d[a])])) as Record<Asset, number>;
 }
 
+const COMPETITION = "1m-max-trading-tournament";
+/** One leaderboard row, numbers parsed; userId (an urn) is dropped on purpose. */
+export interface Standing { rank: number; username: string; realizedPnl: number; unrealizedPnl: number; equity: number; marginUsed: number }
+export interface Leaderboard { total: number; snapshotAt: string; rows: Standing[]; me: Standing | null }
+const standing = (r: any): Standing => ({ rank: Number(r.rank), username: String(r.username ?? "?").slice(0, 40), realizedPnl: Number(r.realizedPnl), unrealizedPnl: Number(r.unrealizedPnl), equity: Number(r.equity), marginUsed: Number(r.marginUsed) });
+
+/** The competition's top 60 by realized P&L plus our own row (read-only GETs). */
+export async function getLeaderboard(): Promise<Leaderboard> {
+  const [board, me] = await Promise.all([
+    propr("GET", `/leaderboard/competitions/${COMPETITION}?limit=60&offset=0`),
+    propr("GET", `/leaderboard/competitions/${COMPETITION}/me`),
+  ]);
+  const rows = (Array.isArray(board.data) ? board.data : []).map(standing);
+  const mine = Array.isArray(me.data) && me.data[0] ? standing(me.data[0]) : null;
+  return { total: Number(board.total) || rows.length, snapshotAt: String(board.snapshotAt ?? ""), rows, me: mine };
+}
+
 export async function getAccount() {
   const a = await propr("GET", `/accounts/${accountId()}`);
   return {

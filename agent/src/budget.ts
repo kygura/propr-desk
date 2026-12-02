@@ -2,6 +2,7 @@ import { readState, writeAtomic } from "./atomic.js";
 import type { Seen } from "./entries.js";
 import type { BudgetInfo, EntryRecord } from "../../backend/src/schema.js";
 import { dueSessions } from "./sessions.js";
+import { dueRace } from "./race.js";
 import { blackoutEvent, dueEvents, EVENT_WAKES_PER_DAY, mergeEvents, type EventRec, type ParsedEvent } from "./events.js";
 
 /** USD per million tokens. Cache writes are the 5-minute TTL (1.25x input), reads 0.1x. Haiku 5.5 doubles-and-more above a 100K prompt. */
@@ -94,7 +95,8 @@ export function createLedger(file: string | null, now: () => number = Date.now) 
       const fresh = (key: string) => (t - (triedAt.get(key) ?? -Infinity) >= RETRY_MS ? key : null);
       const events = l.eventWakesToday >= EVENT_WAKES_PER_DAY ? [] : dueEvents(l.events, t).flatMap((d) => { const key = fresh(eventKey(d.event, d.phase)); return key ? [{ key, reason: d.reason }] : []; });
       const sessions = dueSessions(t, new Set(Object.keys(l.sessionsFired))).flatMap((d) => { const key = fresh(d.key); return key ? [{ key, reason: d.reason }] : []; });
-      const due = [...events, ...sessions];
+      const race = dueRace(t, new Set(Object.keys(l.sessionsFired))).flatMap((d) => { const key = fresh(d.key); return key ? [{ key, reason: d.reason }] : []; });
+      const due = [...events, ...sessions, ...race];
       for (const d of due) triedAt.set(d.key, t);
       return due;
     },

@@ -21,6 +21,7 @@ import { createFingerprintStore, fingerprint, skipReason } from "./gate.js";
 import { createChaser, createChaseStore, parseBias, type ChaseStore } from "./chase.js";
 import { levelsInReach, thesisLevels } from "./levels.js";
 import { createFlow } from "./flow.js";
+import { COMP_END, createRace } from "./race.js";
 import { applyTune, TUNE_KEYS, TUNES_PER_DAY, type TuneCfg } from "./tune.js";
 import { dedupeStale, wakeBrackets } from "./ladder.js";
 import { createUpkeep, findBrackets } from "./upkeep.js";
@@ -42,7 +43,7 @@ const ONCE = process.argv.includes("--once");
 const ENV_DRY = process.env.DRY_RUN === "1";
 const STATE_MS = 120_000; // desk state (positions + working orders) is polled at most this often
 const IDLE_MS = 5_000; // while waiting, config changes (pause, tick now) are noticed this fast
-const END = new Date("2026-12-07T20:00:00Z"); // ponytail: hardcoded competition end, confirm the exact time on the site
+const END = new Date(COMP_END); // the competition end (race.ts)
 
 let ctl!: Control; // set in main(), so importing this module has no side effects
 let ledger!: LedgerHandle; // spend per UTC day, also set in main()
@@ -107,6 +108,7 @@ const thesisLevelsNow = (mids: Record<string, number>): Level[] => { try { retur
 
 const gate = createSoftGate();
 const flow = createFlow(); // funding / open interest / book from Hyperliquid, with its own OI history ring
+let race!: ReturnType<typeof createRace>; // the standings through the desk; set in main()
 const escalationTimes: number[] = []; // when the LLM was last woken, for the hourly cap
 let breakevens!: BreakevenStore; // set in main()
 let upkeep!: ReturnType<typeof createUpkeep>; // set in main()
@@ -221,11 +223,11 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
 
   const tickStart = new Date().toISOString();
   const left = END.getTime() - nowMs;
-  const flowText = await flow.block({ // only now, for the run that will read it: never throws, a failure reads "flow: unavailable"
+  const [flowText, raceText] = await Promise.all([flow.block({ // only now, for the run that will read them: never throw, a failure reads "flow: unavailable" / "race: unavailable"
     book: new Set([...state.positions.map((p) => p.asset), ...state.orders.map((o) => o.asset)]),
     orderPxs: state.orders.map((o) => Number(o.price ?? o.triggerPrice)).filter((p) => p > 0),
-  });
-  const header = `Competition ends in ${Math.floor(left / 86_400_000)}d ${Math.floor((left % 86_400_000) / 3_600_000)}h. Escalated because: ${why}\n\n${settingsText(cfg)}\n\n${snapshotText}\n\n${flowText}\n\n` +
+  }), race.block()]);
+  const header = `Competition ends in ${Math.floor(left / 86_400_000)}d ${Math.floor((left % 86_400_000) / 3_600_000)}h. Escalated because: ${why}\n\n${settingsText(cfg)}\n\n${snapshotText}\n\n${flowText}\n\n${raceText}\n\n` +
     `Full thesis (THESIS.md, may be stale):\n${loadThesis(playbook)}\n\nRecent journal:\n${tail(15)}\n`;
   const baseTools = (seed?: typeof state) => makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS, seed, breakeven: breakevens, rules: entryRules(), chase: chases, tune: ONCE ? undefined : tuneCtx(desk) })
     .map((t) => betaZodTool({ name: t.name, description: t.description, inputSchema: t.inputSchema, run: t.run }));
@@ -305,6 +307,7 @@ async function waitForWake(desk: DeskClient, last: Snap): Promise<Wake> {
     polledAt = Date.now();
     try {
       const at = polledAt, mids = await fetchMids();
+      await race.sample(); // the standings, at most once an hour: keeps the history the race block's pace comes from
       await flow.sample(); // keeps the open interest history the flow block compares against (one call per 4 minutes at most)
       if (at - stateAt >= STATE_MS) {
         ({ positions, levels, full, orders } = await fetchDesk(desk));
@@ -355,6 +358,7 @@ async function main() {
   breakevens = createBreakevenStore(join(STATE_DIR, "breakeven.json"));
   ctl = createControl(desk, ENV_DRY, { stateFile: CONFIG_FILE, offline: ONCE, journal, budget: () => ledger.info(ctl.cfg.dailyBudgetUsd), recentEntries: () => ledger.state.entryLog.slice(-5), sessions: () => nextSessions(Date.now(), 4), regime: () => regimeLine(regimeNow()), events: () => ledger.upcoming(5).map((e) => ({ at: new Date(e.t).toISOString().slice(0, 16) + "Z", name: e.name.slice(0, 100), markets: e.markets.slice(0, 100) })) });
   const moveStop = makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS }).find((t) => t.name === "move_stop")!;
+  race = createRace(() => desk.leaderboard());
   lastEval = createFingerprintStore(join(STATE_DIR, "last-eval.json"));
   chases = createChaseStore(join(STATE_DIR, "chases.json"));
   chaser = createChaser({ client: desk, store: chases, cfg: () => ctl.cfg, journal, fail: noteIssue, escalate: (why) => { upkeepWake ??= why; } });

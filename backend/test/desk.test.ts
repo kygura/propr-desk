@@ -71,6 +71,10 @@ beforeEach(() => {
       if (call.method === "POST" && u.endsWith("/orders")) return place(call.body);
       if (call.method === "POST" && u.endsWith("/cancel")) return Response.json({}, { status: 201 });
       if (u.includes("/orders?")) return Response.json({ data: working.filter((o) => o.status === new URL(u).searchParams.get("status")) });
+      if (u.includes("/leaderboard/competitions/")) {
+        const r = { rank: "812", userId: "urn:prp-user:secret", username: "nca", realizedPnl: "450.5", unrealizedPnl: "-30", equity: "50420", marginUsed: "1000" };
+        return Response.json(u.endsWith("/me") ? { competitionId: "c", data: [{ ...r, accountId: "a" }] } : { data: [{ ...r, rank: "1", username: "top" }], total: 3665, snapshotAt: "2026-12-02T12:00:00Z" });
+      }
       if (u.endsWith("/leverage-limits/effective")) return Response.json({ defaults: { crypto: 2, index: 5 }, overrides: { "xyz:SP500": 10 } });
       if (u.includes("/margin-config/")) {
         if (call.method === "PUT") return Response.json({ configId: u.split("/").pop(), ...call.body, leverage: String(call.body.leverage) });
@@ -509,6 +513,27 @@ test("foreign Origin on JSON POST is rejected before reaching Propr", async () =
     body: JSON.stringify({ orderId: "urn:prp-order:abc" }),
   });
   expect(res.status).toBe(403);
+});
+
+describe("leaderboard", () => {
+  test("read-only GETs with the key and a User-Agent; numbers parsed, no user ids on the wire", async () => {
+    const cookie = await login();
+    const res = await app.request("/api/leaderboard", { headers: { cookie } });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      total: 3665, snapshotAt: "2026-12-02T12:00:00Z",
+      rows: [{ rank: 1, username: "top", realizedPnl: 450.5, unrealizedPnl: -30, equity: 50420, marginUsed: 1000 }],
+      me: { rank: 812, username: "nca", realizedPnl: 450.5, unrealizedPnl: -30, equity: 50420, marginUsed: 1000 },
+    });
+    const lb = proprCalls().filter((c) => c.url.includes("/leaderboard/"));
+    expect(lb.map((c) => c.method)).toEqual(["GET", "GET"]);
+    expect(lb[0]!.url).toContain("/leaderboard/competitions/1m-max-trading-tournament?limit=60&offset=0");
+    expect(lb[0]!.headers["X-API-Key"]).toBe("test-key");
+    expect(lb[0]!.headers["User-Agent"]).toBe("propr-desk/1.0");
+  });
+  test("needs a session", async () => {
+    expect((await app.request("/api/leaderboard")).status).toBe(401);
+  });
 });
 
 describe("leverage", () => {

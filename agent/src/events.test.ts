@@ -98,15 +98,15 @@ test("the ledger offers T-90 / T+10 until their tick completes; a handled one is
   expect(l.upcoming()).toHaveLength(1);
   expect(l.peekDue()).toEqual([]);
   now = NFP - 89 * MIN;
-  const pre = l.peekDue();
+  const pre = l.peekDue().filter((d) => d.key.startsWith("event|")); // (the race review is on its own clock)
   expect(pre.map((d) => d.reason)).toEqual(["event T-90: NFP (indices, gold) at 2026-12-04T13:30Z"]);
-  expect(l.peekDue()).toEqual([]); // handed out: not offered again at once
+  expect(l.peekDue().filter((d) => d.key.startsWith("event|"))).toEqual([]); // handed out: not offered again at once
   now += 6 * MIN;
-  expect(l.peekDue().map((d) => d.reason)).toEqual(pre.map((d) => d.reason)); // its tick was dropped (cap, budget, error): retried after 5 minutes
+  expect(l.peekDue().filter((d) => d.key.startsWith("event|")).map((d) => d.reason)).toEqual(pre.map((d) => d.reason)); // its tick was dropped (cap, budget, error): retried after 5 minutes
   l.markDone(pre.map((d) => d.key));
   now += 6 * MIN;
-  expect(l.peekDue()).toEqual([]);
-  expect(createLedger(f, () => now).peekDue()).toEqual([]); // and after a restart
+  expect(l.peekDue().filter((d) => d.key.startsWith("event|"))).toEqual([]);
+  expect(createLedger(f, () => now).peekDue().filter((d) => d.key.startsWith("event|"))).toEqual([]); // and after a restart
   now = NFP - 20 * MIN;
   expect(l.blackout()?.name).toBe("NFP");
   now = NFP + 12 * MIN;
