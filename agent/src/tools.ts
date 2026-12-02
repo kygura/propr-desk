@@ -16,6 +16,7 @@ import { accountText } from "./screen.js";
 import { chasePrice, parseBias, tickPx, type ChaseStore } from "./chase.js";
 import { notify } from "./notify.js";
 import { pickRung, type Band } from "./rung.js";
+import { planReclaim } from "./reclaim.js";
 import type { Outcome } from "./entries.js";
 import type { RaceStanding } from "./race.js";
 import { dutyKey, heldSide, JUDGMENT_CHECKS, VOL_CHECKS, type DutyRun } from "./vol.js";
@@ -31,7 +32,7 @@ const SEED_MS = 30_000;
 
 /** What the entry rules need from the outside: the live settings, candles, the event blackout and the day's entry / stop-out record. Unset = the rules are not applied (tests). */
 export interface EntryRules {
-  cfg: () => { minEntryOffsetPct: number; levelTolerancePct: number; minStopAtr: number; minRR: number; maxNewEntriesPerDay: number; reentryCooldownMin: number; minConfidence: number; catalystHorizonH: number; confidenceSize: { 3: number; 4: number; 5: number }; riskLadder?: Band[]; quietEntries?: boolean; chaseMaxSlipPct?: number; targetLeverage?: number };
+  cfg: () => { minEntryOffsetPct: number; levelTolerancePct: number; minStopAtr: number; minRR: number; maxNewEntriesPerDay: number; reentryCooldownMin: number; minConfidence: number; catalystHorizonH: number; /** a resting entry farther than this from the mid is stale: margin reclaim may take it whatever its rung. Unset = no distance rule */ maxEntryDistancePct?: number; confidenceSize: { 3: number; 4: number; 5: number }; riskLadder?: Band[]; quietEntries?: boolean; chaseMaxSlipPct?: number; targetLeverage?: number };
   /** The asset's activity regime now. Unset = no regime rule (tests). */
   regime?: (asset: AssetId) => Regime;
   candles?: (asset: string, interval: string, hours: number) => Promise<Candle[]>;
@@ -50,6 +51,8 @@ export interface EntryRules {
   digest: () => string | null;
   /** An entry was placed: keep its score for the Agent tab and the TUI. */
   logEntry: (e: EntryRecord) => void;
+  /** The risk-ladder rung of each resting entry (kept by code, as the desk keeps no note on an order): record the ones just placed, read one back. Unset = no margin reclaim. */
+  rungs?: { of: (orderId: string) => number | null; record: (orderIds: string[], rung: number) => void };
   /** The closed positions, newest first (the risk ladder's win / loss streaks). Unset = no history. */
   recentOutcomes?: () => Outcome[];
   /** Where we stand in the race, from the cached board. Unset or null = no goal step. */
@@ -233,6 +236,40 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
     throw new Error(`${releverHandover(r, to)}. ${r.status === "aborted" ? "Leverage is unchanged and a position appeared: check get_state and its stop. " : ""}Re-place the ones you still want with open_bracket, at a leverage the stop allows`);
   }
 
+  /**
+   * Free margin for a higher-rung entry: cancel resting entries of a lower rung, with no recorded rung, or stale by distance (never a position, its stop or take profit; see planReclaim).
+   * Never throws: a cancel that fails is journaled and the entry sizes to whatever margin there is. Returns the state read after the cancels and a line for the tool result.
+   * Dry run only journals what it would cancel; a paused agent does nothing.
+   */
+  async function reclaimMargin(s: State, need: number, rung: number, newAsset: string, side: "long" | "short", rules: EntryRules, levAll: LeverageEntry[], reason: string): Promise<{ s: State; txt: string }> {
+    const leverageOf = (asset: string) => { const e = levAll.find((l) => l.asset === asset); return e && leverageOk(e) ? e.leverage : null; };
+    const { groups } = planReclaim({ needMargin: need, rung, orders: s.orders.filter((o) => !chases?.all().some((j) => j.entryId === o.orderId)), mids: s.mids, leverageOf, rungOf: rules.rungs!.of, maxEntryDistancePct: rules.cfg().maxEntryDistancePct, exclude: { asset: newAsset, side } });
+    if (!groups.length || paused()) return { s, txt: "" };
+    const line = (g: (typeof groups)[number]) => `${g.asset} ${g.side} ${g.orderIds.length} order(s) R${g.rung ?? "none"} ${+g.distPct.toFixed(2)}% from price, freed ~$${Math.round(g.margin)} for ${newAsset} R${rung}`;
+    const text = (gs: typeof groups, head: string) => `\n${head} for this R${rung} entry (lower-rung or stale resting entries): ${gs.map((g) => `${g.asset} ${g.side} ${g.orderIds.length} order(s), ${g.why}, ~$${Math.round(g.margin)}`).join("; ")}`;
+    if (dry()) { for (const g of groups) journal(`RECLAIM (dry) would cancel ${line(g)}`); return { s, txt: text(groups, "margin that would be reclaimed (dry run)") }; }
+    const done: typeof groups = [];
+    for (const g of groups) {
+      let n = 0;
+      try {
+        for (const id of g.orderIds) { await cancelQuiet(client, id, `margin for a higher rung: ${reason}`.slice(0, 480)); breakeven?.dropOrder(id); n++; }
+        done.push(g);
+        journal(`RECLAIM cancel ${line(g)}`);
+      } catch (e) {
+        journal(`RECLAIM FAILED cancel ${g.asset} ${g.side}: ${n} of ${g.orderIds.length} order(s) cancelled, then: ${(e as Error).message}`);
+      }
+    }
+    let fresh = s;
+    try { fresh = await client.state(); } catch (e) { journal(`RECLAIM could not re-read the desk (${(e as Error).message}): sizing from the earlier state`); }
+    for (const g of done) { // an entry that filled meanwhile lost its legs with the cancel of its mate: look, as the replace path does
+      const moved = fresh.positions.some((p) => p.asset === g.asset && !s.positions.some((q) => q.positionId === p.positionId && q.quantity === p.quantity)) || fresh.orders.some((o) => o.asset === g.asset && o.status === "partially_filled" && !s.orders.some((x) => x.orderId === o.orderId && x.status === "partially_filled"));
+      if (!moved) continue;
+      const lev = leverageOf(g.asset) ?? 0, t = await afterTrouble({ client, journal, fail: noteIssue }, { asset: g.asset, from: lev, to: lev, brackets: findBrackets(s.orders).filter((b) => g.orderIds.includes(b.entryId)) }, new Set(), "reclaimed");
+      journal(`RECLAIM ${g.asset}: an entry filled meanwhile. ${t.emergency.length ? t.emergency.join("; ") : "Its position still has a stop."}`);
+    }
+    return { s: fresh, txt: done.length ? text(done, "margin reclaimed") : "" };
+  }
+
   return [
     {
       name: "get_state",
@@ -294,7 +331,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
         guardAsset(a.asset);
         const bad = qtyError(a.asset as AssetId, a.quantity);
         if (bad) throw new Error(bad);
-        const s = await client.state();
+        let s = await client.state(); // re-read once if margin is reclaimed
         const chase = a.mode === "chase", ladder = a.mode === "ladder";
         if (ladder) {
           if (a.entry_price !== undefined) throw new Error("a ladder takes zone_from / zone_to / rungs, not entry_price");
@@ -322,7 +359,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
         const beyond = ownStop === null ? undefined : (refs ?? [px]).find((r) => (a.side === "short" ? r >= ownStop : r <= ownStop));
         if (own && ownStop !== null && beyond !== undefined) throw new Error(`${ASSETS[id].label} already has a ${a.side} position (entry ${own.entryPrice}) with its stop at ${ownStop}: a ${a.side} entry at ${beyond} is ${a.side === "short" ? "above" : "below"} that stop and could only fill after the position is stopped out. Place it before the stop (or move the stop first), or skip it`);
         const verified = rules ? await checkEntryRules(rules, thesisFile, { ...a, entry_price: chase ? px : shape ? shape.px[0] : a.entry_price, ladder: shape ? { far: shape.px.at(-1)!, avg: shape.avg } : undefined }, mid(s, a.asset)) : null;
-        const cfg = (await client.leverage()).find((l) => l.asset === a.asset);
+        const levAll = await client.leverage(), cfg = levAll.find((l) => l.asset === a.asset);
         if (!cfg || !leverageOk(cfg)) throw new Error(`no leverage known for ${a.asset}${cfg && !leverageOk(cfg) ? `: ${cfg.error}` : ""}`);
         // The agent chooses the leverage (the schema requires it; a direct caller without one gets the highest at which the stop passes).
         const label = ASSETS[id].label, max = ASSETS[id].maxLeverage;
@@ -342,8 +379,9 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
         if (guard) throw new Error(`${guard}${hasPosition && asked !== lev ? ` (${label} has a position, so its leverage stays ${lev}x)` : ""}; ${best === null ? "no leverage fits this stop: move it" : `the highest leverage that passes for this stop is ${best}x`}`);
         // margin: what the resting brackets that get re-placed under the new leverage will need changes with it
         const gone = new Set(old.map((b) => b.entryId)); // the entries being replaced free their margin
-        const rel = relever ? findBrackets(s.orders).filter((b) => b.asset === a.asset && !gone.has(b.entryId)) : [];
-        const used = Number(s.account.totalInitialMargin) - old.reduce((x, b) => x + (b.qty * b.price) / cfg.leverage, 0) + rel.reduce((x, b) => x + (b.qty * b.price) / lev - (b.qty * b.price) / cfg.leverage, 0);
+        const usedOf = (st: State) => Number(st.account.totalInitialMargin) - old.reduce((x, b) => x + (b.qty * b.price) / cfg.leverage, 0) + (relever ? findBrackets(st.orders).filter((b) => b.asset === a.asset && !gone.has(b.entryId)) : []).reduce((x, b) => x + (b.qty * b.price) / lev - (b.qty * b.price) / cfg.leverage, 0);
+        let used = usedOf(s);
+        let reclaimTxt = "";
         // Confidence: scored in code, gates the entry and sizes it as a share of what the margin cap allows.
         let qty = a.quantity, conf: Confidence | null = null, sizeNote = "", rungTxt = "", rungTag = "";
         if (rules && verified) {
@@ -356,13 +394,28 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
           if (chase && !conf.factors.catalyst.ok) throw new Error(`a chase needs a catalyst: ${conf.factors.catalyst.why}`);
           if (conf.score < c.minConfidence) throw new Error(`confidence ${conf.score}/5 is below the minimum ${c.minConfidence}: ${lines}`);
           const dec = ASSETS[id].szDecimals, d = 10 ** dec;
+          // The risk ladder's rung is picked first: margin may be reclaimed for it before the entry is sized.
+          const band = c.riskLadder, per = Math.abs(px - a.stop);
+          let equity = accountEquity(s.account);
+          const picked = band && per > 0 ? pickRung({ score: conf.score, factors: conf.factors, outcomes: rules.recentOutcomes?.() ?? [], standing: rules.standing?.() ?? null, equity }) : null;
+          const share = sizeFraction(conf.score, c.confidenceSize);
+          if (band && picked && rules.rungs && share > 0) { // what the band's minimum needs (within the notional and market caps) against the free margin room: the shortfall is taken from lower-rung or stale resting entries
+            const { min, max } = band[picked.rung - 1]!;
+            const want = Math.ceil(((min / 100) * equity / per) * d - 1e-9) / d, most = Math.floor((((max / 100) * equity) / per) * d + 1e-9) / d;
+            const room = Math.max(0, ASSETS[id].capNotional - exposureUsd(id, s.positions, s.orders, s.mids));
+            const target = Math.min(want, Math.floor((MAX_ENTRY_NOTIONAL / px) * d + 1e-9) / d, Math.floor((room / px) * d + 1e-9) / d);
+            const need = target >= 1 / d && most >= 1 / d ? (target * px) / lev / share - Math.max(0, MAX_MARGIN_FRAC * equity - used) : 0; // the size is a share of the margin room, so the room must be 1 / share bigger
+            if (need > 0) {
+              const r = await reclaimMargin(s, need, picked.rung, a.asset, a.side, rules, levAll, a.reason);
+              s = r.s; used = usedOf(s); equity = accountEquity(s.account); reclaimTxt = r.txt;
+            }
+          }
           const allowed = Math.floor(marginQty(accountEquity(s.account), used, MAX_MARGIN_FRAC, lev, px, dec) * sizeFraction(conf.score, c.confidenceSize) * d + 1e-9) / d;
           if (allowed < 1 / d) throw new Error(`confidence ${conf.score}/5 allows no size: ${Math.round(sizeFraction(conf.score, c.confidenceSize) * 100)}% of the margin room is under one size tick (${lines})`);
           if (a.quantity > allowed) { qty = allowed; sizeNote = ` size cut from ${a.quantity} to ${allowed} (${Math.round(sizeFraction(conf.score, c.confidenceSize) * 100)}% of the margin-allowed size)`; }
           // The risk ladder: code picks the rung from the score, the streaks and the race; the order is raised to its band's min (never past what the margin, per-entry notional and market caps allow, so the raise itself never refuses the entry) and cut to its max.
-          const band = c.riskLadder, per = Math.abs(px - a.stop), equity = accountEquity(s.account);
-          if (band && per > 0) {
-            const { rung, steps } = pickRung({ score: conf.score, factors: conf.factors, outcomes: rules.recentOutcomes?.() ?? [], standing: rules.standing?.() ?? null, equity });
+          if (band && picked) {
+            const { rung, steps } = picked;
             const { min, max } = band[rung - 1]!, notes: string[] = [];
             const want = Math.ceil(((min / 100) * equity / per) * d - 1e-9) / d;
             const room = Math.max(0, ASSETS[id].capNotional - exposureUsd(id, s.positions, s.orders, s.mids));
@@ -459,6 +512,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
           rules?.releaseEntry();
           throw e;
         }
+        out += reclaimTxt;
         duties?.entered.add(a.asset); // placed, or paused / dry: the decider did decide to enter
         if (!placed) { rules?.releaseEntry(); return out; } // paused or dry: nothing was placed, the slot goes back
         const entryId = placed.orderIds[0]; // the bracket is entry, stop, take profit, in that order; a ladder lists its rung entries, nearest first
@@ -467,6 +521,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
           journal(`CHASE started ${a.side} ${a.asset} qty=${qty} limit ${px} SL ${a.stop} TP ${a.take_profit} ${lev}x`);
           notify({ priority: "high", tags: ["runner"], title: `${labelOf(a.asset)} ${a.side} chase started`, body: `qty ${qty} limit ${px}, stop ${a.stop}, TP ${a.take_profit}, ${lev}x` });
         }
+        if (rungTag && rules?.rungs) rules.rungs.record(split ? placed.orderIds : entryId ? [entryId] : [], Number(rungTag.slice(2))); // every entry order placed keeps its rung: the reclaim reads it back
         if (conf && entryId) rules?.logEntry({ orderId: entryId, asset: a.asset, side: a.side, score: conf.score, factors: FACTORS.filter((f) => conf!.factors[f].ok).join(","), qty: split ? split.reduce((x, r) => x + r.qty, 0) : qty, leverage: lev, at: new Date().toISOString() });
         if (a.breakeven_at !== undefined) {
           if (entryId) breakeven!.add(planFromOrder({ orderId: entryId, asset: a.asset, side: a.side, at: a.breakeven_at }, s.positions));

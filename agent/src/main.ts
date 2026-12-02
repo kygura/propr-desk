@@ -129,6 +129,7 @@ const entryRules = (): EntryRules => ({
   lastStopoutAt: (asset) => ledger.state.stopouts[asset] ?? null,
   digest: () => ledger.state.news?.text ?? null,
   logEntry: (e) => ledger.logEntry(e),
+  rungs: { of: (id) => ledger.rungOf(id), record: (ids, rung) => ledger.recordRungs(ids, rung) },
   recentOutcomes: () => [...ledger.state.outcomes].reverse(), // newest first
   standing: () => race?.standing() ?? null, // race is set in main(), after this object is built
   bias: () => (existsSync(JOURNAL) ? parseBias(readFileSync(JOURNAL, "utf8")) : null),
@@ -185,6 +186,7 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
     Promise.all(ASSET_IDS.map(async (a) => summarizeAsset(a, Object.fromEntries(await Promise.all(INTERVALS.map(
       (iv) => fetchCandles(a, iv, CANDLE_HOURS[iv]).then((rows) => [iv, rows] as const, () => [iv, []] as const)))))))
   ]);
+  ledger.pruneRungs(state.orders.map((o) => o.orderId)); // only the entries still resting keep a rung
   const reg = regimeNow(), quiet = quietAssets(reg, [...state.positions, ...state.orders]); // an asset with a position or order is never quiet for triggers
   // Nothing material changed since the last LLM evaluation (a scheduled tick), or a restart with the same orders and positions: skip the LLM and record a free tick.
   const thesisText = loadThesis(playbook);

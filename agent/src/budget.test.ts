@@ -127,3 +127,21 @@ test("entry slots are taken and given back atomically; the day's count resets at
   now = Date.UTC(2026, 11, 3, 0, 1);
   expect(l.state.entriesToday).toBe(0);
 });
+
+test("entry rungs are kept across a restart and the day roll, and pruned to the orders still resting", () => {
+  const file = join(mkdtempSync(join(tmpdir(), "rungs-")), "spend.json");
+  let t = Date.UTC(2026, 11, 2, 23, 0);
+  const a = createLedger(file, () => t);
+  a.recordRungs(["e1", "e2", "e3"], 4);
+  a.recordRungs([], 2);
+  expect(a.rungOf("e2")).toBe(4);
+  expect(a.rungOf("gone")).toBeNull();
+  const b = createLedger(file, () => t); // a restart
+  expect(b.rungOf("e1")).toBe(4);
+  t += 2 * 3_600_000; // the next UTC day
+  expect(b.rungOf("e3")).toBe(4);
+  b.pruneRungs(["e2", "other"]);
+  expect(b.rungOf("e1")).toBeNull();
+  expect(b.rungOf("e2")).toBe(4);
+  expect(createLedger(file, () => t).state.rungs).toEqual({ e2: 4 });
+});

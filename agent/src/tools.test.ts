@@ -1031,10 +1031,10 @@ describe("confidence score gates and sizes entries", () => {
   const small = () => ({ ...state({ balance: "10000", totalInitialMargin: "0" }) });
   let logged: EntryRecord[], entries: number, digest: string | null;
   const cfg = { minEntryOffsetPct: 0.1, levelTolerancePct: 0.15, minStopAtr: 0.5, minRR: 2, maxNewEntriesPerDay: 9, reentryCooldownMin: 120, minConfidence: 3, catalystHorizonH: 12, confidenceSize: { 3: 60, 4: 80, 5: 100 } };
-  const open = (o: { trend?: 1 | 0 | -1; mid?: number; cfg?: Partial<typeof cfg & { riskLadder: { min: number; max: number }[] }>; dry?: boolean; client?: DeskClient; outcomes?: number[] /* pnl, newest first */ } = {}) => {
+  const open = (o: { trend?: 1 | 0 | -1; mid?: number; cfg?: Partial<typeof cfg & { riskLadder: { min: number; max: number }[] }>; dry?: boolean; client?: DeskClient; outcomes?: number[] /* pnl, newest first */; rungs?: { of: (id: string) => number | null; record: (ids: string[], rung: number) => void } } = {}) => {
     const t = makeTools({
       client: o.client ?? fakeClient(small()), dry: () => o.dry ?? false, paused: () => false, journal: (l) => journal.push(l), thesisFile: thesisPath,
-      rules: { cfg: () => ({ ...cfg, ...o.cfg }), candles: mk(o.trend ?? 0, o.mid), now: () => NOW, blackout: () => null, events: () => [], entriesToday: () => entries, reserveEntry: () => true, releaseEntry: () => {}, lastStopoutAt: () => null, digest: () => digest, logEntry: (e) => void logged.push(e), recentOutcomes: () => (o.outcomes ?? []).map((pnl) => ({ asset: "xyz:SP500", side: "long" as const, pnl: pnl * 500, closedAt: 0 })) },
+      rules: { rungs: o.rungs, cfg: () => ({ ...cfg, ...o.cfg }), candles: mk(o.trend ?? 0, o.mid), now: () => NOW, blackout: () => null, events: () => [], entriesToday: () => entries, reserveEntry: () => true, releaseEntry: () => {}, lastStopoutAt: () => null, digest: () => digest, logEntry: (e) => void logged.push(e), recentOutcomes: () => (o.outcomes ?? []).map((pnl) => ({ asset: "xyz:SP500", side: "long" as const, pnl: pnl * 500, closedAt: 0 })) },
     }).find((x) => x.name === "open_bracket")!;
     return (i: object) => t.run(i);
   };
@@ -1214,6 +1214,92 @@ describe("confidence score gates and sizes entries", () => {
       const total = sent.reduce((x, c) => x + c.args.quantity, 0), avg = sent.reduce((x, c) => x + c.args.quantity * c.args.entryPrice, 0) / total;
       expect(total * (avg - 6930)).toBeLessThanOrEqual(0.12 * 10_000 + 1e-6);
       expect(out).toContain("rung R2 of 5");
+    });
+  });
+
+  describe("margin reclaim", () => {
+    const ladder = [{ min: 5, max: 8 }, { min: 10, max: 12 }, { min: 15, max: 18 }, { min: 20, max: 25 }, { min: 25, max: 35 }];
+    const wantQty = Math.ceil(((10 / 100) * 10_000 / 60) * 1000 - 1e-9) / 1000; // 3/5 -> R2: 10% of 10K at 60 a unit
+    /** A resting limit entry with its stop and take profit, as the desk lists it. */
+    const rest = (id: string, asset: string, side: "long" | "short", qty: number, price: number): State["orders"] => {
+      const group = `g-${id}`, open = side === "long" ? "buy" : "sell", close = side === "long" ? "sell" : "buy", stop = side === "long" ? price * 0.98 : price * 1.02, tp = side === "long" ? price * 1.05 : price * 0.95;
+      return [
+        { orderId: id, type: "limit", side: open, positionSide: side, status: "open", asset, quantity: String(qty), price: String(price), reduceOnly: false, orderGroupId: group },
+        { orderId: `${id}-sl`, type: "stop_market", side: close, positionSide: side, status: "open", asset, quantity: String(qty), triggerPrice: String(stop), reduceOnly: true, orderGroupId: group },
+        { orderId: `${id}-tp`, type: "take_profit_market", side: close, positionSide: side, status: "open", asset, quantity: String(qty), triggerPrice: String(tp), reduceOnly: true, orderGroupId: group },
+      ];
+    };
+    // 7900 of the 8000 margin cap used, by a WTI buy (10x: 2995) and a gold sell (20x: 2004) resting near the price
+    const book = () => [...rest("cl1", "xyz:CL", "long", 500, 59.9), ...rest("g1", "xyz:GOLD", "short", 10, 4008)];
+    const MARGIN: Record<string, number> = { cl1: 2995, g1: 2004 };
+    /** A desk whose book and used margin follow the cancels. */
+    const desk = () => {
+      const gone = new Set<string>(), base = small();
+      const client = {
+        ...fakeClient(),
+        state: async () => ({ ...base, account: { ...base.account, totalInitialMargin: String(7900 - [...gone].reduce((x, id) => x + (MARGIN[id] ?? 0), 0)) }, orders: book().filter((o) => !gone.has(o.orderId) && !gone.has(o.orderId.replace(/-(sl|tp)$/, ""))) }),
+        cancel: async (args: any) => (sent.push({ tool: "cancel", args }), gone.add(args.orderId), { ok: true as const, orderIds: [], notify: "queued" as const }),
+      } as DeskClient;
+      return client;
+    };
+    const cancels = () => sent.filter((c) => c.tool === "cancel").map((c) => c.args.orderId).sort();
+    let recorded: [string[], number][];
+    beforeEach(() => { recorded = []; });
+    const rungs = (known: Record<string, number> = {}) => ({ of: (id: string) => known[id] ?? null, record: (ids: string[], r: number) => void recorded.push([ids, r]) });
+
+    test("a higher-rung entry cancels the lower-rung and unranked resting entries, journals it, and sizes larger than without", async () => {
+      const without = await open({ client: desk(), cfg: { riskLadder: ladder } })({ ...order, quantity: 5 });
+      const small1 = sent.find((c) => c.tool === "bracket")!.args.quantity;
+      expect(without).not.toContain("reclaimed");
+      sent.length = 0; journal.length = 0;
+      const out = await open({ client: desk(), cfg: { riskLadder: ladder }, rungs: rungs({ cl1: 1 }) })({ ...order, quantity: 5 }); // CL at R1 (below R2), gold has no recorded rung
+      expect(cancels()).toEqual(["cl1", "g1"]);
+      const qty = sent.find((c) => c.tool === "bracket")!.args.quantity;
+      expect(qty).toBe(wantQty);
+      expect(qty).toBeGreaterThan(small1);
+      expect(journal.filter((l) => l.startsWith("RECLAIM cancel"))).toEqual([
+        expect.stringMatching(/^RECLAIM cancel xyz:GOLD short 1 order\(s\) Rnone 0\.\d+% from price, freed ~\$2004 for xyz:SP500 R2$/),
+        expect.stringMatching(/^RECLAIM cancel xyz:CL long 1 order\(s\) R1 0\.\d+% from price, freed ~\$2995 for xyz:SP500 R2$/),
+      ]);
+      expect(out).toContain("margin reclaimed for this R2 entry");
+      expect(out).toContain("xyz:CL long 1 order(s)");
+      expect(recorded).toEqual([[["o1"], 2]]); // the placed entry keeps its rung
+    });
+
+    test("a resting entry at an equal or higher rung, near the price, is protected", async () => {
+      const out = await open({ client: desk(), cfg: { riskLadder: ladder }, rungs: rungs({ cl1: 2, g1: 4 }) })({ ...order, quantity: 5 });
+      expect(cancels()).toEqual([]);
+      expect(journal.some((l) => l.startsWith("RECLAIM"))).toBe(false);
+      expect(out).not.toContain("reclaimed");
+      expect(sent.find((c) => c.tool === "bracket")!.args.quantity).toBeLessThan(wantQty); // sized to the little margin there is
+    });
+
+    test("a protected rung that is stale by distance is still taken", async () => {
+      await open({ client: desk(), cfg: { riskLadder: ladder, maxEntryDistancePct: 0.1 }, rungs: rungs({ cl1: 5, g1: 5 }) })({ ...order, quantity: 5 }); // both rest about 0.17% to 0.2% away
+      expect(cancels()).toEqual(["cl1", "g1"]);
+    });
+
+    test("a dry run cancels nothing, journals what it would, and sizes as if nothing was freed", async () => {
+      const out = await open({ client: desk(), dry: true, cfg: { riskLadder: ladder }, rungs: rungs() })({ ...order, quantity: 5 });
+      expect(sent).toEqual([]);
+      expect(journal.filter((l) => l.startsWith("RECLAIM (dry) would cancel"))).toHaveLength(2);
+      expect(out).toStartWith("DRY_RUN: not sent");
+      expect(out).toContain("would be reclaimed");
+      expect(recorded).toEqual([]); // nothing placed, no rung kept
+    });
+
+    test("a cancel that fails is journaled and the entry sizes to the margin there is", async () => {
+      const client = { ...desk(), cancel: async () => { throw new Error("desk busy"); } } as DeskClient;
+      const out = await open({ client, cfg: { riskLadder: ladder }, rungs: rungs() })({ ...order, quantity: 5 });
+      expect(journal.filter((l) => l.startsWith("RECLAIM FAILED cancel"))).toHaveLength(2);
+      expect(out).not.toContain("reclaimed");
+      expect(sent.find((c) => c.tool === "bracket")!.args.quantity).toBeLessThan(wantQty);
+    });
+
+    test("no rung map, no reclaim; no risk ladder, no reclaim", async () => {
+      await open({ client: desk(), cfg: { riskLadder: ladder } })({ ...order, quantity: 5 });
+      await open({ client: desk(), rungs: rungs() })({ ...order, quantity: 5 });
+      expect(cancels()).toEqual([]);
     });
   });
 });
