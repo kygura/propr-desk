@@ -2,11 +2,13 @@ import type { Order, Position } from "../../client/src/index.js";
 import { currentStop } from "./breakeven.js";
 
 /** A position as last seen, with its stop and the price then: kept across ticks and restarts to tell how it ended. */
-export interface Seen { asset: string; side: "long" | "short"; stop: number | null; mid: number | null; unrealizedPnl: number }
+export interface Seen { asset: string; side: "long" | "short"; stop: number | null; mid: number | null; unrealizedPnl: number; entry?: number; qty?: number }
+/** How a closed position ended: `pnl` is an estimate (exit vs entry), a win is pnl > 0. */
+export interface Outcome { asset: string; side: "long" | "short"; pnl: number; closedAt: number }
 export const NEAR_STOP_PCT = 0.5;
 
 export function snapshotSeen(positions: Position[], orders: Order[], mids: Record<string, number | undefined>): Seen[] {
-  return positions.filter((p) => Number(p.quantity) > 0).map((p) => ({ asset: p.asset, side: p.positionSide, stop: currentStop(p, orders), mid: mids[p.asset] ?? null, unrealizedPnl: Number(p.unrealizedPnl) }));
+  return positions.filter((p) => Number(p.quantity) > 0).map((p) => ({ asset: p.asset, side: p.positionSide, stop: currentStop(p, orders), mid: mids[p.asset] ?? null, unrealizedPnl: Number(p.unrealizedPnl), entry: Number(p.entryPrice), qty: Number(p.quantity) }));
 }
 
 const pctFrom = (a: number, b: number) => (Math.abs(a - b) / b) * 100;
@@ -27,4 +29,17 @@ export function detectStopouts(before: Seen[], after: Pick<Position, "asset" | "
     if (beyond || nearBefore) out.add(s.asset);
   }
   return [...out];
+}
+
+/**
+ * The outcome of every position that was seen before and is gone now. The desk gives no realized P&L here, so it is estimated: exit (the stop for a stop-out, else
+ * the price now) against the entry, times the size; a snapshot from before entry / size were kept falls back to the last unrealized P&L. `stopped` is detectStopouts' answer.
+ */
+export function detectCloses(before: Seen[], after: Pick<Position, "asset" | "positionSide" | "quantity">[], mids: Record<string, number | undefined>, stopped: string[], at: number): Outcome[] {
+  const open = new Set(after.filter((p) => Number(p.quantity) > 0).map((p) => `${p.asset} ${p.positionSide}`));
+  return before.filter((s) => !open.has(`${s.asset} ${s.side}`)).map((s) => {
+    const exit = stopped.includes(s.asset) && s.stop !== null ? s.stop : (mids[s.asset] ?? s.mid);
+    const pnl = exit !== null && s.entry && s.qty ? (s.side === "long" ? exit - s.entry : s.entry - exit) * s.qty : s.unrealizedPnl;
+    return { asset: s.asset, side: s.side, pnl, closedAt: at };
+  });
 }

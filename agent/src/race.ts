@@ -18,6 +18,8 @@ const PACE_WINDOW_MS = 24 * HOUR, MIN_PACE_SPAN_MS = 3 * HOUR; // the observed p
 export const RACE_EVERY_MS = 4 * HOUR, RACE_VALID_MS = HOUR; // race review wake: every 4h UTC (00, 04, ...), still due for an hour after its slot
 
 export type FetchBoard = () => Promise<Leaderboard>;
+/** Where we stand, from the cached board: the next checkpoint above us (null at #1) and the realized $ gap to its line (null when that line is not on the board). */
+export interface RaceStanding { rank: number; realizedPnl: number; nextCheckpoint: number | null; gapToNext: number | null; hoursLeft: number }
 /** The realized P&L at each cutoff rank, at one pull. */
 export interface Sample { t: number; lines: Partial<Record<number, number>> }
 
@@ -120,6 +122,13 @@ export function createRace(fetchBoard: FetchBoard, now: () => number = Date.now)
   return {
     /** Keep the history filling between escalations (the poll loop calls this; it is a no-op until an hour has passed). */
     sample: refresh,
+    /** Our standing from the cached board, or null without a board or our row. Sync: it never pulls. */
+    standing(): RaceStanding | null {
+      const me = board?.data.me;
+      if (!board || !me) return null;
+      const next = CHECKPOINTS.find((r) => r < me.rank) ?? null, line = next === null ? undefined : linesOf(board.data.rows)[next];
+      return { rank: me.rank, realizedPnl: me.realizedPnl, nextCheckpoint: next, gapToNext: line === undefined ? null : Math.max(0, line - me.realizedPnl), hoursLeft: Math.max(0, (COMP_END - now()) / HOUR) };
+    },
     /** The race block, or "race: unavailable". Never throws. */
     async block(): Promise<string> {
       await refresh();

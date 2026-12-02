@@ -236,13 +236,13 @@ test("an unwritable journal cannot break the agent", async () => {
 });
 
 test("a desk from before the newer settings existed still configures the agent (defaults)", async () => {
-  const { targetLeverage: _, newsEveryMinutes: _n, staleSetupHours: _s, maxEntryDistancePct: _d, aggressiveness: _a, dailyBudgetUsd: _b, maxQuietHours: _q, deciderModel: _m, deciderEffort: _e, managerModel: _mm, minConfidence: _mc, catalystHorizonH: _ch, confidenceSize: _cs, manualEntryRules: _mr, softPersist: _sp, softCooldownMin: _sc, maxEscalationsPerHour: _me, ...old } = { ...DEFAULT_CONFIG, movePct: 1 };
+  const { targetLeverage: _, newsEveryMinutes: _n, staleSetupHours: _s, maxEntryDistancePct: _d, aggressiveness: _a, dailyBudgetUsd: _b, maxQuietHours: _q, deciderModel: _m, deciderEffort: _e, managerModel: _mm, minConfidence: _mc, catalystHorizonH: _ch, confidenceSize: _cs, riskLadder: _rl, manualEntryRules: _mr, softPersist: _sp, softCooldownMin: _sc, maxEscalationsPerHour: _me, ...old } = { ...DEFAULT_CONFIG, movePct: 1 };
   config = old as AgentConfig;
   const ctl = createControl(desk, false, opts());
   await ctl.start();
   expect(ctl.cfg.movePct).toBe(1);
   expect(ctl.cfg.targetLeverage).toBe(DEFAULT_CONFIG.targetLeverage);
-  expect(ctl.cfg).toMatchObject({ aggressiveness: "high", newsEveryMinutes: 180, staleSetupHours: 6, maxEntryDistancePct: 0.6, dailyBudgetUsd: 40, maxQuietHours: 2, deciderModel: "claude-opus-5-5", deciderEffort: "medium", managerModel: "claude-sonnet-5-5", softPersist: 1, softCooldownMin: 30, maxEscalationsPerHour: 20, minRR: 1.5, maxNewEntriesPerDay: 12, minConfidence: 2, catalystHorizonH: 12, confidenceSize: { 3: 100, 4: 100, 5: 100 }, manualEntryRules: "strict" });
+  expect(ctl.cfg).toMatchObject({ aggressiveness: "high", newsEveryMinutes: 180, staleSetupHours: 6, maxEntryDistancePct: 0.6, dailyBudgetUsd: 40, maxQuietHours: 2, deciderModel: "claude-opus-5-5", deciderEffort: "medium", managerModel: "claude-sonnet-5-5", softPersist: 1, softCooldownMin: 30, maxEscalationsPerHour: 20, minRR: 1.5, maxNewEntriesPerDay: 12, minConfidence: 2, catalystHorizonH: 12, confidenceSize: { 3: 100, 4: 100, 5: 100 }, manualEntryRules: "strict", riskLadder: DEFAULT_CONFIG.riskLadder });
   config = { ...DEFAULT_CONFIG, targetLeverage: 12 };
   await ctl.beat({}, true);
   expect(ctl.cfg.targetLeverage).toBe(12);

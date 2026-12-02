@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { AGGRESSIVENESS, CONFIDENCE_SIZE_DEFAULT, CONFIG_BOUNDS, MIN_RISK_DEFAULT, DECIDER_EFFORTS, DECIDER_MODELS, leverageError, liquidationPrice, MAX_LEVERAGE, STOP_LIQ_SHARE, TEXT_MAX } from "./limits.js";
+import { AGGRESSIVENESS, CONFIDENCE_SIZE_DEFAULT, CONFIG_BOUNDS, RISK_LADDER_DEFAULT, DECIDER_EFFORTS, DECIDER_MODELS, leverageError, liquidationPrice, MAX_LEVERAGE, STOP_LIQ_SHARE, TEXT_MAX } from "./limits.js";
 import { ASSET_IDS, ASSETS, type AssetId } from "./assets.js";
 
 export const asset = z.enum(ASSET_IDS);
@@ -201,8 +201,8 @@ export const configSchema = z.object({
   catalystHorizonH: bounded("catalystHorizonH"),
   /** Share (%) of the margin-allowed size at confidence 3, 4 and 5: a higher score never gets less. */
   confidenceSize: z.object({ 3: z.number().min(1).max(100), 4: z.number().min(1).max(100), 5: z.number().min(1).max(100) }).refine((s) => s[3] <= s[4] && s[4] <= s[5], { message: "confidenceSize must not decrease with the score (3 <= 4 <= 5)" }),
-  /** Minimum risk (% of equity, entry to stop) of an agent entry at confidence 2 (or less), 3, 4 and 5: a smaller order is raised to it, within the margin and notional caps. 0 = no floor. */
-  minRiskPct: z.object({ 2: z.number().min(0).max(50), 3: z.number().min(0).max(50), 4: z.number().min(0).max(50), 5: z.number().min(0).max(50) }).refine((s) => s[2] <= s[3] && s[3] <= s[4] && s[4] <= s[5], { message: "minRiskPct must not decrease with the score (2 <= 3 <= 4 <= 5)" }),
+  /** The risk ladder: 5 rungs of { min, max } risk (% of equity, entry to stop). The agent's entry is sized into the band of the rung that code picks; bands never decrease from rung to rung. */
+  riskLadder: z.array(z.object({ min: z.number().min(0).max(50), max: z.number().min(0).max(50) }).refine((r) => r.min <= r.max, { message: "a rung's min must not exceed its max" })).length(5).refine((l) => l.every((r, i) => i === 0 || (r.min >= l[i - 1]!.min && r.max >= l[i - 1]!.max)), { message: "riskLadder must not decrease from rung to rung" }),
 });
 /** PUT body: any subset of the settings. tickNowAt is only set by POST /agent/tick-now. */
 export const configPatchSchema = configSchema.partial().strict().refine((p) => Object.keys(p).length > 0, { message: "no settings given" });
@@ -210,7 +210,7 @@ export const configPatchSchema = configSchema.partial().strict().refine((p) => O
 export const agentConfigSchema = configSchema.extend({ tickNowAt: z.string().nullable() });
 export type AgentConfig = z.infer<typeof agentConfigSchema>;
 export const DEFAULT_CONFIG: AgentConfig = {
-  paused: false, dryRun: false, tickNowAt: null, quietEntries: true, aggressiveness: "high", manualEntryRules: "strict", confidenceSize: { ...CONFIDENCE_SIZE_DEFAULT }, minRiskPct: { ...MIN_RISK_DEFAULT }, deciderModel: "claude-opus-5-5", deciderEffort: "medium", managerModel: "claude-sonnet-5-5",
+  paused: false, dryRun: false, tickNowAt: null, quietEntries: true, aggressiveness: "high", manualEntryRules: "strict", confidenceSize: { ...CONFIDENCE_SIZE_DEFAULT }, riskLadder: RISK_LADDER_DEFAULT.map((r) => ({ ...r })), deciderModel: "claude-opus-5-5", deciderEffort: "medium", managerModel: "claude-sonnet-5-5",
   ...(Object.fromEntries(Object.entries(CONFIG_BOUNDS).map(([k, b]) => [k, b.def])) as Record<keyof typeof CONFIG_BOUNDS, number>),
 };
 

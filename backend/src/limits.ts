@@ -58,8 +58,8 @@ export function liquidationPrice(side: "long" | "short", entry: number, leverage
 }
 /** Share (percent) of the margin-allowed size an entry may use at confidence 3, 4 and 5. */
 export const CONFIDENCE_SIZE_DEFAULT = { 3: 100, 4: 100, 5: 100 } as const;
-/** The agent's minimum risk per entry, in % of equity, by confidence score (2 or less uses 2): an entry sized under it is raised to it, within the margin and notional caps. */
-export const MIN_RISK_DEFAULT = { 2: 10, 3: 15, 4: 20, 5: 25 } as const;
+/** The risk ladder: five rungs, each the band of risk (entry to stop, in % of equity) an agent entry is sized into. Code picks the rung (agent/src/rung.ts); a smaller order is raised to the band's min, a bigger one cut to its max. */
+export const RISK_LADDER_DEFAULT = [{ min: 5, max: 8 }, { min: 10, max: 12 }, { min: 15, max: 18 }, { min: 20, max: 25 }, { min: 25, max: 35 }] as const;
 /** Models the decider may run on (alias ids), and its effort. */
 export const DECIDER_MODELS = ["claude-opus-5-5", "claude-sonnet-5-5"] as const;
 export const DECIDER_EFFORTS = ["low", "medium", "high"] as const;

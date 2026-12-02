@@ -76,6 +76,25 @@ test("cache: one pull per hour, the history grows, the observed pace shows once 
   expect(await r.block()).toContain("(last day)");
 });
 
+test("standing: from the cached board only; the next checkpoint above us and the realized gap to its line", async () => {
+  let now = T;
+  const r = createRace(async () => board(1, row(30, 50_000)), () => now);
+  expect(r.standing()).toBeNull(); // nothing pulled yet: standing never pulls
+  await r.block();
+  expect(r.standing()).toEqual({ rank: 30, realizedPnl: 50_000, nextCheckpoint: 10, gapToNext: 54_600 - 50_000, hoursLeft: (COMP_END - T) / H });
+  now += 10 * H;
+  expect(r.standing()!.hoursLeft).toBeCloseTo((COMP_END - T) / H - 10, 6);
+  const behind = createRace(async () => board(1, row(812, 450)), () => now);
+  await behind.block();
+  expect(behind.standing()).toMatchObject({ rank: 812, nextCheckpoint: 55, gapToNext: 27_600 - 450 });
+  const first = createRace(async () => board(1, row(1, 70_000)), () => now);
+  await first.block();
+  expect(first.standing()).toMatchObject({ rank: 1, nextCheckpoint: null, gapToNext: null });
+  const none = createRace(async () => board(1, null), () => now);
+  await none.block();
+  expect(none.standing()).toBeNull(); // not on the board
+});
+
 test("a failed pull shows the last good snapshot with its age; with none it is unavailable; it retries after 5 min only", async () => {
   let now = T, fail = false, n = 0;
   const r = createRace(async () => { n++; if (fail) throw new Error("desk down"); return board(); }, () => now);

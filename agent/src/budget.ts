@@ -1,5 +1,5 @@
 import { readState, writeAtomic } from "./atomic.js";
-import type { Seen } from "./entries.js";
+import type { Outcome, Seen } from "./entries.js";
 import type { BudgetInfo, EntryRecord } from "../../backend/src/schema.js";
 import { dueSessions } from "./sessions.js";
 import { dueRace } from "./race.js";
@@ -46,12 +46,13 @@ export interface Ledger {
   stopouts: Record<string, number>; // asset -> when its last stop-out was seen
   sessionsFired: Record<string, number>; // "<window>|<utc ms>|pre" -> when it woke the agent (kept for two days)
   entryLog: EntryRecord[]; // entries placed, newest last (the last 8 are kept)
+  outcomes: Outcome[]; // closed positions, newest last (the last 10 are kept): the risk ladder's win / loss streaks
   seen: Seen[]; // positions as last seen (with their stops), to recognise how one ended
   eventWakesToday: number; // event-driven hard wakes this UTC day (capped)
   corruptUntil: number | null; // the spend file was unreadable: treated as spent until this time (the next UTC midnight) or a user tick
 }
 const utcDay = (t: number) => new Date(t).toISOString().slice(0, 10);
-const fresh = (t: number, keep?: Pick<Ledger, "lastEscalationAt" | "news" | "pendingFlip" | "events" | "stopouts" | "sessionsFired" | "corruptUntil" | "seen" | "entryLog">): Ledger => ({ day: utcDay(t), usd: 0, calls: 0, screens: 0, escalations: 0, lastEscalationAt: keep?.lastEscalationAt ?? null, news: keep?.news ?? null, pendingFlip: keep?.pendingFlip ?? null, events: keep?.events ?? [], entriesToday: 0, tunesToday: 0, stopouts: keep?.stopouts ?? {}, sessionsFired: keep?.sessionsFired ?? {}, eventWakesToday: 0, corruptUntil: keep?.corruptUntil ?? null, seen: keep?.seen ?? [], entryLog: keep?.entryLog ?? [] });
+const fresh = (t: number, keep?: Pick<Ledger, "lastEscalationAt" | "news" | "pendingFlip" | "events" | "stopouts" | "sessionsFired" | "corruptUntil" | "seen" | "entryLog" | "outcomes">): Ledger => ({ day: utcDay(t), usd: 0, calls: 0, screens: 0, escalations: 0, lastEscalationAt: keep?.lastEscalationAt ?? null, news: keep?.news ?? null, pendingFlip: keep?.pendingFlip ?? null, events: keep?.events ?? [], entriesToday: 0, tunesToday: 0, stopouts: keep?.stopouts ?? {}, sessionsFired: keep?.sessionsFired ?? {}, eventWakesToday: 0, corruptUntil: keep?.corruptUntil ?? null, seen: keep?.seen ?? [], entryLog: keep?.entryLog ?? [], outcomes: keep?.outcomes ?? [] });
 
 const RETRY_MS = 5 * 60_000;
 const eventKey = (e: { t: number; name: string }, phase: "pre" | "post") => `event|${e.t}|${phase}|${e.name}`;
@@ -120,6 +121,7 @@ export function createLedger(file: string | null, now: () => number = Date.now) 
     releaseTune() { roll(); l.tunesToday = Math.max(0, l.tunesToday - 1); save(); },
     releaseEntry() { roll(); l.entriesToday = Math.max(0, l.entriesToday - 1); save(); },
     logEntry(e: EntryRecord) { roll(); l.entryLog = [...l.entryLog, e].slice(-8); save(); },
+    recordOutcomes(os: Outcome[]) { if (!os.length) return; roll(); l.outcomes = [...l.outcomes, ...os].slice(-10); save(); },
     setSeen(seen: Seen[]) { roll(); l.seen = seen; save(); },
     recordStopout(asset: string) { roll(); l.stopouts[asset] = now(); save(); },
     clearFlip() { roll(); if (l.pendingFlip) { l.pendingFlip = null; save(); } },

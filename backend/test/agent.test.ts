@@ -87,6 +87,18 @@ describe("confidence settings and recorded entries", () => {
     expect([await put({ manualEntryRules: "structural" }), await put({ manualEntryRules: "loose" })]).toEqual([200, 400]);
   });
 
+  test("the risk ladder: 5 rungs, min <= max, 0 to 50, never decreasing", async () => {
+    const c = await login();
+    expect(DEFAULT_CONFIG.riskLadder).toEqual([{ min: 5, max: 8 }, { min: 10, max: 12 }, { min: 15, max: 18 }, { min: 20, max: 25 }, { min: 25, max: 35 }]);
+    const put = async (riskLadder: unknown) => (await call("PUT", "/agent/config", c, { riskLadder })).status;
+    const rungs = (...r: [number, number][]) => r.map(([min, max]) => ({ min, max }));
+    const ok = rungs([5, 8], [10, 12], [15, 18], [20, 25], [25, 35]);
+    expect([await put(ok), await put(rungs([0, 0], [0, 0], [0, 0], [0, 0], [50, 50])), await put(ok.slice(0, 4)), await put([...ok, ok[4]])]).toEqual([200, 200, 400, 400]);
+    expect([await put(rungs([9, 8], [10, 12], [15, 18], [20, 25], [25, 35])), await put(rungs([5, 8], [10, 12], [15, 18], [20, 25], [25, 51])), await put(rungs([5, 8], [10, 12], [14, 18], [20, 25], [13, 35])), await put(rungs([5, 8], [10, 12], [15, 18], [20, 25], [25, 24]))]).toEqual([400, 400, 400, 400]);
+    expect(await put(rungs([5, 8], [10, 12], [15, 18], [20, 25], [25, 20]))).toBe(400); // max below min
+    expect(await put(rungs([5, 8], [10, 12], [15, 12], [20, 25], [25, 35]))).toBe(400); // a max that drops below the rung before
+  });
+
   test("a tick keeps the entries it placed; the live status keeps the last few", async () => {
     const c = await login();
     const e = { orderId: "o1", asset: "xyz:SP500", side: "long", score: 4, factors: "level,catalyst,narrative,rr", qty: 1.5, at: "2026-12-03T12:00:00.000Z" };

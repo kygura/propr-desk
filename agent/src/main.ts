@@ -13,7 +13,7 @@ import { runTier } from "./run.js";
 import { deciderParams, NEWS_MODEL, newsParams, SCREENER_MODEL, screenerParams } from "./requests.js";
 import { assembleDigest, narrativeFlips, withoutEvents } from "./narrative.js";
 import { eventLine, parseEvents } from "./events.js";
-import { detectStopouts, snapshotSeen } from "./entries.js";
+import { detectCloses, detectStopouts, snapshotSeen } from "./entries.js";
 import { decide } from "./decide.js";
 import { nextSessions } from "./sessions.js";
 import { anyActive, justOpened, quietAssets, regimeLine, regimes, sessionKey } from "./regime.js";
@@ -127,6 +127,8 @@ const entryRules = (): EntryRules => ({
   lastStopoutAt: (asset) => ledger.state.stopouts[asset] ?? null,
   digest: () => ledger.state.news?.text ?? null,
   logEntry: (e) => ledger.logEntry(e),
+  recentOutcomes: () => [...ledger.state.outcomes].reverse(), // newest first
+  standing: () => race?.standing() ?? null, // race is set in main(), after this object is built
   bias: () => (existsSync(JOURNAL) ? parseBias(readFileSync(JOURNAL, "utf8")) : null),
   regime: (asset: AssetId) => regimeNow()[asset],
 });
@@ -314,7 +316,9 @@ async function waitForWake(desk: DeskClient, last: Snap): Promise<Wake> {
         stateAt = at;
         thesis = thesisLevelsNow(mids);
         for (const [k, p] of Object.entries(Object.fromEntries(full.map((p) => [`${p.asset} ${p.positionSide}`, p])))) lastPnl[k] = Number(p.unrealizedPnl);
-        for (const asset of detectStopouts(ledger.state.seen, full, mids)) { // a position that ended at its stop: no quick re-entry
+        const stopped = detectStopouts(ledger.state.seen, full, mids);
+        ledger.recordOutcomes(detectCloses(ledger.state.seen, full, mids, stopped, at)); // every close, win or loss: the risk ladder reads the streak
+        for (const asset of stopped) { // a position that ended at its stop: no quick re-entry
           ledger.recordStopout(asset);
           const was = ledger.state.seen.find((x) => x.asset === asset);
           notify({ priority: "high", tags: ["octagonal_sign"], title: `${labelOf(asset)} stopped out`, body: `${was?.side ?? ""} position ended at its stop; price ${mids[asset] ?? "-"}, last uPnL ${was?.unrealizedPnl ?? "-"}`.replace(/\s+/g, " ") });

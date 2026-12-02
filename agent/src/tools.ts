@@ -4,7 +4,7 @@ import { z } from "zod";
 import { ASSET_IDS, ASSET_LIST, ASSETS, isAsset, labelOf, type AssetId } from "../../backend/src/assets.js";
 import { closedOnly, type Candle } from "../../backend/src/candles.js";
 import { atr, atrStopError, entryGuardError, extremeError, looserStopError, levelError, limitEntryError, rrError, SWING_BARS, swingLevels, thesisPrices, type LevelSource } from "../../backend/src/guards.js";
-import { factorsLine, FACTORS, marginQty, minRiskFrac, scoreEntry, scoreTag, sizeFraction, type Claims, type Confidence, type RiskMap } from "./confidence.js";
+import { factorsLine, FACTORS, marginQty, scoreEntry, scoreTag, sizeFraction, type Claims, type Confidence } from "./confidence.js";
 import { breakevenError, currentStop, planFromOrder, planFromPosition, type BreakevenStore } from "./breakeven.js";
 import { BLACKOUT_AFTER_MIN, BLACKOUT_BEFORE_MIN, eventForAsset, type EventRec } from "./events.js";
 import { candleLines, fetchCandles } from "./context.js";
@@ -15,6 +15,9 @@ import { accountEquity } from "../../backend/src/account.js";
 import { accountText } from "./screen.js";
 import { chasePrice, parseBias, tickPx, type ChaseStore } from "./chase.js";
 import { notify } from "./notify.js";
+import { pickRung, type Band } from "./rung.js";
+import type { Outcome } from "./entries.js";
+import type { RaceStanding } from "./race.js";
 import { thesisZones } from "./levels.js";
 import { avgPrice, findLadders, ladderLine, MAX_ZONE_ATR, partialRungs, zoneError, ladderShape, ladderView, splitLadder, withLadderMates, type Distribution } from "./ladder.js";
 import { afterTrouble, bracketsText, cancelQuiet, findBrackets, liqLines, maxLeverage, releverBrackets, releverHandover } from "./upkeep.js";
@@ -27,7 +30,7 @@ const SEED_MS = 30_000;
 
 /** What the entry rules need from the outside: the live settings, candles, the event blackout and the day's entry / stop-out record. Unset = the rules are not applied (tests). */
 export interface EntryRules {
-  cfg: () => { minEntryOffsetPct: number; levelTolerancePct: number; minStopAtr: number; minRR: number; maxNewEntriesPerDay: number; reentryCooldownMin: number; minConfidence: number; catalystHorizonH: number; confidenceSize: { 3: number; 4: number; 5: number }; minRiskPct?: RiskMap; quietEntries?: boolean; chaseMaxSlipPct?: number };
+  cfg: () => { minEntryOffsetPct: number; levelTolerancePct: number; minStopAtr: number; minRR: number; maxNewEntriesPerDay: number; reentryCooldownMin: number; minConfidence: number; catalystHorizonH: number; confidenceSize: { 3: number; 4: number; 5: number }; riskLadder?: Band[]; quietEntries?: boolean; chaseMaxSlipPct?: number };
   /** The asset's activity regime now. Unset = no regime rule (tests). */
   regime?: (asset: AssetId) => Regime;
   candles?: (asset: string, interval: string, hours: number) => Promise<Candle[]>;
@@ -46,6 +49,10 @@ export interface EntryRules {
   digest: () => string | null;
   /** An entry was placed: keep its score for the Agent tab and the TUI. */
   logEntry: (e: EntryRecord) => void;
+  /** The closed positions, newest first (the risk ladder's win / loss streaks). Unset = no history. */
+  recentOutcomes?: () => Outcome[];
+  /** Where we stand in the race, from the cached board. Unset or null = no goal step. */
+  standing?: () => RaceStanding | null;
 }
 
 export interface Ctx {
@@ -335,7 +342,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
         const rel = relever ? findBrackets(s.orders).filter((b) => b.asset === a.asset && !gone.has(b.entryId)) : [];
         const used = Number(s.account.totalInitialMargin) - old.reduce((x, b) => x + (b.qty * b.price) / cfg.leverage, 0) + rel.reduce((x, b) => x + (b.qty * b.price) / lev - (b.qty * b.price) / cfg.leverage, 0);
         // Confidence: scored in code, gates the entry and sizes it as a share of what the margin cap allows.
-        let qty = a.quantity, conf: Confidence | null = null, sizeNote = "";
+        let qty = a.quantity, conf: Confidence | null = null, sizeNote = "", rungTxt = "", rungTag = "";
         if (rules && verified) {
           const c = rules.cfg();
           conf = scoreEntry({
@@ -349,14 +356,24 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
           const allowed = Math.floor(marginQty(accountEquity(s.account), used, MAX_MARGIN_FRAC, lev, px, dec) * sizeFraction(conf.score, c.confidenceSize) * d + 1e-9) / d;
           if (allowed < 1 / d) throw new Error(`confidence ${conf.score}/5 allows no size: ${Math.round(sizeFraction(conf.score, c.confidenceSize) * 100)}% of the margin room is under one size tick (${lines})`);
           if (a.quantity > allowed) { qty = allowed; sizeNote = ` size cut from ${a.quantity} to ${allowed} (${Math.round(sizeFraction(conf.score, c.confidenceSize) * 100)}% of the margin-allowed size)`; }
-          // The risk floor: an order whose loss at the stop is under the score's share of equity is raised to it, but never past what the margin, per-entry notional and market caps allow (so the raise itself is never what refuses the entry).
-          const floor = minRiskFrac(conf.score, c.minRiskPct), per = Math.abs(px - a.stop);
-          if (floor > 0 && per > 0) {
-            const want = Math.ceil(((floor * accountEquity(s.account)) / per) * d - 1e-9) / d;
+          // The risk ladder: code picks the rung from the score, the streaks and the race; the order is raised to its band's min (never past what the margin, per-entry notional and market caps allow, so the raise itself never refuses the entry) and cut to its max.
+          const band = c.riskLadder, per = Math.abs(px - a.stop), equity = accountEquity(s.account);
+          if (band && per > 0) {
+            const { rung, steps } = pickRung({ score: conf.score, factors: conf.factors, outcomes: rules.recentOutcomes?.() ?? [], standing: rules.standing?.() ?? null, equity });
+            const { min, max } = band[rung - 1]!, notes: string[] = [];
+            const want = Math.ceil(((min / 100) * equity / per) * d - 1e-9) / d;
             const room = Math.max(0, ASSETS[id].capNotional - exposureUsd(id, s.positions, s.orders, s.mids));
             const top = Math.min(allowed, Math.floor((MAX_ENTRY_NOTIONAL / px) * d + 1e-9) / d, Math.floor((room / px) * d + 1e-9) / d);
             const to = Math.min(want, top);
-            if (to > qty) { sizeNote = ` size raised from ${qty} to ${to} (minimum risk ${Math.round(floor * 100)}% of equity at confidence ${conf.score}/5${to < want ? `, capped at ${to} by the margin and notional limits` : ""})`; qty = to; }
+            if (to > qty) { notes.push(`raised from ${qty} to ${to} to risk at least ${min}% of equity${to < want ? `, capped at ${to} by the margin and notional limits` : ""}`); qty = to; }
+            const most = Math.floor((((max / 100) * equity) / per) * d + 1e-9) / d;
+            if (qty > most) {
+              if (most < 1 / d) throw new Error(`rung R${rung} (${steps.join("; ")}) allows no size: ${max}% of equity is under one size tick at this stop distance`);
+              notes.push(`cut from ${qty} to ${most} to risk at most ${max}% of equity`); qty = most;
+            }
+            rungTag = ` R${rung}`;
+            rungTxt = `RUNG R${rung} of 5 (${steps.join("; ")}) risk ${min}-${max}% of equity | `;
+            sizeNote += ` rung R${rung} of 5 (${steps.join("; ")}): risk band ${min}-${max}% of equity, size ${notes.length ? notes.join("; ") : `${qty} kept`}`;
           }
         }
         // A ladder: the sized total is split over the rungs; one that rounds to zero is dropped, and fewer than two left is no ladder.
@@ -430,9 +447,9 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
               if (!now || !leverageOk(now) || now.leverage !== want) throw new Error(`${label} leverage did not change to ${want}x (it reads ${now && leverageOk(now) ? now.leverage + "x" : "unknown"}): not placing`);
             }
           }
-          const tag = conf ? `[${scoreTag(conf)}] ` : "";
+          const tag = conf ? `[${scoreTag(conf)}${rungTag}] ` : "";
           out = await mutate(
-            `${chase ? "CHASE " : ladder ? "LADDER " : ""}OPEN ${a.side} ${a.asset} qty=${split ? split.reduce((x, r) => x + r.qty, 0) : qty} ${lev}x entry=${split ? `[${split.map((r) => `${r.px}x${r.qty}`).join(" ")}] avg ${+avgPrice(split).toFixed(4)}` : chase ? px : a.entry_price ?? "MKT"} SL=${a.stop} TP=${a.take_profit}${a.breakeven_at ? ` BE@${a.breakeven_at}` : ""} ${tag}| ${a.reason}`,
+            `${chase ? "CHASE " : ladder ? "LADDER " : ""}OPEN ${a.side} ${a.asset} qty=${split ? split.reduce((x, r) => x + r.qty, 0) : qty} ${lev}x entry=${split ? `[${split.map((r) => `${r.px}x${r.qty}`).join(" ")}] avg ${+avgPrice(split).toFixed(4)}` : chase ? px : a.entry_price ?? "MKT"} SL=${a.stop} TP=${a.take_profit}${a.breakeven_at ? ` BE@${a.breakeven_at}` : ""} ${tag}${rungTxt}| ${a.reason}`,
             async () => (placed = split ? await placeRungs(split, `${tag}${a.reason}`.slice(0, 500)) : await client.bracket({ asset: a.asset as AssetId, side: a.side, quantity: qty, stop: a.stop, takeProfit: a.take_profit, entryPrice: chase ? px : a.entry_price, note: `${tag}${a.reason}`.slice(0, 500), ...(chase && { upkeep: true }) })), // a chase is marketable on purpose: structural guards only
           );
         } catch (e) {
