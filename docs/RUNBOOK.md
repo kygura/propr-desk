@@ -77,7 +77,7 @@ GitHub `main` is the source of truth. The service runs from `/srv/desk`, a git c
 1. Commit and push to `main`. Vercel deploys the desk from the push.
 2. Sync the agent, then restart the service (`ample_service_restart`):
    ```sh
-   cd /srv/desk && git fetch -q origin main && git reset --hard origin/main && bun install
+   cd /srv/desk && git fetch -q origin main && git reset --hard origin/main && /root/.bun/bin/bun install --frozen-lockfile
    ```
 3. Check the Agent tab: the dot is green and `git -C /srv/desk rev-parse --short HEAD` matches the pushed commit.
 
