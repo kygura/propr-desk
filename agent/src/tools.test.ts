@@ -517,7 +517,7 @@ describe("entry rules: limits at levels, with a real stop and a reason", () => {
   const series = (mid = 7000, o: { h4?: (i: number) => Partial<Candle>; d1?: (i: number) => Partial<Candle>; m5?: (i: number) => Partial<Candle> } = {}) =>
     async (_a: string, iv: string) => (iv === "5m" ? bars("5m", mid, 0.001, o.m5) : iv === "4h" ? bars("4h", mid, 0.01, o.h4) : bars("1d", mid, 0.02, o.d1));
   const thesisPath = join(mkdtempSync(join(tmpdir(), "thesis-rules-")), "THESIS.md");
-  writeFileSync(thesisPath, "## Thesis\nbearish\n\n## Levels\n| | SP500 |\n|-|-|\n| 61.8% | 6992 |\n| Shelf | 7398-7437 |\n");
+  writeFileSync(thesisPath, "## Thesis\nbearish\n\n## Levels\n| | SP500 |\n|-|-|\n| 61.8% | 6992 |\n| 38.2% | 7250 |\n| Shelf | 7398-7437 |\n");
   let entries: number, stopout: number | null, blackout: { name: string } | null, events: EventRec[], released: number, digest: string | null, logged: EntryRecord[];
   const open = (candles = series(), client: DeskClient = fakeClient(), over: { dry?: boolean; cfg?: Partial<typeof cfg>; bias?: "long" | "short" | "flat" | null; chase?: ChaseStore } = {}) => {
     const t = makeTools({
@@ -580,6 +580,93 @@ describe("entry rules: limits at levels, with a real stop and a reason", () => {
       expect(sent[0]!.args.orderId).toBe("e1");
       expect(entries).toBe(1);
       await expect(open(series(), world({ orders: shortBracket() }).client, { bias: "short", chase: store })({ ...chaseShort, replaces: "7000" })).rejects.toThrow('no resting short entry on xyz:SP500 matches "7000"');
+    });
+  });
+
+  describe("a thesis ZONE needs a ladder; a precise level stays a single limit", () => {
+    // the fixture thesis has the shelf 7398-7437 (a zone), and the single prices 6992 and 7250
+    const shelf = { ...short, entry_price: 7437, level: 7437, stop: 7497, take_profit: 7317 };
+    test("a level-mode entry inside the zone, at its edge, or within the level tolerance (0.15% of price) of an edge is refused with the ladder to resend", async () => {
+      const msg = 'SP500 entry 7437 sits in the thesis zone 7398-7437 ("Shelf"): a zone is a range, not a price, and one limit commits the whole size to a single price in it. Resend as mode "ladder" with zone_from 7398, zone_to 7437, rungs 3 and the same stop, take_profit and level (single-price levels stay single limits)';
+      await expect(open()(shelf)).rejects.toThrow(msg);
+      await expect(open()({ ...shelf, entry_price: 7420 })).rejects.toThrow("sits in the thesis zone 7398-7437");
+      await expect(open()({ ...shelf, entry_price: 7447 })).rejects.toThrow("sits in the thesis zone 7398-7437"); // 10 over the edge: within 0.15% (11.2)
+      await expect(open()({ ...shelf, entry_price: 7455 })).rejects.not.toThrow("thesis zone"); // beyond the tolerance it is not "in" the zone (the level check speaks instead)
+      expect(sent).toEqual([]);
+    });
+    test("single prices (a fib row, a swing, a day high) are allowed; the suggested ladder itself goes through", async () => {
+      await open()({ ...short, entry_price: 7250, level: 7250, stop: 7310, take_profit: 7130 });
+      await open()({ ...long }); // 6990 anchored on the thesis' 6992
+      expect(sent).toHaveLength(2);
+      sent.length = 0;
+      await open()({ ...short, mode: "ladder", entry_price: undefined, zone_from: 7398, zone_to: 7437, rungs: 3, stop: 7497, take_profit: 7200, level: 7437, leverage: 25 });
+      expect(sent.filter((x) => x.tool === "bracket")).toHaveLength(3);
+    });
+    test("a zone wider than 1.5 x the 4h ATR is offered clipped to its near end, so the suggestion is itself a valid ladder", async () => {
+      const wide = join(mkdtempSync(join(tmpdir(), "thesis-wide-")), "THESIS.md");
+      writeFileSync(wide, "## Levels\n| | SP500 |\n|-|-|\n| Range | 7400-7600 |\n");
+      const t = (name = "open_bracket") => makeTools({ client: fakeClient(), dry: () => false, paused: () => false, journal: () => {}, thesisFile: wide,
+        rules: { cfg: () => cfg, candles: series(), now: () => NOW, blackout: () => null, events: () => [], entriesToday: () => 0, reserveEntry: () => true, releaseEntry: () => {}, lastStopoutAt: () => null, digest: () => null, logEntry: () => {} } }).find((x) => x.name === name)!;
+      const level = { ...short, entry_price: 7500, level: 7400, stop: 7560, take_profit: 7000, leverage: 15 };
+      await expect(t().run(level)).rejects.toThrow('sits in the thesis zone 7400-7600 ("Range")');
+      await expect(t().run(level)).rejects.toThrow('zone_from 7400, zone_to 7504.9 (the zone is 200 wide, over 1.5 x the 4h ATR14 70.00, so this is its lower 104.89 only)');
+      await t().run({ ...level, entry_price: undefined, mode: "ladder", zone_from: 7400, zone_to: 7504.9, rungs: 3 }); // exactly what it said
+      expect(sent.filter((x) => x.tool === "bracket")).toHaveLength(3);
+    });
+    test("a long's zone is offered from its top (the end nearest the mid)", async () => {
+      const demand = join(mkdtempSync(join(tmpdir(), "thesis-demand-")), "THESIS.md");
+      writeFileSync(demand, "## Levels\n| | SP500 |\n|-|-|\n| Demand | 6880 - 6930 |\n");
+      const t = makeTools({ client: fakeClient(), dry: () => false, paused: () => false, journal: () => {}, thesisFile: demand,
+        rules: { cfg: () => cfg, candles: series(), now: () => NOW, blackout: () => null, events: () => [], entriesToday: () => 0, reserveEntry: () => true, releaseEntry: () => {}, lastStopoutAt: () => null, digest: () => null, logEntry: () => {} } }).find((x) => x.name === "open_bracket")!;
+      await expect(t.run({ ...long, entry_price: 6925, level: 6930, stop: 6850, take_profit: 7200 })).rejects.toThrow('thesis zone 6880-6930 ("Demand")');
+      await expect(t.run({ ...long, entry_price: 6925, level: 6930, stop: 6850, take_profit: 7200 })).rejects.toThrow("zone_from 6930, zone_to 6880");
+    });
+    test("no zone to find (no thesis, unparseable table, no column for the market): nothing is blocked", async () => {
+      const bare = join(mkdtempSync(join(tmpdir(), "thesis-bare-")), "THESIS.md");
+      writeFileSync(bare, "## Levels\n| | Shelf |\n|-|-|\n| SP500 | 7398-7437 |\n"); // the market is in the row, not the header: not read as a zone
+      const t = makeTools({ client: fakeClient(), dry: () => false, paused: () => false, journal: () => {}, thesisFile: bare,
+        rules: { cfg: () => cfg, candles: series(), now: () => NOW, blackout: () => null, events: () => [], entriesToday: () => 0, reserveEntry: () => true, releaseEntry: () => {}, lastStopoutAt: () => null, digest: () => null, logEntry: () => {} } }).find((x) => x.name === "open_bracket")!;
+      await t.run(shelf); // the entry is judged by the other rules only
+      expect(sent.filter((x) => x.tool === "bracket")).toHaveLength(1);
+    });
+  });
+
+  describe("no entry beyond the stop of the position it adds to", () => {
+    const own = { positionId: "p", asset: "xyz:SP500", positionSide: "short" as const, quantity: "1", entryPrice: "7400", unrealizedPnl: "0" };
+    const stopLeg = (trig: string, o: object = {}) => ({ orderId: "own", asset: "xyz:SP500", type: "stop_market", side: "buy", positionSide: "long", status: "open", quantity: "1", triggerPrice: trig, reduceOnly: true, ...o });
+    const add = { asset: "xyz:SP500", side: "short", quantity: 1, stop: 7720, take_profit: 7300, entry_price: 7685, level: 7685, level_source: "thesis", reason: "t" };
+    const run = (positions: any[], orders: any[], over: object = {}) => tool(fakeClient({ ...state(), positions, orders }), false, "open_bracket")({ ...add, ...over });
+    test("a short add-on at or above the position's stop is refused, naming both; below it is fine", async () => {
+      await expect(run([own], [stopLeg("7520")])).rejects.toThrow("SP500 already has a short position (entry 7400) with its stop at 7520: a short entry at 7685 is above that stop and could only fill after the position is stopped out. Place it before the stop (or move the stop first), or skip it");
+      await expect(run([own], [stopLeg("7520")], { entry_price: 7520 })).rejects.toThrow("entry at 7520");
+      await run([own], [stopLeg("7520")], { entry_price: 7500, stop: 7560 });
+      expect(sent).toHaveLength(1);
+    });
+    test("a long add-on at or below the stop is refused", async () => {
+      const long = { ...own, positionSide: "long" as const, entryPrice: "6900" };
+      await expect(run([long], [stopLeg("6800", { side: "sell" })], { side: "long", entry_price: 6790, stop: 6700, take_profit: 7200 })).rejects.toThrow("a long entry at 6790 is below that stop");
+      await run([long], [stopLeg("6800", { side: "sell" })], { side: "long", entry_price: 6850, stop: 6800, take_profit: 7200 });
+    });
+    test("every rung of a ladder counts, a chase too; the other side and the other market are not affected", async () => {
+      const lad = { ...add, mode: "ladder", entry_price: undefined, zone_from: 7500, zone_to: 7560, rungs: 3, stop: 7620 };
+      await expect(run([own], [stopLeg("7520")], lad)).rejects.toThrow("a short entry at 7530 is above that stop"); // 7500 fits, 7530 does not
+      expect(sent).toEqual([]);
+      await run([{ ...own, positionSide: "long" as const }], [stopLeg("7520", { side: "sell" })], { entry_price: 7500, stop: 7560 }); // a long position: a short entry is no add-on
+      await run([{ ...own, asset: "xyz:XYZ100" }], [stopLeg("7520", { asset: "xyz:XYZ100" })], { entry_price: 7500, stop: 7560 });
+      expect(sent).toHaveLength(2);
+    });
+    test("the position's OWN stop counts, not a waiting entry's leg; no stop at all blocks nothing here", async () => {
+      const rung = [{ orderId: "re", asset: "xyz:SP500", type: "limit", side: "sell", positionSide: "short", status: "open", quantity: "1", price: "7600", reduceOnly: false, orderGroupId: "gr" }, stopLeg("7520", { orderId: "rs", orderGroupId: "gr" })];
+      await run([own], [...rung], { entry_price: 7650, stop: 7720 }); // only a resting rung's leg at 7520: the position has no stop of its own
+      await expect(run([own], [...rung, stopLeg("7640")], { entry_price: 7650 })).rejects.toThrow("with its stop at 7640"); // its own stop is 7640, not the rung's 7520
+      await run([own], [...rung, stopLeg("7700")], { entry_price: 7650, stop: 7720 }); // 7650 is below its own stop 7700
+      expect(sent).toHaveLength(2);
+    });
+    test("a chase beyond the stop is refused (with its store and rules)", async () => {
+      const client = fakeClient({ ...state(), positions: [own], orders: [stopLeg("6990")] });
+      const t = makeTools({ client, dry: () => false, paused: () => false, journal: () => {}, thesisFile: thesisPath, chase: createChaseStore(null),
+        rules: { bias: () => "short", cfg: () => cfg, candles: series(), now: () => NOW, blackout: () => null, events: () => [], entriesToday: () => 0, reserveEntry: () => true, releaseEntry: () => {}, lastStopoutAt: () => null, digest: () => null, logEntry: () => {} } }).find((x) => x.name === "open_bracket")!;
+      await expect(t.run({ asset: "xyz:SP500", side: "short", quantity: 1, stop: 7437, take_profit: 6000, level: 7437, level_source: "thesis", leverage: 5, mode: "chase", reason: "t" })).rejects.toThrow("a short entry at 6996.5 is above that stop");
     });
   });
 
@@ -803,7 +890,7 @@ describe("entry rules: limits at levels, with a real stop and a reason", () => {
 
   test("a limit at a thesis level passes, long and short, and counts as an entry", async () => {
     await open()(long);
-    await open()({ ...long, side: "short", entry_price: 7437, level: 7437, stop: 7497, take_profit: 7317 });
+    await open()({ ...long, side: "short", entry_price: 7250, level: 7250, stop: 7310, take_profit: 7130 }); // a precise level (a single-price row)
     expect(sent).toHaveLength(2);
     expect(entries).toBe(2); // each placed entry holds a slot
   });

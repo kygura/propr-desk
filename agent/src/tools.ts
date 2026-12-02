@@ -13,9 +13,10 @@ import type { Regime } from "./regime.js";
 export { MAX_ENTRY_NOTIONAL, MAX_MARGIN_FRAC };
 import { accountEquity } from "../../backend/src/account.js";
 import { accountText } from "./screen.js";
-import { chasePrice, parseBias, type ChaseStore } from "./chase.js";
+import { chasePrice, parseBias, tickPx, type ChaseStore } from "./chase.js";
 import { notify } from "./notify.js";
-import { avgPrice, findLadders, ladderLine, partialRungs, zoneError, ladderShape, ladderView, splitLadder, withLadderMates, type Distribution } from "./ladder.js";
+import { thesisZones } from "./levels.js";
+import { avgPrice, findLadders, ladderLine, MAX_ZONE_ATR, partialRungs, zoneError, ladderShape, ladderView, splitLadder, withLadderMates, type Distribution } from "./ladder.js";
 import { afterTrouble, bracketsText, cancelQuiet, findBrackets, liqLines, maxLeverage, releverBrackets, releverHandover } from "./upkeep.js";
 import { planTune, tuneSchema, TUNE_KEYS, TUNES_PER_DAY, type TuneCfg } from "./tune.js";
 import { MAX_LEVERAGE } from "../../backend/src/limits.js";
@@ -109,14 +110,23 @@ async function checkEntryRules(r: EntryRules, thesisFile: string, a: { asset: st
     throw new Error(`cannot verify the entry: candles unavailable (${(e as Error).message})`);
   }
   // a chase skips the offset, non-marketable and 60-minute extreme rules, and keeps reward:risk and the ATR stop floor
+  let thesisText = "";
+  try { thesisText = readFileSync(thesisFile, "utf8"); } catch { /* no thesis file yet */ }
+  if (!chase && !a.ladder) { // a ZONE of the thesis table is a ladder's job: one limit would commit the whole size to a single price in it
+    const e = a.entry_price!, tol = (e * c.levelTolerancePct) / 100, atr4 = atr(closedOnly(c4h, "4h", now));
+    const z = thesisZones(thesisText, id).find((z) => e >= z.lo - tol && e <= z.hi + tol);
+    if (z) {
+      const cap = atr4 === null ? Infinity : Math.floor(MAX_ZONE_ATR * atr4 * 0.999 * 100) / 100, wide = z.hi - z.lo > cap; // clipped, the suggestion is itself a valid ladder
+      const [from, to] = a.side === "short" ? [z.lo, wide ? tickPx(z.lo + cap, id) : z.hi] : [z.hi, wide ? tickPx(z.hi - cap, id) : z.lo];
+      throw new Error(`${ASSETS[id].label} entry ${e} sits in the thesis zone ${z.lo}-${z.hi}${z.label ? ` ("${z.label}")` : ""}: a zone is a range, not a price, and one limit commits the whole size to a single price in it. Resend as mode "ladder" with zone_from ${from}, zone_to ${to}${wide ? ` (the zone is ${+(z.hi - z.lo).toFixed(2)} wide, over ${MAX_ZONE_ATR} x the 4h ATR14 ${atr4!.toFixed(2)}, so this is its ${a.side === "short" ? "lower" : "upper"} ${cap} only)` : ""}, rungs 3 and the same stop, take_profit and level (single-price levels stay single limits)`);
+    }
+  }
   // a ladder: the offset, the anti-chase rule and reward:risk bind its nearest rung (the worst for reward:risk, as the desk's strict rules judge each rung), the stop floor its farthest (closest to the stop), and the zone may not be wider than MAX_ZONE_ATR 4h ATRs
   const lad = a.ladder;
   const guard = chase ? (rrError(a.entry_price!, a.stop, a.take_profit, c.minRR) ?? atrStopError(a.entry_price!, a.stop, atr(closedOnly(c4h, "4h", now)), c.minStopAtr))
     : lad ? (rrError(a.entry_price!, a.stop, a.take_profit, c.minRR) ?? atrStopError(lad.far, a.stop, atr(closedOnly(c4h, "4h", now)), c.minStopAtr) ?? zoneError(a.entry_price!, lad.far, atr(closedOnly(c4h, "4h", now))) ?? extremeError(a.side, a.entry_price!, c5.filter((k) => k.t >= now - 3_600_000)))
     : entryGuardError({ side: a.side, entry: a.entry_price, mid, stop: a.stop, tp: a.take_profit, cfg: c, now, candles5m: c5, candles4h: c4h });
   if (guard) throw new Error(guard);
-  let thesisText = "";
-  try { thesisText = readFileSync(thesisFile, "utf8"); } catch { /* no thesis file yet */ }
   const lvl = levelError({
     entry: chase ? a.stop : lad ? Math.min(Math.max(a.level, Math.min(a.entry_price!, lad.far)), Math.max(a.entry_price!, lad.far)) : a.entry_price!, // a ladder's level may sit anywhere in its zone
     level: a.level, source: a.level_source, tolerancePct: c.levelTolerancePct, thesis: thesisPrices(thesisText),
@@ -297,6 +307,10 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
           if (a.side === "long" ? a.breakeven_at >= a.take_profit : a.breakeven_at <= a.take_profit) throw new Error("breakeven_at must be before the take profit");
         }
         const id = a.asset as AssetId;
+        // nothing may rest beyond the stop of the position it adds to: it could only fill after that position is stopped out (the stop is the position's own, not a waiting entry's leg)
+        const own = s.positions.find((p) => p.asset === a.asset && p.positionSide === a.side), ownStop = own ? currentStop(own, s.orders) : null;
+        const beyond = ownStop === null ? undefined : (refs ?? [px]).find((r) => (a.side === "short" ? r >= ownStop : r <= ownStop));
+        if (own && ownStop !== null && beyond !== undefined) throw new Error(`${ASSETS[id].label} already has a ${a.side} position (entry ${own.entryPrice}) with its stop at ${ownStop}: a ${a.side} entry at ${beyond} is ${a.side === "short" ? "above" : "below"} that stop and could only fill after the position is stopped out. Place it before the stop (or move the stop first), or skip it`);
         const verified = rules ? await checkEntryRules(rules, thesisFile, { ...a, entry_price: chase ? px : shape ? shape.px[0] : a.entry_price, ladder: shape ? { far: shape.px.at(-1)!, avg: shape.avg } : undefined }, mid(s, a.asset)) : null;
         const cfg = (await client.leverage()).find((l) => l.asset === a.asset);
         if (!cfg || !leverageOk(cfg)) throw new Error(`no leverage known for ${a.asset}${cfg && !leverageOk(cfg) ? `: ${cfg.error}` : ""}`);

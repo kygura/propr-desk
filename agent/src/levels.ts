@@ -9,6 +9,20 @@ const ALIAS = new Map<string, AssetId>(ASSET_LIST.flatMap((a) => [[a.id.slice(4)
  */
 export function thesisLevels(text: string, mids: Mids): Level[] {
   const out = new Map<string, Level>();
+  for (const { asset, cell } of assetCells(text)) {
+    for (const m of cell.replace(/\d+(?:\.\d+)?%/g, "").matchAll(new RegExp(NUM, "g"))) {
+      const px = Number(m[0].replace(/,/g, ""));
+      const mid = mids[asset];
+      if (mid && Math.abs(px - mid) <= 0.25 * mid) out.set(`${asset}|${px}`, { asset, px, kind: "thesis" });
+    }
+  }
+  return [...out.values()];
+}
+
+const NUM = "\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?";
+
+/** Every cell of the thesis Levels tables that sits under a market's column (the header names the markets), with its row's first cell as a label. */
+function* assetCells(text: string): Generator<{ asset: AssetId; cell: string; label: string }> {
   let cols: (AssetId | undefined)[] | null = null;
   for (const line of text.split("\n")) {
     const t = line.trim();
@@ -17,17 +31,23 @@ export function thesisLevels(text: string, mids: Mids): Level[] {
     const cells = t.replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
     const head = cells.map((c) => ALIAS.get(c.toUpperCase().replace(/^XYZ:/, "")));
     if (!cols) { if (head.some(Boolean)) cols = head; continue; }
-    cells.forEach((c, i) => {
-      const asset = cols![i];
-      if (!asset) return;
-      for (const m of c.replace(/\d+(?:\.\d+)?%/g, "").matchAll(/\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?/g)) {
-        const px = Number(m[0].replace(/,/g, ""));
-        const mid = mids[asset];
-        if (mid && Math.abs(px - mid) <= 0.25 * mid) out.set(`${asset}|${px}`, { asset, px, kind: "thesis" });
-      }
-    });
+    for (const [i, cell] of cells.entries()) if (cols[i]) yield { asset: cols[i]!, cell, label: cells[0] ?? "" };
   }
-  return [...out.values()];
+}
+
+export interface Zone { asset: string; lo: number; hi: number; label: string }
+
+/**
+ * The ZONES of the thesis Levels table for one market: a cell holding a range of two distinct prices ("7398-7437", "27,350 - 27,530", "7398 to 7437") under that market's column.
+ * The table is the one place a level carries a range (levelsOf / thesisPrices flatten it to its edges); a cell with one price is a precise level and gives no zone. Nothing parses = no zones.
+ */
+export function thesisZones(text: string, asset: string): Zone[] {
+  const re = new RegExp(`(${NUM})\\s*(?:-|\u2013|\u2014|to)\\s*(${NUM})`, "g");
+  return [...assetCells(text)].filter((c) => c.asset === asset).flatMap(({ cell, label }) =>
+    [...cell.matchAll(re)].flatMap((m) => {
+      const [a, b] = [Number(m[1]!.replace(/,/g, "")), Number(m[2]!.replace(/,/g, ""))];
+      return a !== b ? [{ asset, lo: Math.min(a, b), hi: Math.max(a, b), label }] : [];
+    }));
 }
 
 /** "Within reach this session": about 2 x the 1h ATR x sqrt(hours) of price, over a burst of REACH_HOURS after the open (a rough range, not a forecast). */

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { labelOf } from "../../backend/src/assets";
 const MIDS = { "xyz:SP500": 7400, "xyz:XYZ100": 27000, "xyz:GOLD": 4000 };
-import { levelsInReach, reachAtr, thesisLevels } from "./levels";
+import { levelsInReach, reachAtr, thesisLevels, thesisZones } from "./levels";
 
 test("the PLAYBOOK Levels table maps its columns to assets, ranges give both edges", () => {
   const lv = thesisLevels(readFileSync(new URL("../../PLAYBOOK.md", import.meta.url), "utf8"), MIDS);
@@ -31,4 +31,13 @@ test("levels in reach: within 2 x sqrt(2h) ATRs, nearest first, with the order f
   expect(line).not.toContain("7100"); // 10 ATR away
   expect(line).not.toContain("7030"); // 3.0 ATR is beyond the reach of 2.83
   expect(levelsInReach(lv, { "xyz:SP500": 7000 }, {}, labelOf)).toBeNull(); // no ATR: nothing computed
+});
+
+test("thesisZones: only a cell with a range of two distinct prices under the market's column is a zone", () => {
+  const t = "## Levels\n| Level | SP500 | NASDAQ |\n|-|-|-|\n| Breakdown shelf | 7398-7437 | 27,350 - 27,530 |\n| Fib | 7269 | 27000 to 27100 |\n| Same | 7300-7300 | 61.8% |\n";
+  expect(thesisZones(t, "xyz:SP500")).toEqual([{ asset: "xyz:SP500", lo: 7398, hi: 7437, label: "Breakdown shelf" }]);
+  expect(thesisZones(t, "xyz:XYZ100").map((z) => [z.lo, z.hi, z.label])).toEqual([[27350, 27530, "Breakdown shelf"], [27000, 27100, "Fib"]]);
+  expect(thesisZones(t, "xyz:GOLD")).toEqual([]); // no column for it
+  expect(thesisZones("no table at all 7398-7437", "xyz:SP500")).toEqual([]);
+  expect(thesisLevels(t, MIDS).filter((l) => l.asset === "xyz:SP500").map((l) => l.px)).toEqual(expect.arrayContaining([7398, 7437, 7269])); // the flattened levels are as before
 });
