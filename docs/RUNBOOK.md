@@ -72,6 +72,17 @@ bun run agent
 ```
 Run it as an Ample service (`ample_service_start`, public) so `PORT`/`PUBLIC_URL` keep it awake. To retire it: `ample_service_delete`, not just stop, or it comes back.
 
+GitHub `main` is the source of truth. The service runs from `/srv/desk`, a git checkout of `main` with `AGENT_STATE_DIR=/data`. Never edit files there by hand. To ship a change:
+
+1. Commit and push to `main`. Vercel deploys the desk from the push.
+2. Sync the agent, then restart the service (`ample_service_restart`):
+   ```sh
+   cd /srv/desk && git fetch -q origin main && git reset --hard origin/main && bun install
+   ```
+3. Check the Agent tab: the dot is green and `git -C /srv/desk rev-parse --short HEAD` matches the pushed commit.
+
+`/data` (thesis, journal, saved config) is outside the checkout, so a sync never touches it.
+
 ## Fly.io (Machine with a volume)
 
 ```sh
