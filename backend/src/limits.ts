@@ -4,33 +4,33 @@ import { ASSETS, type AssetId } from "./assets.js";
 /** Tunables the desk controls; the UI, the validation and the agent all read these numbers. */
 export const CONFIG_BOUNDS = {
   tickSeconds: { min: 60, max: 86400, def: 1800 },
-  movePct: { min: 0.05, max: 5, def: 0.35 },
+  movePct: { min: 0.05, max: 5, def: 0.7 },
   nearPct: { min: 0.02, max: 2, def: 0.15 },
   moveAtr: { min: 0.1, max: 5, def: 1 }, // wake when price moved this many 1h ATRs since the last snapshot (movePct is the fallback without an ATR); doubled in the quiet regime
   approachAtr: { min: 0.1, max: 3, def: 0.5 }, // wake when price closes to within this many 1h ATRs of a key level
-  activeTickSeconds: { min: 60, max: 86400, def: 900 }, // scheduled backstop tick while any market is in an active regime (session window or event)
-  maxIdleMin: { min: 10, max: 720, def: 60 }, // a scheduled tick with nothing materially changed skips the LLM, but one runs at least this often
+  activeTickSeconds: { min: 60, max: 86400, def: 600 }, // scheduled backstop tick while any market is in an active regime (session window or event)
+  maxIdleMin: { min: 10, max: 720, def: 30 }, // a scheduled tick with nothing materially changed skips the LLM, but one runs at least this often
   chaseMaxSlipPct: { min: 0.01, max: 0.5, def: 0.05 }, // a chase limit may sit this far through the mid (marketable)
   chaseMaxPct: { min: 0.1, max: 2, def: 0.4 }, // a chase is abandoned when price has run this far from its first price, in the thesis direction
   chaseMaxMin: { min: 1, max: 120, def: 20 }, // or when it has lasted this many minutes
-  quietTickSeconds: { min: 60, max: 86400, def: 7200 }, // and while every market is quiet
+  quietTickSeconds: { min: 60, max: 86400, def: 1800 }, // and while every market is quiet
   minGapSeconds: { min: 30, max: 3600, def: 180 },
   pollSeconds: { min: 10, max: 300, def: 30 },
   newsEveryMinutes: { min: 10, max: 720, def: 180 }, // the news digest is refreshed at least this often (sooner on a big move)
-  staleSetupHours: { min: 1, max: 72, def: 12 }, // an unfilled entry older than this is re-evaluated
+  staleSetupHours: { min: 1, max: 72, def: 6 }, // an unfilled entry older than this is re-evaluated
   maxEntryDistancePct: { min: 0.1, max: 5, def: 0.6 }, // so is one farther than this from the price
-  dailyBudgetUsd: { min: 1, max: 100, def: 10 }, // hard cap on the agent's own LLM spend per UTC day
-  maxQuietHours: { min: 1, max: 48, def: 6 }, // the decider runs at least this often, whatever the screener says
-  softPersist: { min: 1, max: 10, def: 3 }, // a soft trigger must persist this many consecutive wakes (or be joined by another) to wake the manager
-  softCooldownMin: { min: 10, max: 1440, def: 120 }, // and then stays quiet this long per key
-  maxEscalationsPerHour: { min: 1, max: 20, def: 4 }, // everything except a position opening or closing
+  dailyBudgetUsd: { min: 1, max: 100, def: 40 }, // hard cap on the agent's own LLM spend per UTC day
+  maxQuietHours: { min: 1, max: 48, def: 2 }, // the decider runs at least this often, whatever the screener says
+  softPersist: { min: 1, max: 10, def: 1 }, // a soft trigger must persist this many consecutive wakes (or be joined by another) to wake the manager
+  softCooldownMin: { min: 10, max: 1440, def: 30 }, // and then stays quiet this long per key
+  maxEscalationsPerHour: { min: 1, max: 20, def: 20 }, // everything except a position opening or closing
   minEntryOffsetPct: { min: 0.05, max: 2, def: 0.1 }, // an opening limit rests at least this far from the mid
   levelTolerancePct: { min: 0.05, max: 1, def: 0.15 }, // and sits this close to the level it is anchored to
   minStopAtr: { min: 0.1, max: 3, def: 0.5 }, // the stop is at least this many 4h ATRs from the entry
-  minRR: { min: 1, max: 5, def: 2 }, // reward to risk of a bracket
-  maxNewEntriesPerDay: { min: 1, max: 20, def: 3 }, // entry orders placed per UTC day
-  reentryCooldownMin: { min: 10, max: 1440, def: 120 }, // quiet time on an asset after a stop-out
-  minConfidence: { min: 1, max: 5, def: 3 }, // confidence score (0-5) an entry needs
+  minRR: { min: 1, max: 5, def: 1.5 }, // reward to risk of a bracket
+  maxNewEntriesPerDay: { min: 1, max: 20, def: 12 }, // entry orders placed per UTC day
+  reentryCooldownMin: { min: 10, max: 1440, def: 30 }, // quiet time on an asset after a stop-out
+  minConfidence: { min: 1, max: 5, def: 2 }, // confidence score (0-5) an entry needs
   catalystHorizonH: { min: 1, max: 72, def: 12 }, // an event or session window within this many hours gives the catalyst point
   targetLeverage: { min: 1, max: 40, def: 40 }, // the leverage the agent aims for; the competition cap is 40x
 } as const;
@@ -57,7 +57,7 @@ export function liquidationPrice(side: "long" | "short", entry: number, leverage
   return side === "long" ? entry - d : entry + d;
 }
 /** Share (percent) of the margin-allowed size an entry may use at confidence 3, 4 and 5. */
-export const CONFIDENCE_SIZE_DEFAULT = { 3: 60, 4: 80, 5: 100 } as const;
+export const CONFIDENCE_SIZE_DEFAULT = { 3: 100, 4: 100, 5: 100 } as const;
 /** Models the decider may run on (alias ids), and its effort. */
 export const DECIDER_MODELS = ["claude-opus-5-5", "claude-sonnet-5-5"] as const;
 export const DECIDER_EFFORTS = ["low", "medium", "high"] as const;

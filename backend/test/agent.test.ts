@@ -63,7 +63,7 @@ describe("heartbeat events and sessions", () => {
 
   test("the entry-rule settings: defaults and bounds", async () => {
     const c = await login();
-    expect(DEFAULT_CONFIG).toMatchObject({ minEntryOffsetPct: 0.1, levelTolerancePct: 0.15, minStopAtr: 0.5, minRR: 2, maxNewEntriesPerDay: 3, reentryCooldownMin: 120 });
+    expect(DEFAULT_CONFIG).toMatchObject({ minEntryOffsetPct: 0.1, levelTolerancePct: 0.15, minStopAtr: 0.5, minRR: 1.5, maxNewEntriesPerDay: 12, reentryCooldownMin: 30 });
     const put = async (b: object) => (await call("PUT", "/agent/config", c, b)).status;
     expect([await put({ minRR: 1 }), await put({ minRR: 5 }), await put({ minRR: 0.9 }), await put({ minRR: 5.1 })]).toEqual([200, 200, 400, 400]);
     expect([await put({ maxNewEntriesPerDay: 1 }), await put({ maxNewEntriesPerDay: 20 }), await put({ maxNewEntriesPerDay: 0 }), await put({ maxNewEntriesPerDay: 2.5 })]).toEqual([200, 200, 400, 400]);
@@ -75,7 +75,7 @@ describe("heartbeat events and sessions", () => {
 describe("confidence settings and recorded entries", () => {
   test("defaults, bounds and the size map", async () => {
     const c = await login();
-    expect(DEFAULT_CONFIG).toMatchObject({ minConfidence: 3, catalystHorizonH: 12, confidenceSize: { 3: 60, 4: 80, 5: 100 }, manualEntryRules: "strict" });
+    expect(DEFAULT_CONFIG).toMatchObject({ minConfidence: 2, catalystHorizonH: 12, confidenceSize: { 3: 100, 4: 100, 5: 100 }, manualEntryRules: "strict" });
     const put = async (b: object) => (await call("PUT", "/agent/config", c, b)).status;
     expect([await put({ minConfidence: 1 }), await put({ minConfidence: 5 }), await put({ minConfidence: 0 }), await put({ minConfidence: 6 }), await put({ minConfidence: 2.5 })]).toEqual([200, 200, 400, 400, 400]);
     expect([await put({ catalystHorizonH: 1 }), await put({ catalystHorizonH: 72 }), await put({ catalystHorizonH: 73 })]).toEqual([200, 200, 400]);
@@ -154,7 +154,7 @@ describe("PUT /api/agent/config", () => {
 
   test("new settings: defaults, aggressiveness enum, and no coupling to the tick interval", async () => {
     const c = await login();
-    expect(DEFAULT_CONFIG).toMatchObject({ aggressiveness: "high", tickSeconds: 1800, newsEveryMinutes: 180, staleSetupHours: 12, maxEntryDistancePct: 0.6 });
+    expect(DEFAULT_CONFIG).toMatchObject({ aggressiveness: "high", tickSeconds: 1800, newsEveryMinutes: 180, staleSetupHours: 6, maxEntryDistancePct: 0.6 });
     expect((await call("PUT", "/agent/config", c, { aggressiveness: "extreme" })).status).toBe(400);
     await call("PUT", "/agent/config", c, { tickSeconds: 600 });
     for (const aggressiveness of ["low", "normal", "high"]) {
@@ -166,7 +166,7 @@ describe("PUT /api/agent/config", () => {
 
   test("budget, quiet hours, decider model and effort: defaults, bounds and enums", async () => {
     const c = await login();
-    expect(DEFAULT_CONFIG).toMatchObject({ dailyBudgetUsd: 10, maxQuietHours: 6, deciderModel: "claude-opus-5-5", deciderEffort: "medium" });
+    expect(DEFAULT_CONFIG).toMatchObject({ dailyBudgetUsd: 40, maxQuietHours: 2, deciderModel: "claude-opus-5-5", deciderEffort: "medium" });
     const put = async (b: object) => (await call("PUT", "/agent/config", c, b)).status;
     expect([await put({ dailyBudgetUsd: 1 }), await put({ dailyBudgetUsd: 100 }), await put({ dailyBudgetUsd: 0.5 }), await put({ dailyBudgetUsd: 101 })]).toEqual([200, 200, 400, 400]);
     expect([await put({ deciderModel: "claude-sonnet-5-5" }), await put({ deciderModel: "claude-opus-4-8" }), await put({ deciderEffort: "max" })]).toEqual([200, 400, 400]);
@@ -175,7 +175,7 @@ describe("PUT /api/agent/config", () => {
 
   test("manager model and soft-trigger settings: defaults, bounds, enums", async () => {
     const c = await login();
-    expect(DEFAULT_CONFIG).toMatchObject({ managerModel: "claude-sonnet-5-5", softPersist: 3, softCooldownMin: 120, maxEscalationsPerHour: 4 });
+    expect(DEFAULT_CONFIG).toMatchObject({ managerModel: "claude-sonnet-5-5", softPersist: 1, softCooldownMin: 30, maxEscalationsPerHour: 20 });
     const put = async (b: object) => (await call("PUT", "/agent/config", c, b)).status;
     expect([await put({ managerModel: "claude-opus-5-5" }), await put({ managerModel: "claude-haiku-5-5" })]).toEqual([200, 400]);
     expect([await put({ softPersist: 1 }), await put({ softPersist: 10 }), await put({ softPersist: 0 }), await put({ softPersist: 11 }), await put({ softPersist: 2.5 })]).toEqual([200, 200, 400, 400, 400]);

@@ -19,7 +19,7 @@ test("today's cost counts only the current UTC day", () => {
 });
 
 const view = (o: { paused?: boolean; stale?: boolean; lastTick?: object; noStatus?: boolean } = {}): AgentView => ({
-  config: { ...DEFAULT_CONFIG, paused: o.paused ?? false },
+  config: { ...DEFAULT_CONFIG, quietTickSeconds: 7200, paused: o.paused ?? false },
   stale: o.stale ?? false,
   ticks: [],
   status: o.noStatus ? null : ({ receivedAt: "2026-12-02T11:59:00Z", at: "2026-12-02T11:59:00Z", host: "h", version: "1", lastTick: o.lastTick } as any),

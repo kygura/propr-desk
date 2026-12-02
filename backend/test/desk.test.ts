@@ -906,6 +906,7 @@ describe("entry rules (limit-only, level-safe)", () => {
   });
 
   test("reward:risk below the minimum (2) is refused, long and short", async () => {
+    docs.set("agent/config.json", { minRR: 2 });
     const cookie = await login();
     expect(await err(await post("/bracket", cookie, { ...LONG, takeProfit: 7080 }))).toContain("reward:risk is 1.50"); // 90 vs 60
     expect(await err(await post("/bracket", cookie, { ...SHORT, takeProfit: 6930 }))).toContain("reward:risk is 1.33");
