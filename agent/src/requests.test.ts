@@ -8,8 +8,8 @@ import { DECIDER_MAX_TURNS } from "./constants";
 import { BLACKOUT_AFTER_MIN, BLACKOUT_BEFORE_MIN, PRE_MIN } from "./events";
 import type { DeskClient } from "../../client/src/index";
 import { callCost } from "./budget";
-import { marketsText, settingsText, systemPrompt, SYSTEM, NEWS_SYSTEM } from "./prompt";
-import { deciderParams, newsParams, screenerParams } from "./requests";
+import { marketsText, settingsText, systemPrompt, SYSTEM, NEWS_SYSTEM, CANCEL_REVIEW_SYSTEM, REVIEW_SYSTEM } from "./prompt";
+import { cancelReviewParams, deciderParams, newsParams, reviewParams, screenerParams } from "./requests";
 import { estTokens } from "./screen";
 import { makeTools } from "./tools";
 
@@ -221,4 +221,13 @@ test("1 hour cache writes are priced at 2x input, 5 minute ones at 1.25x; the 1h
   const hourly = callCost("claude-opus-5-5", mk(prefix, 0)), read = (prefix * 0.2) / 1e6;
   const after = (hourly + 3 * read) / 4; // four 15 minute ticks an hour: one write, three reads
   expect(after).toBeLessThan(before / 2);
+});
+
+test("the cancel reviewer is one tool-free call on the given model with its own system prompt", () => {
+  const p = cancelReviewParams("claude-sonnet-5-5", "order: SP500 long 6990");
+  expect(p).toEqual({ model: "claude-sonnet-5-5", max_tokens: 2000, output_config: { effort: "low" }, system: CANCEL_REVIEW_SYSTEM, messages: [{ role: "user", content: "order: SP500 long 6990" }] });
+  expect("tools" in p).toBe(false);
+  expect(p.system).not.toBe(reviewParams("claude-sonnet-5-5", "x").system);
+  expect(reviewParams("claude-sonnet-5-5", "x").system).toBe(REVIEW_SYSTEM);
+  expect(CANCEL_REVIEW_SYSTEM).toContain('{"verdict": "valid" | "invalid", "objection": "<=300 chars"}');
 });

@@ -10,7 +10,7 @@ import { atr1h, createAtrBook, INTERVALS, fetchCandles, isBigMove, newsDue, stal
 import { BEAT_MS, createControl, type Control } from "./control.js";
 import { settingsText, systemPrompt } from "./prompt.js";
 import { addStats, runTier } from "./run.js";
-import { deciderParams, NEWS_MODEL, newsParams, SCREENER_MODEL, screenerParams, reviewParams } from "./requests.js";
+import { cancelReviewParams, deciderParams, NEWS_MODEL, newsParams, SCREENER_MODEL, screenerParams, reviewParams } from "./requests.js";
 import { assembleDigest, narrativeFlips, withoutEvents } from "./narrative.js";
 import { eventLine, parseEvents } from "./events.js";
 import { detectCloses, detectStopouts, snapshotSeen } from "./entries.js";
@@ -248,7 +248,8 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
   const duties = dutiesOf(wake), required = duties.length ? createDutyRun(duties) : undefined; // volatility wakes and T-90 event wakes of this tick: a decision is required on each
   const header = `Competition ends in ${Math.floor(left / 86_400_000)}d ${Math.floor((left % 86_400_000) / 3_600_000)}h. Escalated because: ${why}\n\n${duties.length ? dutyBlocks(duties).join("\n") + "\n\n" : ""}${settingsText(cfg)}\n\n${snapshotText}\n\n${flowText}\n\n${raceText}\n\n` +
     `Full thesis (THESIS.md, may be stale):\n${loadThesis(playbook)}\n\nRecent journal:\n${tail(15)}\n`;
-  const baseTools = (seed?: typeof state) => makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS, seed, breakeven: breakevens, rules: entryRules(), duties: required, chase: chases, tune: ONCE ? undefined : tuneCtx(desk) })
+  const baseTools = (seed?: typeof state) => makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS, seed, breakeven: breakevens, rules: entryRules(), duties: required, chase: chases, tune: ONCE ? undefined : tuneCtx(desk),
+    reviewCancel: async (input) => { const m = await anthropic.messages.create(cancelReviewParams(cfg.managerModel, input)); pay(cfg.managerModel, m.usage, "cancel-review"); return text(m); } })
     .map((t) => betaZodTool({ name: t.name, description: t.description, inputSchema: t.inputSchema, run: t.run }));
   const ranTier = tier;
   const tierIn = {

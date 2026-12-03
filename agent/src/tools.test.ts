@@ -44,6 +44,9 @@ const tool = (client: DeskClient, dry: boolean, name: string, paused = false) =>
   return (input: object) => t.run(input);
 };
 const bracket = { asset: "xyz:SP500", side: "long", quantity: 1, stop: 6950, take_profit: 7200, reason: "t" };
+/** Grounds that code verifies with no rules: a level the thesis file names, which the mid has crossed (a long below 7100, a short above 6900; mid 7000). */
+const thesisLevels = () => writeFileSync(thesisFile, "## Levels\n| | SP500 |\n|-|-|\n| R | 7100 |\n| S | 6900 |\n");
+const longHit = { kind: "invalidation_hit", level: 7100 }, shortHit = { kind: "invalidation_hit", level: 6900 };
 
 beforeEach(() => {
   fetched = []; journal = []; sent = []; levReads = 0;
@@ -349,12 +352,111 @@ describe("cancel_order protection guard", () => {
     await expect(tool(c, false, "cancel_order")({ order_id: "t1", reason: "t" })).rejects.toThrow("refusing to cancel");
     expect(sent).toEqual([]);
   });
-  test("allowed without a position, for entries, for the other asset and for unknown ids", async () => {
+  test("allowed without a position, for entries (with grounds), for the other asset and for unknown ids", async () => {
+    thesisLevels();
     await tool(withOrders([stop], []), false, "cancel_order")({ order_id: "s1", reason: "t" });
-    await tool(withOrders([entry], [pos]), false, "cancel_order")({ order_id: "e1", reason: "t" });
+    await tool(withOrders([entry], [pos]), false, "cancel_order")({ order_id: "e1", grounds: longHit, reason: "t" });
     await tool(withOrders([{ ...stop, asset: "xyz:XYZ100" }], [pos]), false, "cancel_order")({ order_id: "s1", reason: "t" });
     await tool(withOrders([], [pos]), false, "cancel_order")({ order_id: "gone", reason: "t" });
     expect(sent).toHaveLength(4);
+  });
+});
+
+describe("cancelling a resting entry needs grounds", () => {
+  const entry = { orderId: "e1", asset: "xyz:SP500", type: "limit", side: "buy", positionSide: "long", status: "open", quantity: "1", price: "6990", reduceOnly: false };
+  const stop = { orderId: "s1", asset: "xyz:SP500", type: "stop_market", side: "sell", positionSide: "long", status: "open", quantity: "1", reduceOnly: true };
+  const rules = (over: { maxEntryDistancePct?: number; rungOf?: (id: string) => number | null; digest?: string | null } = {}) => ({
+    cfg: () => ({ minEntryOffsetPct: 0.1, levelTolerancePct: 0.15, minStopAtr: 0.5, minRR: 2, maxNewEntriesPerDay: 3, reentryCooldownMin: 120, minConfidence: 0, catalystHorizonH: 24, confidenceSize: { 3: 60, 4: 80, 5: 100 }, maxEntryDistancePct: over.maxEntryDistancePct }),
+    blackout: () => null, events: () => [], entriesToday: () => 0, reserveEntry: () => true, releaseEntry: () => {}, lastStopoutAt: () => null, digest: () => over.digest ?? null, logEntry: () => {},
+    rungs: { of: (id: string) => over.rungOf?.(id) ?? null, record: () => {} },
+  });
+  /** The cancel tool on a book with `orders`; `review` is the fake reviewer (absent = none), `asked` collects what it was shown. */
+  const cancel = (orders: any[], o: { review?: (input: string) => Promise<string>; paused?: boolean; dry?: boolean; rules?: ReturnType<typeof rules> } = {}) => {
+    const asked: string[] = [];
+    const t = makeTools({ client: fakeClient({ ...state(), orders }), dry: () => o.dry ?? false, paused: () => o.paused ?? false, journal: (l) => journal.push(l), thesisFile, rules: o.rules ?? rules({ maxEntryDistancePct: 1 }), reviewCancel: o.review && (async (i) => (asked.push(i), o.review!(i))) }).find((x) => x.name === "cancel_order")!;
+    return { asked, run: (a: object) => t.run({ order_id: "e1", reason: "t", ...a }) };
+  };
+  const reply = (verdict: string, objection = "") => async () => JSON.stringify({ verdict, objection });
+  beforeEach(thesisLevels);
+
+  test("stale_distance that code verifies cancels the entry without the reviewer", async () => {
+    const c = cancel([entry], { rules: rules({ maxEntryDistancePct: 0.1 }), review: reply("invalid") }); // 0.143% from the mid
+    expect(JSON.parse(await c.run({ grounds: { kind: "stale_distance" } })).ok).toBe(true);
+    expect(sent.map((x) => x.tool)).toEqual(["cancel"]);
+    expect(c.asked).toEqual([]);
+    expect(journal.some((l) => l.startsWith("CANCEL GROUNDS verified: stale_distance"))).toBe(true);
+  });
+  test("unverified grounds the reviewer calls invalid are refused with its objection: the order stays", async () => {
+    const c = cancel([entry], { review: reply("invalid", "name the level that was crossed") });
+    await expect(c.run({ grounds: { kind: "other", text: "cleaning up" } })).rejects.toThrow("cancel refused, the order stays: name the level that was crossed");
+    expect(sent).toEqual([]);
+    expect(c.asked).toHaveLength(1);
+    expect(c.asked[0]).toContain("xyz:SP500 long resting entry at 6990");
+    expect(c.asked[0]).toContain("cleaning up");
+    expect(journal.at(-1)).toStartWith("CANCEL REFUSED xyz:SP500 long @6990: name the level that was crossed");
+  });
+  test("a stale_distance claim that is false goes to the reviewer too", async () => {
+    const c = cancel([entry], { rules: rules({ maxEntryDistancePct: 1 }), review: reply("invalid", "it is 0.14% away") });
+    await expect(c.run({ grounds: { kind: "stale_distance" } })).rejects.toThrow("it is 0.14% away");
+    expect(sent).toEqual([]);
+  });
+  test("a reviewer that says valid lets the cancel through, and the journal says so", async () => {
+    const c = cancel([entry], { review: reply("valid", "FOMC changed the thesis, shown in the narrative") });
+    await c.run({ grounds: { kind: "other", text: "the thesis flipped after FOMC" } });
+    expect(sent.map((x) => x.tool)).toEqual(["cancel"]);
+    expect(journal.some((l) => l.startsWith("CANCEL GROUNDS reviewed valid: other"))).toBe(true);
+  });
+  test("a reviewer that throws, answers nonsense, or is missing refuses the cancel", async () => {
+    await expect(cancel([entry], { review: async () => { throw new Error("overloaded"); } }).run({ grounds: { kind: "other", text: "x" } })).rejects.toThrow("the reviewer could not be reached (overloaded)");
+    await expect(cancel([entry], { review: async () => "I think it is fine" }).run({ grounds: { kind: "other", text: "x" } })).rejects.toThrow("the reviewer's answer was unreadable");
+    await expect(cancel([entry]).run({ grounds: { kind: "other", text: "x" } })).rejects.toThrow("no reviewer is available");
+    expect(sent).toEqual([]);
+    expect(journal.filter((l) => l.startsWith("CANCEL REFUSED"))).toHaveLength(3);
+  });
+  test("an entry cancelled with no grounds is refused and the reviewer is not asked", async () => {
+    const c = cancel([entry], { review: reply("valid") });
+    await expect(c.run({})).rejects.toThrow("grounds are required");
+    expect(sent).toEqual([]);
+    expect(c.asked).toEqual([]);
+  });
+  test("an orphan stop leg (no position) and an unknown id need no grounds", async () => {
+    const c = cancel([stop], { review: reply("invalid") });
+    await c.run({ order_id: "s1" });
+    await c.run({ order_id: "gone" });
+    expect(sent.map((x) => x.args.orderId)).toEqual(["s1", "gone"]);
+    expect(c.asked).toEqual([]);
+  });
+  test("a ladder is checked once: stale_distance uses the rung nearest the mid, higher_rung_setup the highest recorded rung", async () => {
+    const rung = (i: number, px: number) => [{ ...entry, orderId: `e${i}`, price: String(px), orderGroupId: `g${i}` }, { ...stop, orderId: `s${i}`, triggerPrice: "6900", orderGroupId: `g${i}` }, { ...stop, orderId: `t${i}`, type: "take_profit_market", triggerPrice: "7200", orderGroupId: `g${i}` }];
+    const orders = [...rung(1, 6990), ...rung(2, 6970), ...rung(3, 6950)];
+    const r = (max: number) => rules({ maxEntryDistancePct: max, rungOf: (id) => (id === "e3" ? 4 : 2) });
+    await expect(cancel(orders, { review: reply("invalid"), rules: r(0.1) }).run({ ladder: true, grounds: { kind: "higher_rung_setup", asset: "xyz:SP500", rung: 4 } })).rejects.toThrow("cancel refused"); // 4 is not above the highest recorded rung 4
+    expect(sent).toEqual([]);
+    const c = cancel(orders, { review: reply("valid"), rules: r(0.1) }); // a claimed rung is never verified by code: the reviewer decides
+    await c.run({ ladder: true, grounds: { kind: "higher_rung_setup", asset: "xyz:SP500", rung: 5 } });
+    expect(sent.map((x) => x.args.orderId)).toEqual(["e1", "e2", "e3"]);
+    expect(c.asked).toHaveLength(1);
+    expect(journal.filter((l) => l.startsWith("CANCEL GROUNDS reviewed valid"))).toHaveLength(1);
+    sent.length = 0;
+    await cancel(orders, { review: reply("invalid"), rules: r(0.1) }).run({ ladder: true, grounds: { kind: "stale_distance" } }); // the nearest rung 6990 is 0.143% away
+    expect(sent).toHaveLength(3);
+    await expect(cancel(orders, { review: reply("invalid"), rules: r(0.2) }).run({ ladder: true, grounds: { kind: "stale_distance" } })).rejects.toThrow("cancel refused"); // 0.143% is within 0.2%, though the far rungs are not
+    expect(sent).toHaveLength(3);
+  });
+  test("paused: the reviewer is not called and the call reports PAUSED as before; dry run still sends nothing", async () => {
+    const c = cancel([entry], { paused: true, review: reply("invalid") });
+    expect(await c.run({ grounds: { kind: "other", text: "x" } })).toStartWith("PAUSED");
+    expect(await cancel([entry], { paused: true }).run({})).toStartWith("PAUSED");
+    expect(c.asked).toEqual([]);
+    expect(sent).toEqual([]);
+    expect(await cancel([entry], { dry: true, review: reply("valid") }).run({ grounds: { kind: "other", text: "x" } })).toStartWith("DRY_RUN");
+    expect(sent).toEqual([]);
+    await expect(cancel([entry], { dry: true, review: reply("invalid", "no") }).run({ grounds: { kind: "other", text: "x" } })).rejects.toThrow("cancel refused");
+  });
+  test("both tools declare the grounds field", () => {
+    const tools = makeTools({ client: fakeClient(), dry: () => false, paused: () => false, journal: () => {}, thesisFile });
+    expect(tools.find((x) => x.name === "cancel_order")!.inputSchema.shape.grounds.isOptional()).toBe(false);
+    expect(tools.find((x) => x.name === "open_bracket")!.inputSchema.shape.grounds.isOptional()).toBe(true);
   });
 });
 
@@ -458,7 +560,8 @@ describe("breakeven", () => {
     await t.run(long);
     expect(Object.keys(t.store.all())).toEqual(["order:o1"]);
     const cancel = makeTools({ client: fakeClient({ ...state(), orders: [{ orderId: "o1", asset: "xyz:SP500", type: "limit", side: "buy", positionSide: "long", status: "open", quantity: "1", price: "6990", reduceOnly: false }] }), dry: () => false, paused: () => false, journal: () => {}, thesisFile, breakeven: t.store }).find((x) => x.name === "cancel_order")!;
-    await cancel.run({ order_id: "o1", reason: "t" });
+    thesisLevels();
+    await cancel.run({ order_id: "o1", grounds: longHit, reason: "t" });
     expect(t.store.all()).toEqual({});
   });
   test("a cancel that was only a dry run keeps the plan", async () => {
@@ -520,7 +623,7 @@ describe("entry rules: limits at levels, with a real stop and a reason", () => {
   const thesisPath = join(mkdtempSync(join(tmpdir(), "thesis-rules-")), "THESIS.md");
   writeFileSync(thesisPath, "## Thesis\nbearish\n\n## Levels\n| | SP500 |\n|-|-|\n| 61.8% | 6992 |\n| 38.2% | 7250 |\n| Shelf | 7398-7437 |\n");
   let entries: number, stopout: number | null, blackout: { name: string } | null, events: EventRec[], released: number, digest: string | null, logged: EntryRecord[];
-  const open = (candles = series(), client: DeskClient = fakeClient(), over: { dry?: boolean; cfg?: Partial<typeof cfg>; bias?: "long" | "short" | "flat" | null; chase?: ChaseStore } = {}) => {
+  const open = (candles = series(), client: DeskClient = fakeClient(), over: { dry?: boolean; cfg?: Partial<typeof cfg & { maxEntryDistancePct: number }>; bias?: "long" | "short" | "flat" | null; chase?: ChaseStore } = {}) => {
     const t = makeTools({
       client, dry: () => over.dry ?? false, paused: () => false, journal: () => {}, thesisFile: thesisPath, chase: over.chase,
       rules: { bias: () => over.bias ?? null, cfg: () => ({ ...cfg, ...over.cfg }), candles, now: () => NOW, blackout: () => blackout, events: () => events, entriesToday: () => entries, reserveEntry: () => (entries < cfg.maxNewEntriesPerDay ? (entries++, true) : false), releaseEntry: () => { entries--; released++; }, lastStopoutAt: () => stopout, digest: () => digest, logEntry: (e) => void logged.push(e) },
@@ -576,11 +679,21 @@ describe("entry rules: limits at levels, with a real stop and a reason", () => {
     test("replaces cancels the stale resting entry in the same step, then places the chase; one slot", async () => {
       const w = world({ orders: shortBracket() });
       const store = createChaseStore(null);
-      await open(series(), w.client, { bias: "short", chase: store })({ ...chaseShort, replaces: "7424.9" });
+      await open(series(), w.client, { bias: "short", chase: store, cfg: { maxEntryDistancePct: 1 } })({ ...chaseShort, replaces: "7424.9", grounds: { kind: "stale_distance" } });
       expect(sent.map((x) => x.tool === "setLeverage" ? `lev ${x.args.leverage}` : x.tool)).toEqual(["cancel", "lev 5", "bracket"]); // the old entry (its legs went with it), the leverage on the now clear asset, the chase
       expect(sent[0]!.args.orderId).toBe("e1");
       expect(entries).toBe(1);
       await expect(open(series(), world({ orders: shortBracket() }).client, { bias: "short", chase: store })({ ...chaseShort, replaces: "7000" })).rejects.toThrow('no resting short entry on xyz:SP500 matches "7000"');
+    });
+    test("replaces without grounds, or with grounds the code cannot verify and no reviewer, is refused: nothing is cancelled, the slot goes back", async () => {
+      const store = createChaseStore(null), w = world({ orders: shortBracket() });
+      await expect(open(series(), w.client, { bias: "short", chase: store })({ ...chaseShort, replaces: "7424.9" })).rejects.toThrow("grounds are required");
+      expect(sent).toEqual([]);
+      await expect(open(series(), w.client, { bias: "short", chase: store })({ ...chaseShort, replaces: "7424.9", grounds: { kind: "stale_distance" } })).rejects.toThrow("cancel refused, the order stays");
+      expect(sent).toEqual([]);
+      expect(entries).toBe(0);
+      expect(released).toBe(1);
+      expect(w.st.orders).toHaveLength(3);
     });
   });
 
@@ -817,7 +930,7 @@ describe("entry rules: limits at levels, with a real stop and a reason", () => {
         { orderId: `e${i}`, asset: "xyz:SP500", type: "limit", side: "sell", positionSide: "short", status: "open", quantity: "1", price: String(7400 + i * 5), reduceOnly: false, orderGroupId: `g${i}` },
         { ...leg(`s${i}`, "stop_market", "7490"), orderGroupId: `g${i}` }, { ...leg(`t${i}`, "take_profit_market", "7000"), orderGroupId: `g${i}` },
       ]);
-      await open(series(), desk(undefined, [...old, ...xs(shortBracket())]).client)({ ...ladder, replaces: "7410" });
+      await open(series(), desk(undefined, [...old, ...xs(shortBracket())]).client, { cfg: { maxEntryDistancePct: 1 } })({ ...ladder, replaces: "7410", grounds: { kind: "stale_distance" } });
       expect(sent.filter((x) => x.tool === "cancel").map((x) => x.args.orderId).sort()).toEqual(["e1", "e2", "e3"]);
       expect(rungs()).toHaveLength(3);
     });
@@ -849,19 +962,21 @@ describe("entry rules: limits at levels, with a real stop and a reason", () => {
         const store = createBreakevenStore(null);
         store.add({ id: "order:e1", asset: "xyz:SP500", side: "short", at: 7300, orderId: "e1", before: [], failures: 0, nextTryAt: 0 });
         const t = makeTools({ client: c, dry: () => false, paused: () => false, journal: (l) => journal.push(l), thesisFile, breakeven: store }).find((x) => x.name === "cancel_order")!;
-        const out = await t.run({ order_id: "e2", ladder: true, reason: "thesis gone" });
+        thesisLevels();
+        const out = await t.run({ order_id: "e2", ladder: true, grounds: shortHit, reason: "thesis gone" });
         expect(sent.map((x) => x.args.orderId)).toEqual(["e1", "e2", "e3"]);
         expect(JSON.parse(out).cancelled).toEqual(["e1", "e2", "e3"]);
         expect(store.all()).toEqual({});
         expect(journal.at(-1)).toContain("CANCEL LADDER short xyz:SP500 3 rungs [7420, 7440, 7460]");
-        await expect(t.run({ order_id: "nope", ladder: true, reason: "t" })).rejects.toThrow("not an unfilled rung of a ladder");
-        await expect(t.run({ order_id: "xe1", ladder: true, reason: "t" })).rejects.toThrow("not an unfilled rung of a ladder");
+        await expect(t.run({ order_id: "nope", ladder: true, grounds: shortHit, reason: "t" })).rejects.toThrow("not an unfilled rung of a ladder");
+        await expect(t.run({ order_id: "xe1", ladder: true, grounds: shortHit, reason: "t" })).rejects.toThrow("not an unfilled rung of a ladder");
       });
       test("cancelling a ladder takes a part-filled rung's remainder too, and then checks the book: the position it leaves without a stop gets one", async () => {
         const orders = rungOrders().map((o) => (o.orderId === "e1" ? { ...o, status: "partially_filled" } : o)); // rung 1 part-filled: findBrackets leaves it out
         const w = world({ orders: orders as any, positions: [{ positionId: "p1", asset: "xyz:SP500", positionSide: "short", quantity: "1", entryPrice: "7420", unrealizedPnl: "0" }] });
         const t = makeTools({ client: w.client, dry: () => false, paused: () => false, journal: (l) => journal.push(l), thesisFile }).find((x) => x.name === "cancel_order")!;
-        const out = await t.run({ order_id: "e2", ladder: true, reason: "thesis gone" });
+        thesisLevels();
+        const out = await t.run({ order_id: "e2", ladder: true, grounds: shortHit, reason: "thesis gone" });
         expect(sent.filter((x) => x.tool === "cancel").map((x) => x.args.orderId)).toEqual(["e2", "e3", "e1"]);
         expect(w.st.orders).toEqual([]); // the legs went with their entries ...
         expect(out).toContain("emergency stop 7500 placed for the short position 1"); // ... so the position got its own
@@ -870,7 +985,8 @@ describe("entry rules: limits at levels, with a real stop and a reason", () => {
       test("cancelling a ladder in dry run or paused sends nothing and checks nothing", async () => {
         const w = world({ orders: rungOrders() as any });
         const t = makeTools({ client: w.client, dry: () => true, paused: () => false, journal: (l) => journal.push(l), thesisFile }).find((x) => x.name === "cancel_order")!;
-        expect(await t.run({ order_id: "e1", ladder: true, reason: "t" })).toStartWith("DRY_RUN");
+        thesisLevels();
+        expect(await t.run({ order_id: "e1", ladder: true, grounds: shortHit, reason: "t" })).toStartWith("DRY_RUN");
         expect(sent).toEqual([]);
       });
       test("close_position says what it leaves: entries that have not filled, ladder rungs included", () => {

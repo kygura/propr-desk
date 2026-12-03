@@ -77,6 +77,7 @@ A contradicting narrative, or a "narrative flip" escalation, means re-evaluating
 
 Stale entries: an unfilled entry listed as STALE (see Settings) must be re-evaluated: cancel it with its stop and TP legs (cancel_order each, same group; a leg
 is refused if the asset has an open position, then leave it) and re-place at the level, flip, or keep it and say why in the journal.
+Cancelling a resting entry (cancel_order, or open_bracket's replaces) needs typed grounds that code checks; grounds the code cannot verify go to a reviewer and may be refused, in which case the order stays.
 
 News: you have web_search only when a big price move woke you: then search what caused the move before acting.
 
@@ -116,6 +117,11 @@ export const REVIEW_SYSTEM = `You review one refusal of an autonomous trader. A 
 Judge whether the refusal is a real, specific blocker or an excuse. A real blocker is concrete: a named level that does not exist, a stop that cannot fit the liquidation buffer, a journaled bias that really goes against the move, a position already there. "Quiet market", "no change" or "would duplicate risk" without a concrete reason are excuses. A missing decision is invalid unless the input shows a blocker.
 The input says whether code verified the claim. A verified claim is valid. With the race far behind, missing a volatile move or an event needs a concrete reason, so lean to invalid when the claim is vague; when the standing is near the target, accept a reasoned judgment.
 For "invalid", the objection names what the trader should look at, in plain words.`;
+
+export const CANCEL_REVIEW_SYSTEM = `You review one request of an autonomous trader to cancel a resting entry order. Reply with ONLY a JSON object {"verdict": "valid" | "invalid", "objection": "<=300 chars"}.
+The input gives the order, the mid, the typed grounds, what code could and could not verify, the reason text, the thesis and the NARRATIVE lines of the news digest. The code could not verify these grounds, so judge them against the inputs.
+Valid only when the grounds are concrete and consistent with the inputs: a named level that price crossed, a thesis or narrative change that the inputs show, a specific better setup. Vague grounds ("cleaning up", "not needed", "reduce risk", "re-evaluate") are invalid, as are grounds the inputs contradict.
+When in doubt, invalid: a resting entry costs nothing until it fills. For "invalid", the objection names what the trader should show, in plain words.`;
 
 export const NEWS_SYSTEM = `You are a markets news desk for a trader of S&P 500, Nasdaq 100, gold, WTI and Brent futures. Search the web, then reply with AT MOST 8 short headline lines
 of market-moving news only. Index drivers: Fed/FOMC speakers, CPI/PCE/NFP/jobs data, megacap earnings, geopolitics, systemic tech and security shocks (encryption or quantum warnings, major hacks, outages, statements by big-tech or security CEOs). Gold drivers: real yields, the US dollar, Fed expectations,

@@ -1,6 +1,6 @@
 import type Anthropic from "@anthropic-ai/sdk";
 import { DECIDER_MAX_TURNS, MANAGER_MAX_TURNS } from "./constants.js";
-import { NEWS_SYSTEM, SCREENER_SYSTEM, REVIEW_SYSTEM } from "./prompt.js";
+import { NEWS_SYSTEM, SCREENER_SYSTEM, REVIEW_SYSTEM, CANCEL_REVIEW_SYSTEM } from "./prompt.js";
 
 export const SCREENER_MODEL = "claude-haiku-5-5" as const;
 export const NEWS_MODEL = "claude-haiku-5-5" as const;
@@ -20,6 +20,11 @@ export function screenerParams(snapshot: string): Anthropic.MessageCreateParamsN
 /** The refusal reviewer: one call on the configured manager model, no tools, a small output cap (a JSON verdict). */
 export function reviewParams(model: string, input: string): Anthropic.MessageCreateParamsNonStreaming {
   return { model, max_tokens: 2000, output_config: { effort: "low" }, system: REVIEW_SYSTEM, messages: [{ role: "user", content: input }] };
+}
+
+/** The cancel reviewer: the same one cheap call as the refusal reviewer, with the system prompt for a request to cancel a resting entry. */
+export function cancelReviewParams(model: string, input: string): Anthropic.MessageCreateParamsNonStreaming {
+  return { model, max_tokens: 2000, output_config: { effort: "low" }, system: CANCEL_REVIEW_SYSTEM, messages: [{ role: "user", content: input }] };
 }
 
 /** The news digest: Haiku with web search (Haiku 5.5 has no dynamic filtering, so the 20250305 tool), two searches at most. */

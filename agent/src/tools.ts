@@ -12,6 +12,7 @@ import { MAX_ENTRY_NOTIONAL, MAX_MARGIN_FRAC } from "./constants.js";
 import type { Regime } from "./regime.js";
 export { MAX_ENTRY_NOTIONAL, MAX_MARGIN_FRAC };
 import { accountEquity } from "../../backend/src/account.js";
+import { cancelGrounds, parseVerdict, reviewInput as cancelReviewInput, verifyGrounds, type CancelGrounds } from "./cancelcheck.js";
 import { accountText } from "./screen.js";
 import { chasePrice, parseBias, tickPx, type ChaseStore } from "./chase.js";
 import { notify } from "./notify.js";
@@ -76,6 +77,8 @@ export interface Ctx {
   duties?: DutyRun;
   /** A desk state fetched at the start of the tick: the first get_state reuses it (briefly, and never after a mutation). */
   seed?: State;
+  /** The cancel reviewer: gets the text of a request to cancel a resting entry whose grounds code could not verify, returns the model's raw reply. Unset = unverified grounds are refused. */
+  reviewCancel?: (input: string) => Promise<string>;
 }
 
 export interface ToolSpec {
@@ -177,7 +180,7 @@ const mid = (s: State, a: string): number => {
 const summary = (r: MutationResult) =>
   JSON.stringify({ ok: r.ok, orderIds: r.orderIds, cancelled: r.cancelled, failed: r.failed, warning: r.warning });
 
-export function makeTools({ client, dry, paused, journal, thesisFile, seed, breakeven, rules, tune, chase: chases, duties }: Ctx): ToolSpec[] {
+export function makeTools({ client, dry, paused, journal, thesisFile, seed, breakeven, rules, tune, chase: chases, duties, reviewCancel }: Ctx): ToolSpec[] {
   const seededAt = Date.now();
   const takeSeed = () => { const s = seed && Date.now() - seededAt < SEED_MS ? seed : undefined; seed = undefined; return s; };
   // get_state shows leverage from a per-tick cache (makeTools runs per tick); open_bracket never trusts it and re-reads right before its guard.
@@ -198,6 +201,41 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
     const r = await send();
     journal(desc);
     return summary(r);
+  }
+
+  /** A cancel of a resting entry that is refused: journaled, and the model is told the order stays. */
+  function refuseCancel(tag: string, why: string): never {
+    journal(`CANCEL REFUSED ${tag}: ${why}`.slice(0, 700));
+    throw new Error(`cancel refused, the order stays: ${why}`);
+  }
+  const needGrounds = (tag: string, g: CancelGrounds | undefined): CancelGrounds => g ?? refuseCancel(tag, "grounds are required to cancel a resting entry: send grounds with kind invalidation_hit, stale_distance, higher_rung_setup, narrative_flip or other");
+
+  /**
+   * The gate on a model-called removal of resting entry orders (one order, a ladder's rungs, or open_bracket's replaces): the grounds must be verified by code, or judged valid by
+   * the reviewer, else the cancel is refused and the order stays. A ladder is checked once, at its rung nearest the mid and the highest rung recorded among its orders.
+   * A paused agent cancels nothing, so the gate stays out of its way (and calls no reviewer).
+   */
+  async function gateCancel(e: { asset: string; side: "long" | "short"; entries: { orderId: string; price: number }[] }, grounds: CancelGrounds | undefined, reason: string, s: State): Promise<void> {
+    if (paused()) return;
+    const m = s.mids[e.asset], mid = Number.isFinite(m) ? m : undefined;
+    const near = [...e.entries].sort((x, y) => Math.abs(x.price - (mid ?? 0)) - Math.abs(y.price - (mid ?? 0)))[0]!;
+    const tag = `${e.asset} ${e.side} @${near.price}`, g = needGrounds(tag, grounds);
+    const recorded = e.entries.map((x) => rules?.rungs?.of(x.orderId) ?? null).filter((r): r is number => r !== null);
+    let thesis = "";
+    try { thesis = readFileSync(thesisFile, "utf8"); } catch { /* no thesis file yet */ }
+    const order = { asset: e.asset, side: e.side, price: near.price, rung: recorded.length ? Math.max(...recorded) : null };
+    const v = verifyGrounds(g, { order, mid, maxEntryDistancePct: rules?.cfg().maxEntryDistancePct, digest: rules?.digest() ?? null, thesis });
+    if (v.verified) { journal(`CANCEL GROUNDS verified: ${g.kind} ${v.detail}`); return; }
+    if (!reviewCancel) refuseCancel(tag, `the ${g.kind} grounds could not be verified (${v.detail}) and no reviewer is available`);
+    let verdict: ReturnType<typeof parseVerdict>;
+    try {
+      verdict = parseVerdict(await reviewCancel(cancelReviewInput({ order, mid, grounds: g, detail: v.detail, reason, thesis, digest: rules?.digest() ?? null })));
+    } catch (err) {
+      return refuseCancel(tag, `the reviewer could not be reached (${(err as Error).message.slice(0, 120)}); the ${g.kind} grounds were not verified (${v.detail})`);
+    }
+    if (!verdict) refuseCancel(tag, `the reviewer's answer was unreadable; the ${g.kind} grounds were not verified (${v.detail})`);
+    if (verdict.verdict !== "valid") refuseCancel(tag, `${verdict.objection || "the reviewer found the grounds too vague"} (${g.kind} grounds not verified: ${v.detail})`);
+    journal(`CANCEL GROUNDS reviewed valid: ${g.kind} ${v.detail}${verdict.objection ? ` | ${verdict.objection}` : ""}`);
   }
 
   /** Why leverage cannot be changed on this asset right now, or null. A position's resting stop keeps Propr from changing it (13307), so with a position it is fixed; resting entries are re-placed only on an otherwise clear asset. */
@@ -324,10 +362,11 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
         rungs: z.number().int().min(2).max(5).optional().describe("ladder only: number of limit orders spread evenly over the zone (2 to 5)"),
         distribution: z.enum(["equal", "deeper"]).optional().describe("ladder only: \"deeper\" (default) puts more size at the better-priced end of the zone (away from the mid), \"equal\" splits it evenly"),
         replaces: z.string().optional().describe("optional: cancel your own resting entry on this asset and side first, in the same step (one entry slot): its entry price, or \"all\". An entry that is a rung of a ladder cancels the whole ladder's unfilled rungs"),
+        grounds: cancelGrounds.optional().describe("REQUIRED when replaces is set (ignored otherwise): why the resting entry may be cancelled, as one typed object. {kind:\"invalidation_hit\", level} price traded through the level that invalidates the order's idea (a long is invalidated below it, a short above it); {kind:\"stale_distance\"} the order is farther from the mid than the stale-entry distance setting; {kind:\"higher_rung_setup\", asset, rung} the margin is needed for a better setup of that risk-ladder rung (1 to 5); {kind:\"narrative_flip\", quote} the digest's NARRATIVE line flipped against the order, quoted verbatim; {kind:\"other\", text} anything else. Code checks the first four; what it cannot verify goes to a reviewer that may refuse, and then the order stays"),
         breakeven_at: z.number().positive().optional().describe("optional: once the price crosses this (between entry and take profit) the stop is moved to the entry, by code, without waking you"),
         reason,
       }),
-      run: async (a: { asset: string; side: "long" | "short"; quantity: number; stop: number; take_profit: number; entry_price?: number; level?: number; level_source?: LevelSource; confidence?: Claims; leverage?: number; mode?: "level" | "chase" | "ladder"; zone_from?: number; zone_to?: number; rungs?: number; distribution?: Distribution; replaces?: string; breakeven_at?: number; reason: string }) => {
+      run: async (a: { asset: string; side: "long" | "short"; quantity: number; stop: number; take_profit: number; entry_price?: number; level?: number; level_source?: LevelSource; confidence?: Claims; leverage?: number; mode?: "level" | "chase" | "ladder"; zone_from?: number; zone_to?: number; rungs?: number; distribution?: Distribution; replaces?: string; grounds?: CancelGrounds; breakeven_at?: number; reason: string }) => {
         guardAsset(a.asset);
         const bad = qtyError(a.asset as AssetId, a.quantity);
         if (bad) throw new Error(bad);
@@ -345,6 +384,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
         const resting = findBrackets(s.orders);
         const old = a.replaces ? withLadderMates(resting, resting.filter((b) => b.asset === a.asset && b.side === a.side && (/^all/i.test(a.replaces!) || Math.abs(b.price - Number(a.replaces)) / b.price < 0.001))) : [];
         if (a.replaces && !old.length) throw new Error(`replaces: no resting ${a.side} entry on ${a.asset} matches "${a.replaces}"`);
+        if (old.length && !paused()) needGrounds(`${a.asset} ${a.side} @${old[0]!.price}`, a.grounds); // before anything is cancelled or sized: replaces needs grounds
         const err = (refs ?? [px]).map((r) => bracketError(a.side, r, a.stop, a.take_profit)).find(Boolean); // every rung must sit between the stop and the take profit
         if (err) throw new Error(err);
         if (a.breakeven_at !== undefined) {
@@ -485,6 +525,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
         }
         try {
           let st2 = s;
+          if (old.length) await gateCancel({ asset: a.asset, side: a.side, entries: old.map((b) => ({ orderId: b.entryId, price: b.price })) }, a.grounds, a.reason, s); // every other check has run: the grounds are judged last, before the cancel
           if (old.length && !paused() && !dry()) { // replace the stale entry: cancel it first (its legs go with it), and look before going on
             for (const b of old) await cancelQuiet(client, b.entryId, `replaced: ${a.reason}`.slice(0, 480));
             st2 = await client.state();
@@ -663,9 +704,14 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
     },
     {
       name: "cancel_order",
-      description: "Cancel a working order (e.g. a stale entry). Refused for a stop / take-profit leg while that asset has an open position: use move_stop to replace a stop. With ladder=true and the order_id of any rung of a LADDER line, every unfilled rung of that ladder is cancelled (their legs go with them).",
-      inputSchema: z.object({ order_id: z.string().describe("orderId from get_state"), ladder: z.boolean().optional().describe("cancel all the unfilled rungs of the ladder this order is a rung of"), reason }),
-      run: async (a: { order_id: string; ladder?: boolean; reason: string }) => {
+      description: "Cancel a working order (e.g. a stale entry). Refused for a stop / take-profit leg while that asset has an open position: use move_stop to replace a stop. With ladder=true and the order_id of any rung of a LADDER line, every unfilled rung of that ladder is cancelled (their legs go with them). Cancelling a resting ENTRY needs typed grounds that code checks; grounds it cannot verify go to a reviewer that may refuse, and then the order stays.",
+      inputSchema: z.object({
+        order_id: z.string().describe("orderId from get_state"),
+        ladder: z.boolean().optional().describe("cancel all the unfilled rungs of the ladder this order is a rung of"),
+        grounds: cancelGrounds.describe("why the order may be cancelled, as one typed object. {kind:\"invalidation_hit\", level} price traded through the level that invalidates the order's idea (a long is invalidated below it, a short above it); {kind:\"stale_distance\"} the order is farther from the mid than the stale-entry distance setting; {kind:\"higher_rung_setup\", asset, rung} the margin is needed for a better setup of that risk-ladder rung (1 to 5); {kind:\"narrative_flip\", quote} the digest's NARRATIVE line flipped against the order, quoted verbatim; {kind:\"other\", text} anything else. Enforced for resting entry orders only; for a stop or take-profit leg with no open position (an orphan leg) send {kind:\"other\", text:\"orphan leg\"}"),
+        reason,
+      }),
+      run: async (a: { order_id: string; ladder?: boolean; grounds?: CancelGrounds; reason: string }) => {
         // Cancelling the protection of an open position is a move_stop job: that places the new stop before dropping the old one.
         const s = await client.state();
         const o = s.orders.find((x) => x.orderId === a.order_id);
@@ -677,6 +723,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
           if (!lad) throw new Error(`${a.order_id} is not an unfilled rung of a ladder (a ladder is 2 or more resting entries of one asset and side with the same stop and take profit): cancel it on its own`);
           const part = partialRungs(s.orders, lad); // a part-filled rung still rests with its remainder: it goes too (findBrackets leaves it out)
           const ids = [...lad.rungs.map((r) => r.entryId), ...part.map((o) => o.orderId)], gone: string[] = [];
+          await gateCancel({ asset: lad.asset, side: lad.side, entries: [...lad.rungs.map((r) => ({ orderId: r.entryId, price: r.price })), ...part.map((o) => ({ orderId: o.orderId, price: Number(o.price) }))].filter((x) => x.price > 0) }, a.grounds, a.reason, s);
           const out = await mutate(`CANCEL LADDER ${lad.side} ${lad.asset} ${lad.rungs.length} rungs [${lad.rungs.map((r) => r.price).join(", ")}]${part.length ? ` + ${part.length} part-filled` : ""} | ${a.reason}`, async () => {
             for (const id of ids) {
               try { await cancelQuiet(client, id, a.reason.slice(0, 480)); } catch (e) { throw new Error(`cancelled ${gone.length} of ${ids.length} rungs, then ${id} failed: ${(e as Error).message}`); }
@@ -689,6 +736,10 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
           const brackets = [...lad.rungs, ...part.map((o) => ({ asset: o.asset, side: lad.side, qty: Number(o.quantity), price: Number(o.price), stop: lad.stop, tp: lad.tp, entryId: o.orderId, legIds: [] as string[] }))];
           const t = await afterTrouble({ client, journal, fail: noteIssue }, { asset: lad.asset, from: 0, to: 0, brackets }, new Set(), "ladder cancelled");
           return t.emergency.length ? `${out}\n${t.emergency.join("; ")}. Check get_state and the position's stop` : out;
+        }
+        if (o && o.reduceOnly !== true && !/stop|take_profit/.test(o.type)) { // a resting entry: an orphan stop / take-profit leg (no position) is not gated
+          const px = Number(o.price), side = o.positionSide === "long" || o.positionSide === "short" ? o.positionSide : o.side === "buy" ? "long" : "short";
+          await gateCancel({ asset: o.asset, side, entries: [{ orderId: o.orderId, price: px > 0 ? px : s.mids[o.asset] ?? 0 }] }, a.grounds, a.reason, s);
         }
         const out = await mutate(`CANCEL ${a.order_id} | ${a.reason}`, () => client.cancel({ orderId: a.order_id, note: a.reason }));
         if (!/^(PAUSED|DRY_RUN)/.test(out)) breakeven?.dropOrder(a.order_id); // a cancelled entry takes its breakeven plan with it
