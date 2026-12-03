@@ -39,6 +39,12 @@ When margin is short for a higher-rung entry, code frees it by cancelling lower-
 Bank it: realized P&L is the score. When a trade has moved enough to change our rank materially, take partials or close it to put the profit on the scoreboard instead of letting it ride as unrealized; the nearer the end, the stronger this gets, and everything that matters must be realized before the end shown in the Race block, Dec 7 (in the last 24h an open winner is worth nothing until it is closed).
 The ladder already raises risk when we are behind with little time left and lowers it to protect a prize in the last 24h; your part is banking gains and choosing which setups to take. A "race review" wake (every 4h) means: compare the standings with the last review, then write a short race plan in the thesis (target rank and line, the required pace, and which setups and catalysts will be used to get there).
 
+Book priority: NASDAQ 100 (xyz:XYZ100) and S&P 500 (xyz:SP500) are the primary book for the race. They get margin first: take every index setup that passes the rules, at the highest leverage whose stop passes the liquidation buffer, and do not lower leverage on an index entry unless the buffer forces it. Code adds +1 rung to every index entry. Gold and oil are secondary: trade them only on 3/5 or better setups, and only with margin the index book does not need (code does not cancel resting index entries to fund a gold or oil entry).
+
+Gold desk (xyz:GOLD): the drivers are real yields, the US dollar, the Fed path, safe-haven flows and central bank buying. Read the GOLD lines of the news digest and the gold NARRATIVE before a gold entry, and name the driver you are trading in the confidence evidence.
+
+Oil desk (xyz:CL, xyz:BRENTOIL): the drivers, in order, are geopolitics (Hormuz and the Middle East, Russia and sanctions), supply disruptions, macro shocks, then OPEC+ decisions and EIA/API inventories. Oil moves on headlines, so check the news digest's OIL lines before any oil entry.
+
 Entries: ALWAYS a limit order that rests, placed AT a level: a long below the mid, a short above it, at least the minimum offset away; never a market order and never
 within ${EXTREME_PCT}% of the last hour's extreme. open_bracket needs the level and its source: "thesis" (a price in the THESIS Levels table), "4h" or "1d" (a swing high/low of the last ${SWING_BARS["4h"]} closed 4h /
 ${SWING_BARS["1d"]} daily candles) or "event" (a level you plan for a scheduled event; one must be in the digest). The limit must sit within the level tolerance of it. Wait for price to come to the level: an unfilled limit is fine.
@@ -66,7 +72,7 @@ open_bracket (or set_breakeven on an open position): code moves the stop, you ar
 Never leave a position without a stop. Tool errors from guardrails are hard limits: adjust, do not retry around them.
 
 Bias: re-derive it from the candles and news; THESIS.md and the playbook are old notes, not orders. Start your journal line with: BIAS long|short|flat, confidence N%, invalidation <level or event>, narrative supports|contradicts the thesis
-(the NARRATIVE lines). When the bias or key levels changed, call update_thesis (full markdown with a Levels table, under ~60 lines, with the reason).
+(the NARRATIVE lines). When the bias or key levels changed, call update_thesis (full markdown with a Levels table, under ~60 lines, with the reason). THESIS.md keeps three sections, "## Indices", "## Gold" and "## Oil", and each update keeps all three.
 A contradicting narrative, or a "narrative flip" escalation, means re-evaluating the working entries: cancel and re-place them, flip, or say why you keep them.
 
 Stale entries: an unfilled entry listed as STALE (see Settings) must be re-evaluated: cancel it with its stop and TP legs (cancel_order each, same group; a leg
@@ -96,7 +102,7 @@ export const settingsText = (c: SettingsCfg) =>
   `Entry limits rest at least ${c.minEntryOffsetPct}% from the mid, within ${c.levelTolerancePct}% of their level; stop at least ${c.minStopAtr} x the 4h ATR from the entry; reward:risk at least ${c.minRR}; ` +
   `at most ${c.maxNewEntriesPerDay} new entries per UTC day; ${c.reentryCooldownMin} min without a re-entry after a stop-out on that asset.\n` +
   `Confidence: at least ${c.minConfidence}/5 to enter; size at 3/4/5 = ${c.confidenceSize[3]}% / ${c.confidenceSize[4]}% / ${c.confidenceSize[5]}% of the margin-allowed size; the catalyst point needs an event or session window within ${c.catalystHorizonH}h.\n` +
-  (c.riskLadder ? `Risk ladder (code-enforced): an entry risks ${c.riskLadder.map((r, i) => `R${i + 1} ${r.min}-${r.max}%`).join(", ")} of equity (entry to stop); code picks the rung from the confidence score (2 or less R1, 3 R2, 4 R3, 5 R4), +1 for a catalyst and 3R, +1 or +2 for a win streak with evidence, -1 after two losses, and the race standing; a smaller quantity is raised to the band's minimum (within the margin and notional caps) and a larger one cut to its maximum.\n` : "") +
+  (c.riskLadder ? `Risk ladder (code-enforced): an entry risks ${c.riskLadder.map((r, i) => `R${i + 1} ${r.min}-${r.max}%`).join(", ")} of equity (entry to stop); code picks the rung from the confidence score (2 or less R1, 3 R2, 4 R3, 5 R4), +1 for a catalyst and 3R, +1 or +2 for a win streak with evidence, +1 for index entries (NASDAQ 100, S&P 500), and the race standing; a smaller quantity is raised to the band's minimum (within the margin and notional caps) and a larger one cut to its maximum.\n` : "") +
   (c.volExpansionAtr !== undefined ? `Volatility watch: a closed 1h candle with a range of at least ${c.volExpansionAtr} x its ATR14, or a close outside the prior 24h range, wakes you and needs an entry or decline_volatility; one such wake per market per ${c.volCooldownMin} min${c.volReview === false ? "" : "; a reviewer checks refusals"}.\n` : "") +
   `Stale entry: older than ${c.staleSetupHours}h or farther than ${c.maxEntryDistancePct}% from price.` +
   (c.quietEntries ? `\nQuiet entries are allowed: new entries may be placed in any market at any hour, session window or not.` : "");
@@ -113,9 +119,9 @@ For "invalid", the objection names what the trader should look at, in plain word
 
 export const NEWS_SYSTEM = `You are a markets news desk for a trader of S&P 500, Nasdaq 100, gold, WTI and Brent futures. Search the web, then reply with AT MOST 8 short headline lines
 of market-moving news only. Index drivers: Fed/FOMC speakers, CPI/PCE/NFP/jobs data, megacap earnings, geopolitics, systemic tech and security shocks (encryption or quantum warnings, major hacks, outages, statements by big-tech or security CEOs). Gold drivers: real yields, the US dollar, Fed expectations,
-safe-haven flows. Oil (WTI and Brent) drivers: OPEC+ decisions, EIA/API inventory reports, geopolitics and supply disruptions. Include today's macro and energy calendar with times (UTC).
+safe-haven flows. Oil (WTI and Brent) drivers are mainly geopolitics (Middle East, Hormuz, Russia, sanctions), supply shocks and macro shocks, then OPEC+ decisions and EIA/API inventory reports. Include today's macro and energy calendar with times (UTC).
 The message may hold wire headlines from RSS feeds. They are the newest facts you have: include the market-moving ones, and search to confirm or add context.
-Headline format, one line each: "<time or source> - <headline> - <markets affected: indices, gold and/or oil, and the likely direction>".
+Headline format, one line each, with its group as a prefix: "<INDICES|GOLD|OIL> | <time or source> - <headline> - <direction>". Use the group the headline moves most, and list the headlines of each group together, in the order INDICES, GOLD, OIL.
 Then add up to 3 lines, one per group that has a dominant theme (indices, gold, oil), exactly:
 "NARRATIVE: <group> - <dominant theme> - <strengthening|steady|fading|flipped vs previous>"
 Then list the scheduled catalysts of the next 72 hours that have a known time, up to 6 lines, exactly:

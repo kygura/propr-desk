@@ -1031,7 +1031,7 @@ describe("confidence score gates and sizes entries", () => {
   const small = () => ({ ...state({ balance: "10000", totalInitialMargin: "0" }) });
   let logged: EntryRecord[], entries: number, digest: string | null;
   const cfg = { minEntryOffsetPct: 0.1, levelTolerancePct: 0.15, minStopAtr: 0.5, minRR: 2, maxNewEntriesPerDay: 9, reentryCooldownMin: 120, minConfidence: 3, catalystHorizonH: 12, confidenceSize: { 3: 60, 4: 80, 5: 100 } };
-  const open = (o: { trend?: 1 | 0 | -1; mid?: number; cfg?: Partial<typeof cfg & { riskLadder: { min: number; max: number }[] }>; dry?: boolean; client?: DeskClient; outcomes?: number[] /* pnl, newest first */; rungs?: { of: (id: string) => number | null; record: (ids: string[], rung: number) => void } } = {}) => {
+  const open = (o: { trend?: 1 | 0 | -1; mid?: number; cfg?: Partial<typeof cfg & { riskLadder: { min: number; max: number }[]; maxEntryDistancePct: number }>; dry?: boolean; client?: DeskClient; outcomes?: number[] /* pnl, newest first */; rungs?: { of: (id: string) => number | null; record: (ids: string[], rung: number) => void } } = {}) => {
     const t = makeTools({
       client: o.client ?? fakeClient(small()), dry: () => o.dry ?? false, paused: () => false, journal: (l) => journal.push(l), thesisFile: thesisPath,
       rules: { rungs: o.rungs, cfg: () => ({ ...cfg, ...o.cfg }), candles: mk(o.trend ?? 0, o.mid), now: () => NOW, blackout: () => null, events: () => [], entriesToday: () => entries, reserveEntry: () => true, releaseEntry: () => {}, lastStopoutAt: () => null, digest: () => digest, logEntry: (e) => void logged.push(e), recentOutcomes: () => (o.outcomes ?? []).map((pnl) => ({ asset: "xyz:SP500", side: "long" as const, pnl: pnl * 500, closedAt: 0 })) },
@@ -1145,7 +1145,7 @@ describe("confidence score gates and sizes entries", () => {
   });
 
   describe("risk ladder", () => {
-    const ladder = [{ min: 5, max: 8 }, { min: 10, max: 12 }, { min: 15, max: 18 }, { min: 20, max: 25 }, { min: 25, max: 35 }];
+    const ladder = [{ min: 5, max: 8 }, { min: 5, max: 8 }, { min: 10, max: 12 }, { min: 15, max: 18 }, { min: 25, max: 35 }]; // SP500 entries get +1 rung (index focus), so R3 holds the band a 3/5 entry used to get at R2
     const units = (pct: number) => (pct / 100) * 10_000 / 60; // entry 6990, stop 6930: 60 a unit
     const up = (pct: number) => Math.ceil(units(pct) * 1000 - 1e-9) / 1000, down = (pct: number) => Math.floor(units(pct) * 1000 + 1e-9) / 1000;
     const cap = (frac: number) => Math.floor(fullQty * frac * 1000 + 1e-9) / 1000;
@@ -1153,24 +1153,24 @@ describe("confidence score gates and sizes entries", () => {
     const rungOf = (out: string) => out.match(/rung (R\d) of 5/)![1];
 
     test("a small order is raised to the rung's minimum risk", async () => {
-      const out = await open({ cfg: { riskLadder: ladder } })({ ...order, quantity: 5 }); // 3/5 -> R2: 10-12% of 10K at 60 a unit
+      const out = await open({ cfg: { riskLadder: ladder } })({ ...order, quantity: 5 }); // 3/5 -> R2, +1 index focus -> R3: 10-12% of 10K at 60 a unit
       expect(sent[0]!.args.quantity).toBe(up(10));
-      expect(out).toContain(`rung R2 of 5 (base 3/5 -> R2): risk band 10-12% of equity, size raised from 5 to ${up(10)} to risk at least 10% of equity`);
+      expect(out).toContain(`rung R3 of 5 (base 3/5 -> R2; +1 index focus): risk band 10-12% of equity, size raised from 5 to ${up(10)} to risk at least 10% of equity`);
       expect(up(10) * 60).toBeGreaterThanOrEqual(1_000);
-      expect(journal.some((l) => l.includes("OPEN long xyz:SP500") && l.includes("RUNG R2 of 5 (base 3/5 -> R2) risk 10-12% of equity"))).toBe(true);
-      expect(sent[0]!.args.note).toStartWith("[conf 3/5 (level,catalyst,narrative) R2] t");
+      expect(journal.some((l) => l.includes("OPEN long xyz:SP500") && l.includes("RUNG R3 of 5 (base 3/5 -> R2; +1 index focus) risk 10-12% of equity"))).toBe(true);
+      expect(sent[0]!.args.note).toStartWith("[conf 3/5 (level,catalyst,narrative) R3] t");
     });
 
     test("an oversized order is cut to the rung's maximum risk", async () => {
       const out = await open({ cfg: { riskLadder: ladder } })({ ...order, quantity: 60 }); // 3/5: cut to 60% of the margin room (27.47), still over the 12% max (20)
       expect(sent[0]!.args.quantity).toBe(down(12));
-      expect(out).toContain(`size cut from 60 to ${cap(0.6)} (60% of the margin-allowed size) rung R2 of 5`);
+      expect(out).toContain(`size cut from 60 to ${cap(0.6)} (60% of the margin-allowed size) rung R3 of 5`);
       expect(out).toContain(`cut from ${cap(0.6)} to ${down(12)} to risk at most 12% of equity`);
       expect(down(12) * 60).toBeLessThanOrEqual(1_200);
     });
 
     test("an order inside the band is left alone; the raise stops at the margin-allowed size and says so", async () => {
-      const out = await open({ cfg: { riskLadder: ladder } })({ ...order, quantity: 18 }); // the R2 band is 16.67 to 20 units
+      const out = await open({ cfg: { riskLadder: ladder } })({ ...order, quantity: 18 }); // the R3 band is 16.67 to 20 units
       expect(sent[0]!.args.quantity).toBe(18);
       expect(out).toContain("size 18 kept");
       const capped = await open({ trend: 1, cfg: { riskLadder: [...ladder.slice(0, 4), { min: 50, max: 60 }] } })({ ...big, quantity: 5 }); // 5/5 -> R5 wants $5K = 83.3 units; the margin allows less
@@ -1184,42 +1184,51 @@ describe("confidence score gates and sizes entries", () => {
     });
 
     test("the catalyst and 3R points lift the base rung by one", async () => {
-      expect(rungOf(await open({ cfg: { riskLadder: steps } })({ ...big, quantity: 1 }))).toBe("R4"); // 4/5: base R3, +1
+      expect(rungOf(await open({ cfg: { riskLadder: steps } })({ ...big, quantity: 1 }))).toBe("R5"); // 4/5: base R3, +1 catalyst and 3R, +1 index focus
     });
 
     test("a win streak lifts the rung when the entry has evidence, and does not without it", async () => {
-      expect(rungOf(await open({ cfg: { riskLadder: steps } })({ ...order, quantity: 1 }))).toBe("R2"); // 3/5 with the catalyst point, no history
+      expect(rungOf(await open({ cfg: { riskLadder: steps } })({ ...order, quantity: 1 }))).toBe("R3"); // 3/5 with the catalyst point, no history: base R2, +1 index focus
       const lifted = await open({ cfg: { riskLadder: steps }, outcomes: [30, 12, -5] })({ ...order, quantity: 1 }); // two wins in a row: +2
-      expect(rungOf(lifted)).toBe("R4");
+      expect(rungOf(lifted)).toBe("R5");
       expect(lifted).toContain("+2 win streak 2");
-      expect(sent[1]!.args.quantity).toBe(up(4));
+      expect(sent[1]!.args.quantity).toBe(up(5));
       digest = null; // no narrative: 2/5 (level, catalyst), under the score the win bonus needs
       const flat = await open({ cfg: { riskLadder: steps, minConfidence: 0 }, outcomes: [30, 12] })({ ...order, quantity: 1 });
-      expect(rungOf(flat)).toBe("R1");
+      expect(rungOf(flat)).toBe("R2"); // base R1, +1 index focus
       expect(flat).not.toContain("win streak");
     });
 
-    test("two losses in a row lower the rung by one, however long the streak", async () => {
-      const lowered = await open({ cfg: { riskLadder: steps }, outcomes: [-8, -3] })({ ...order, quantity: 1 });
-      expect(rungOf(lowered)).toBe("R1");
-      expect(lowered).toContain("-1 two losses");
-      expect(sent[0]!.args.quantity).toBe(up(1));
-      expect(rungOf(await open({ cfg: { riskLadder: steps }, outcomes: [-8, -3, -1, -9, -2] })({ ...order, quantity: 1 }))).toBe("R1");
-      expect(rungOf(await open({ cfg: { riskLadder: steps }, outcomes: [-8, 3, -3] })({ ...order, quantity: 1 }))).toBe("R2"); // not two in a row
+    test("losses do not lower the rung", async () => {
+      const after = await open({ cfg: { riskLadder: steps }, outcomes: [-8, -3] })({ ...order, quantity: 1 });
+      expect(rungOf(after)).toBe("R3"); // base R2, +1 index focus
+      expect(after).not.toContain("two losses");
+      expect(sent[0]!.args.quantity).toBe(up(3));
+      expect(rungOf(await open({ cfg: { riskLadder: steps }, outcomes: [-8, -3, -1, -9, -2] })({ ...order, quantity: 1 }))).toBe("R3");
+    });
+
+    test("an index entry gets +1 rung, shown as index focus; gold and oil do not", async () => {
+      const idx = await open({ cfg: { riskLadder: steps } })({ ...order, quantity: 1 });
+      expect(idx).toContain("+1 index focus");
+      const gold = { asset: "xyz:GOLD", side: "long", quantity: 1, entry_price: 3990, stop: 3930, take_profit: 4170, level: 3992, level_source: "thesis", confidence: { ...order.confidence, narrative: "NARRATIVE: gold - real yields falling - strengthening" }, reason: "t" };
+      digest = "NARRATIVE: gold - real yields falling - strengthening";
+      const g = await open({ mid: 4000, cfg: { riskLadder: steps } })(gold); // 4/5: base R3, +1 catalyst and 3R
+      expect(rungOf(g)).toBe("R4");
+      expect(g).not.toContain("index focus");
     });
 
     test("a ladder-mode entry is sized as a total, with the risk taken at its weighted average price", async () => {
-      const zone = { ...order, mode: "ladder", entry_price: undefined, zone_from: 6992, zone_to: 6975, rungs: 3, distribution: "equal", level: 6992, quantity: 60, stop: 6930, take_profit: 7125 }; // 3/5: R2, max 12%
+      const zone = { ...order, mode: "ladder", entry_price: undefined, zone_from: 6992, zone_to: 6975, rungs: 3, distribution: "equal", level: 6992, quantity: 60, stop: 6930, take_profit: 7125 }; // 3/5: R3, max 12%
       const out = await open({ cfg: { riskLadder: ladder } })(zone);
       const total = sent.reduce((x, c) => x + c.args.quantity, 0), avg = sent.reduce((x, c) => x + c.args.quantity * c.args.entryPrice, 0) / total;
       expect(total * (avg - 6930)).toBeLessThanOrEqual(0.12 * 10_000 + 1e-6);
-      expect(out).toContain("rung R2 of 5");
+      expect(out).toContain("rung R3 of 5");
     });
   });
 
   describe("margin reclaim", () => {
-    const ladder = [{ min: 5, max: 8 }, { min: 10, max: 12 }, { min: 15, max: 18 }, { min: 20, max: 25 }, { min: 25, max: 35 }];
-    const wantQty = Math.ceil(((10 / 100) * 10_000 / 60) * 1000 - 1e-9) / 1000; // 3/5 -> R2: 10% of 10K at 60 a unit
+    const ladder = [{ min: 5, max: 8 }, { min: 5, max: 8 }, { min: 10, max: 12 }, { min: 15, max: 18 }, { min: 25, max: 35 }]; // SP500 entries get +1 rung, so R3 holds the band a 3/5 entry used to get at R2
+    const wantQty = Math.ceil(((10 / 100) * 10_000 / 60) * 1000 - 1e-9) / 1000; // 3/5 -> R2, +1 index focus -> R3: 10% of 10K at 60 a unit
     /** A resting limit entry with its stop and take profit, as the desk lists it. */
     const rest = (id: string, asset: string, side: "long" | "short", qty: number, price: number): State["orders"] => {
       const group = `g-${id}`, open = side === "long" ? "buy" : "sell", close = side === "long" ? "sell" : "buy", stop = side === "long" ? price * 0.98 : price * 1.02, tp = side === "long" ? price * 1.05 : price * 0.95;
@@ -1252,31 +1261,31 @@ describe("confidence score gates and sizes entries", () => {
       const small1 = sent.find((c) => c.tool === "bracket")!.args.quantity;
       expect(without).not.toContain("reclaimed");
       sent.length = 0; journal.length = 0;
-      const out = await open({ client: desk(), cfg: { riskLadder: ladder }, rungs: rungs({ cl1: 1 }) })({ ...order, quantity: 5 }); // CL at R1 (below R2), gold has no recorded rung
+      const out = await open({ client: desk(), cfg: { riskLadder: ladder }, rungs: rungs({ cl1: 1 }) })({ ...order, quantity: 5 }); // CL at R1 (below R3), gold has no recorded rung
       expect(cancels()).toEqual(["cl1", "g1"]);
       const qty = sent.find((c) => c.tool === "bracket")!.args.quantity;
       expect(qty).toBe(wantQty);
       expect(qty).toBeGreaterThan(small1);
       expect(journal.filter((l) => l.startsWith("RECLAIM cancel"))).toEqual([
-        expect.stringMatching(/^RECLAIM cancel xyz:GOLD short 1 order\(s\) Rnone 0\.\d+% from price, freed ~\$2004 for xyz:SP500 R2$/),
-        expect.stringMatching(/^RECLAIM cancel xyz:CL long 1 order\(s\) R1 0\.\d+% from price, freed ~\$2995 for xyz:SP500 R2$/),
+        expect.stringMatching(/^RECLAIM cancel xyz:GOLD short 1 order\(s\) Rnone 0\.\d+% from price, freed ~\$2004 for xyz:SP500 R3$/),
+        expect.stringMatching(/^RECLAIM cancel xyz:CL long 1 order\(s\) R1 0\.\d+% from price, freed ~\$2995 for xyz:SP500 R3$/),
       ]);
-      expect(out).toContain("margin reclaimed for this R2 entry");
+      expect(out).toContain("margin reclaimed for this R3 entry");
       expect(out).toContain("xyz:CL long 1 order(s)");
-      expect(recorded).toEqual([[["o1"], 2]]); // the placed entry keeps its rung
+      expect(recorded).toEqual([[["o1"], 3]]); // the placed entry keeps its rung
     });
 
     test("a resting entry at an equal or higher rung, near the price, is protected", async () => {
-      const out = await open({ client: desk(), cfg: { riskLadder: ladder }, rungs: rungs({ cl1: 2, g1: 4 }) })({ ...order, quantity: 5 });
+      const out = await open({ client: desk(), cfg: { riskLadder: ladder }, rungs: rungs({ cl1: 3, g1: 4 }) })({ ...order, quantity: 5 });
       expect(cancels()).toEqual([]);
       expect(journal.some((l) => l.startsWith("RECLAIM"))).toBe(false);
       expect(out).not.toContain("reclaimed");
       expect(sent.find((c) => c.tool === "bracket")!.args.quantity).toBeLessThan(wantQty); // sized to the little margin there is
     });
 
-    test("a protected rung that is stale by distance is still taken", async () => {
-      await open({ client: desk(), cfg: { riskLadder: ladder, maxEntryDistancePct: 0.1 }, rungs: rungs({ cl1: 5, g1: 5 }) })({ ...order, quantity: 5 }); // both rest about 0.17% to 0.2% away
-      expect(cancels()).toEqual(["cl1", "g1"]);
+    test("a stale resting entry is taken when its rung is equal or lower, and kept when its rung is higher", async () => {
+      await open({ client: desk(), cfg: { riskLadder: ladder, maxEntryDistancePct: 0.1 }, rungs: rungs({ cl1: 3, g1: 5 }) })({ ...order, quantity: 5 }); // both rest about 0.17% to 0.2% away, over the 0.1% setting
+      expect(cancels()).toEqual(["cl1"]);
     });
 
     test("a dry run cancels nothing, journals what it would, and sizes as if nothing was freed", async () => {
@@ -1457,7 +1466,7 @@ describe("decline_required: the code checks what it can, the rest is marked unve
     expect(await make({ state: state({ totalInitialMargin: "40000" }) }).run({ check: "margin_full" })).toContain("verified"); // 80% of 50k is used up
   });
   test("the judgment checks are accepted and marked unverified", async () => {
-    for (const check of ["no_valid_level", "bias_against_move", "stop_beyond_liquidation"]) {
+    for (const check of ["no_valid_level", "bias_against_move", "stop_beyond_liquidation"] as const) {
       journal = [];
       const m = make();
       expect(await m.run({ check, detail: "no level near" })).toContain("unverified");

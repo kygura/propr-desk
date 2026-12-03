@@ -3,7 +3,7 @@ import type { Order } from "../../client/src/index";
 import { planReclaim } from "./reclaim";
 
 const GOLD = "xyz:GOLD", CL = "xyz:CL", NQ = "xyz:XYZ100", SP = "xyz:SP500";
-const MIDS = { [GOLD]: 4000, [CL]: 60, [NQ]: 27000, [SP]: 7000 };
+const MIDS: Record<string, number> = { [GOLD]: 4000, [CL]: 60, [NQ]: 27000, [SP]: 7000 };
 const LEV: Record<string, number> = { [GOLD]: 20, [CL]: 10, [NQ]: 40, [SP]: 40 };
 let n = 0;
 /** One resting bracket (entry, stop, take profit) as the desk shows it; `at` is when it was created. */
@@ -37,11 +37,33 @@ describe("planReclaim eligibility", () => {
     expect(r.groups[0]!.why).toContain("no rung");
   });
 
-  test("an entry farther than the distance setting is stale whatever its rung", () => {
+  test("an entry farther than the distance setting is stale when its rung is not higher than the new one", () => {
     const far = bracket("far", GOLD, "short", 1, 4000 * 1.02); // 2% away
-    expect(ids(plan(far, { far: 5 }))).toEqual(["far"]);
-    expect(plan(far, { far: 5 }).groups[0]!.why).toContain("over 0.6%");
-    expect(plan(far, { far: 5 }, { maxEntryDistancePct: undefined }).groups).toEqual([]); // no distance rule, a protected rung
+    expect(ids(plan(far, { far: 3 }))).toEqual(["far"]); // equal rung
+    expect(plan(far, { far: 3 }).groups[0]!.why).toContain("over 0.6%");
+    expect(ids(plan(far, { far: 2 }))).toEqual(["far"]);
+    expect(ids(plan(far, {}))).toEqual(["far"]); // no rung recorded
+    expect(plan(far, { far: 5 }).groups).toEqual([]); // a higher rung is never cancelled for distance
+    expect(plan(far, { far: 3 }, { maxEntryDistancePct: undefined }).groups).toEqual([]); // no distance rule, a protected rung
+  });
+
+  test("a resting R3 index ladder 0.93% from the price is not cancelled to fund an R2 gold long", () => {
+    const ndx = [...bracket("n1", NQ, "short", 0.2, 27000 * 1.0093, { stop: 27500, tp: 26500 }), ...bracket("n2", NQ, "short", 0.3, 27000 * 1.0103, { stop: 27500, tp: 26500 })];
+    const r = plan(ndx, { n1: 3, n2: 3 }, { rung: 2, newAsset: GOLD, needMargin: 100 });
+    expect(r.groups).toEqual([]);
+    expect(plan(ndx, { n1: 3, n2: 3 }, { rung: 2 }).groups).toEqual([]); // the rung alone protects it, with no asset given
+  });
+
+  test("a resting index entry is never cancelled for a non-index entry, and is for an index one", () => {
+    const sp = bracket("sp", SP, "long", 1, 7000 * 0.999);
+    const lowRung = { sp: 1 };
+    expect(plan(sp, lowRung, { newAsset: GOLD }).groups).toEqual([]);
+    expect(plan(sp, {}, { newAsset: CL }).groups).toEqual([]); // not even with no recorded rung
+    expect(ids(plan(sp, lowRung, { newAsset: NQ }))).toEqual(["sp"]);
+    expect(ids(plan(sp, lowRung, { newAsset: SP }))).toEqual(["sp"]);
+    expect(ids(plan(sp, lowRung))).toEqual(["sp"]); // no new asset given: no index rule
+    const gold = bracket("g", GOLD, "short", 1, 4000 * 1.001);
+    expect(ids(plan(gold, { g: 1 }, { newAsset: SP }))).toEqual(["g"]); // a non-index entry is still fair game
   });
 
   test("the new entry's own asset and side are left to the replaces path; the other side of that asset is fair game", () => {

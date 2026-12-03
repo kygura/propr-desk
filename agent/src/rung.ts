@@ -10,27 +10,28 @@ export interface RungIn {
   outcomes: Pick<Outcome, "pnl">[]; // closed positions, NEWEST FIRST; a win is pnl > 0
   standing: RaceStanding | null;
   equity: number; // what "the next checkpoint is within one trade" is measured against
+  asset?: string; // the entry's asset: the two index markets get a step
 }
 
+const INDEX_ASSETS = new Set(["xyz:SP500", "xyz:XYZ100"]);
 const BASE = (score: number) => (score <= 2 ? 1 : score === 3 ? 2 : score === 4 ? 3 : 4);
 
 /**
  * The rung (1 to 5) of the risk ladder for an entry, and each step that led to it. Base from the confidence score, then: +1 when both the catalyst and 3R points hold,
- * +1 per win in a row (max +2, only at score 3+ with the catalyst or 3R point), -1 after two losses in a row (never more), +1 when behind the prize line in the last
- * 48h (not after two losses), -1 inside the prize zone in the last 24h (unless the next checkpoint is within a quarter of equity). Clamped to 1..5.
+ * +1 per win in a row (max +2, only at score 3+ with the catalyst or 3R point), +1 for an index entry (S&P 500, Nasdaq 100), +1 when behind the prize line in the last
+ * 48h, -1 inside the prize zone in the last 24h (unless the next checkpoint is within a quarter of equity). Clamped to 1..5.
  */
-export function pickRung({ score, factors, outcomes: all, standing, equity }: RungIn): { rung: number; steps: string[] } {
+export function pickRung({ score, factors, outcomes: all, standing, equity, asset }: RungIn): { rung: number; steps: string[] } {
   const outcomes = all.filter((o) => Math.abs(o.pnl) >= 0.001 * equity); // a close within 0.1% of equity (a breakeven stop-out) is neither a win nor a loss
   let rung = BASE(score);
   const steps = [`base ${score}/5 -> R${rung}`];
   const add = (n: number, why: string) => { rung += n; steps.push(`${n > 0 ? "+" : "-"}${Math.abs(n)} ${why}`); };
   if (factors.catalyst.ok && factors.rr.ok) add(1, "catalyst and 3R");
   const wins = outcomes.findIndex((o) => !(o.pnl > 0)), streak = wins === -1 ? outcomes.length : wins;
-  const lossStreak = outcomes.length >= 2 && outcomes[0]!.pnl <= 0 && outcomes[1]!.pnl <= 0;
   if (streak > 0 && score >= 3 && (factors.catalyst.ok || factors.rr.ok)) add(Math.min(2, streak), `win streak ${streak}`);
-  if (lossStreak) add(-1, "two losses");
+  if (asset && INDEX_ASSETS.has(asset)) add(1, "index focus");
   if (standing) {
-    if (standing.rank > PRIZE_RANK && standing.hoursLeft < 48 && !lossStreak) add(1, `behind the prize line (#${standing.rank}) with ${Math.round(standing.hoursLeft)}h left`);
+    if (standing.rank > PRIZE_RANK && standing.hoursLeft < 48) add(1, `behind the prize line (#${standing.rank}) with ${Math.round(standing.hoursLeft)}h left`);
     else if (standing.rank <= PRIZE_RANK && standing.hoursLeft < 24 && !(standing.gapToNext !== null && standing.gapToNext <= 0.25 * equity)) add(-1, `protect the prize zone (#${standing.rank}) with ${Math.round(standing.hoursLeft)}h left`);
   }
   const clamped = Math.min(5, Math.max(1, rung));

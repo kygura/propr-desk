@@ -237,13 +237,13 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
   }
 
   /**
-   * Free margin for a higher-rung entry: cancel resting entries of a lower rung, with no recorded rung, or stale by distance (never a position, its stop or take profit; see planReclaim).
+   * Free margin for a higher-rung entry: cancel resting entries of a lower rung, with no recorded rung, or stale by distance when their rung is not higher (index entries are kept for a non-index one; never a position, its stop or take profit; see planReclaim).
    * Never throws: a cancel that fails is journaled and the entry sizes to whatever margin there is. Returns the state read after the cancels and a line for the tool result.
    * Dry run only journals what it would cancel; a paused agent does nothing.
    */
   async function reclaimMargin(s: State, need: number, rung: number, newAsset: string, side: "long" | "short", rules: EntryRules, levAll: LeverageEntry[], reason: string): Promise<{ s: State; txt: string }> {
     const leverageOf = (asset: string) => { const e = levAll.find((l) => l.asset === asset); return e && leverageOk(e) ? e.leverage : null; };
-    const { groups } = planReclaim({ needMargin: need, rung, orders: s.orders.filter((o) => !chases?.all().some((j) => j.entryId === o.orderId)), mids: s.mids, leverageOf, rungOf: rules.rungs!.of, maxEntryDistancePct: rules.cfg().maxEntryDistancePct, exclude: { asset: newAsset, side } });
+    const { groups } = planReclaim({ needMargin: need, rung, orders: s.orders.filter((o) => !chases?.all().some((j) => j.entryId === o.orderId)), mids: s.mids, leverageOf, rungOf: rules.rungs!.of, maxEntryDistancePct: rules.cfg().maxEntryDistancePct, newAsset, exclude: { asset: newAsset, side } });
     if (!groups.length || paused()) return { s, txt: "" };
     const line = (g: (typeof groups)[number]) => `${g.asset} ${g.side} ${g.orderIds.length} order(s) R${g.rung ?? "none"} ${+g.distPct.toFixed(2)}% from price, freed ~$${Math.round(g.margin)} for ${newAsset} R${rung}`;
     const text = (gs: typeof groups, head: string) => `\n${head} for this R${rung} entry (lower-rung or stale resting entries): ${gs.map((g) => `${g.asset} ${g.side} ${g.orderIds.length} order(s), ${g.why}, ~$${Math.round(g.margin)}`).join("; ")}`;
@@ -397,7 +397,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
           // The risk ladder's rung is picked first: margin may be reclaimed for it before the entry is sized.
           const band = c.riskLadder, per = Math.abs(px - a.stop);
           let equity = accountEquity(s.account);
-          const picked = band && per > 0 ? pickRung({ score: conf.score, factors: conf.factors, outcomes: rules.recentOutcomes?.() ?? [], standing: rules.standing?.() ?? null, equity }) : null;
+          const picked = band && per > 0 ? pickRung({ score: conf.score, factors: conf.factors, outcomes: rules.recentOutcomes?.() ?? [], standing: rules.standing?.() ?? null, equity, asset: id }) : null;
           const share = sizeFraction(conf.score, c.confidenceSize);
           if (band && picked && rules.rungs && share > 0) { // what the band's minimum needs (within the notional and market caps) against the free margin room: the shortfall is taken from lower-rung or stale resting entries
             const { min, max } = band[picked.rung - 1]!;
@@ -697,7 +697,7 @@ export function makeTools({ client, dry, paused, journal, thesisFile, seed, brea
     },
     {
       name: "update_thesis",
-      description: "Overwrite THESIS.md (your living bias + levels, under ~60 lines) when tape or news invalidates or sharpens it. Send the FULL new markdown, not a diff.",
+      description: "Overwrite THESIS.md (your living bias + levels, under ~60 lines) when tape or news invalidates or sharpens it. Send the FULL new markdown, not a diff. THESIS.md keeps three sections, \"## Indices\", \"## Gold\" and \"## Oil\", and each update keeps all three.",
       inputSchema: z.object({ thesis_markdown: z.string().min(1).max(8000), reason }),
       run: async ({ thesis_markdown, reason }: { thesis_markdown: string; reason: string }) => {
         writeAtomic(thesisFile, thesis_markdown.trimEnd() + "\n"); // local file, not an order: allowed under DRY_RUN

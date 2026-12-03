@@ -132,7 +132,7 @@ test("wire headlines go into the news request when there are any, and are absent
 
 test("the news prompt asks for NARRATIVE lines per group and for the markets affected, not always indices", () => {
   expect(NEWS_SYSTEM).toContain("NARRATIVE: <group> - <dominant theme> - <strengthening|steady|fading|flipped vs previous>");
-  expect(NEWS_SYSTEM).toContain("<markets affected: indices, gold and/or oil");
+  expect(NEWS_SYSTEM).toContain("<INDICES|GOLD|OIL> | <time or source> - <headline> - <direction>");
   expect(NEWS_SYSTEM).not.toContain("likely effect on indices");
 });
 
@@ -167,6 +167,28 @@ test("the prompt explains the confidence score in a few lines and the old counte
   expect(p).not.toContain("aligned");
   expect(p).not.toContain("capped at half");
   expect(p.split("\n").filter((l) => /confidence/i.test(l)).length).toBeLessThanOrEqual(4);
+});
+
+test("the prompt puts the index book first and gives gold and oil their own desks and thesis sections", () => {
+  const p = systemPrompt(playbook);
+  expect(p).toContain("Book priority: NASDAQ 100 (xyz:XYZ100) and S&P 500 (xyz:SP500) are the primary book");
+  expect(p).toContain("do not lower leverage on an index entry unless the buffer forces it");
+  expect(p).toContain("Code adds +1 rung to every index entry");
+  expect(p).toContain("Gold desk (xyz:GOLD): the drivers are real yields, the US dollar, the Fed path, safe-haven flows and central bank buying");
+  expect(p).toContain("Oil desk (xyz:CL, xyz:BRENTOIL): the drivers, in order, are geopolitics");
+  expect(p).toContain("check the news digest's OIL lines before any oil entry");
+  expect(p).toContain('THESIS.md keeps three sections, "## Indices", "## Gold" and "## Oil", and each update keeps all three');
+});
+
+test("the risk ladder text has no loss step and names the index step", () => {
+  const h = settingsText({ ...DEFAULT_CONFIG, riskLadder: [{ min: 1, max: 2 }, { min: 2, max: 3 }] });
+  expect(h).toContain("+1 for index entries (NASDAQ 100, S&P 500)");
+  expect(h).not.toContain("two losses");
+});
+
+test("the news prompt groups headlines by INDICES, GOLD and OIL and names the oil drivers", () => {
+  expect(NEWS_SYSTEM).toContain("list the headlines of each group together, in the order INDICES, GOLD, OIL");
+  expect(NEWS_SYSTEM).toContain("mainly geopolitics (Middle East, Hormuz, Russia, sanctions), supply shocks and macro shocks, then OPEC+ decisions and EIA/API inventory reports");
 });
 
 test("the confidence thresholds are in the settings header, not the cached prefix", () => {

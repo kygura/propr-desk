@@ -6,6 +6,8 @@ export const DEFAULT_FEEDS: string[] = [
   "https://feeds.content.dowjones.io/public/rss/mw_topstories",
   "https://hnrss.org/frontpage?points=300",
   "https://news.google.com/rss/search?q=stocks+OR+nasdaq+OR+%22federal+reserve%22+OR+oil+OR+gold+when:6h&hl=en-US&gl=US&ceid=US:en",
+  "https://news.google.com/rss/search?q=OPEC+OR+Hormuz+OR+%22oil+supply%22+OR+Iran+oil+OR+Russia+oil+OR+refinery+attack+when:6h&hl=en-US&gl=US&ceid=US:en",
+  "https://news.google.com/rss/search?q=%22emergency+meeting%22+OR+%22rate+decision%22+OR+%22trading+halt%22+OR+default+OR+sanctions+when:6h&hl=en-US&gl=US&ceid=US:en",
   "https://news.google.com/rss/search?q=quantum+OR+encryption+OR+cyberattack+OR+outage+OR+sanctions+when:1d&hl=en-US&gl=US&ceid=US:en",
 ];
 
@@ -14,8 +16,12 @@ export const feedsFromEnv = (v = process.env.NEWS_FEEDS) => v ? v.split(",").map
 
 export interface FeedItem { title: string; source: string; at: number; link: string }
 
-/** Titles that name a shock to the market: they force a news refresh. */
-export const SHOCK = /\b(quantum|rsa|encryption|cyberattack|hacked|outage|halted|trading halt|default|bankrupt|crash|plunges?|emergency|sanctions?|invasion|missile|tariffs?|downgrade|rate (cut|hike)|fed (cuts|hikes))\b/i;
+const SHOCK = /\b(cyberattack|hacked|outage|halted|trading halt|default|bankrupt|crash|plunges?|emergency|sanctions?|invasion|missile|tariffs?|downgrade|rate (cut|hike)|fed (cuts|hikes)|opec|hormuz|strait|pipeline|refinery|embargo|blockade|ceasefire|airstrike|drone strike)\b/i;
+// Quantum, RSA and encryption count only together: a quantum research headline is not a market shock.
+const QUANTUM_SHOCK = /\bquantum\b.*\b(encryption|rsa|cryptograph\w*|elliptic|crack\w*|break\w*)\b|\b(encryption|rsa|cryptograph\w*)\b.*\bquantum\b/i;
+
+/** True when a title names a shock to the market: such a title forces a news refresh. */
+export const isShock = (title: string) => SHOCK.test(title) || QUANTUM_SHOCK.test(title);
 
 /** Strips CDATA, then decodes entities. &amp; goes first so a double-encoded "&amp;#x2019;" ends as a real apostrophe. */
 function clean(raw: string): string {
@@ -69,10 +75,10 @@ export function feedLines(items: FeedItem[], sinceMs: number, max = 25): string 
     .map((i) => `${new Date(i.at).toISOString().slice(11, 16)}Z ${i.source} - ${i.title}`).join("\n");
 }
 
-/** The newest item after sinceMs whose title matches SHOCK, or null. */
+/** The newest item after sinceMs whose title is a shock (see isShock), or null. */
 export function shockSince(items: FeedItem[], sinceMs: number): FeedItem | null {
   let best: FeedItem | null = null;
-  for (const i of items) if (i.at > sinceMs && SHOCK.test(i.title) && (!best || i.at > best.at)) best = i;
+  for (const i of items) if (i.at > sinceMs && isShock(i.title) && (!best || i.at > best.at)) best = i;
   return best;
 }
 

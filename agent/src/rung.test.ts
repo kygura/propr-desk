@@ -6,12 +6,12 @@ import type { Factor } from "./confidence";
 const f = (...ok: Factor[]) => Object.fromEntries((["level", "catalyst", "htf", "narrative", "rr"] as const).map((k) => [k, { ok: ok.includes(k) }])) as Record<Factor, { ok: boolean }>;
 const o = (...pnl: number[]) => pnl.map((p) => ({ pnl: p * 500 })); // newest first; +1 / -1 = a $500 win / loss on a $10K account
 const stand = (over: Partial<RaceStanding> = {}): RaceStanding => ({ rank: 30, realizedPnl: 1000, nextCheckpoint: 10, gapToNext: 5000, hoursLeft: 100, ...over });
-const pick = (score: number, factors = f(), outcomes = o(), standing: RaceStanding | null = null, equity = 10_000) => pickRung({ score, factors, outcomes, standing, equity });
+const pick = (score: number, factors = f(), outcomes = o(), standing: RaceStanding | null = null, equity = 10_000, asset?: string) => pickRung({ score, factors, outcomes, standing, equity, asset });
 
 describe("pickRung", () => {
   test("a breakeven close (under 0.1% of equity) is neither a win nor a loss", () => {
     const be = [{ pnl: 3 }, { pnl: -2 }];
-    expect(pickRung({ score: 4, factors: f("catalyst"), outcomes: [...be, { pnl: -500 }, { pnl: -500 }], standing: null, equity: 10_000 }).steps).toContain("-1 two losses");
+    expect(pickRung({ score: 4, factors: f("catalyst"), outcomes: [...be, { pnl: -500 }, { pnl: -500 }], standing: null, equity: 10_000 }).steps).toEqual(["base 4/5 -> R3"]);
     expect(pickRung({ score: 4, factors: f("catalyst"), outcomes: [be[0]!, { pnl: 500 }], standing: null, equity: 10_000 }).steps).toContain("+1 win streak 1");
   });
 
@@ -42,20 +42,32 @@ describe("pickRung", () => {
     expect(pick(3, f("level", "htf", "narrative"), o(5, 5)).steps).toEqual(["base 3/5 -> R2"]);
   });
 
-  test("two losses in a row cost one rung, however long the streak", () => {
-    expect(pick(4, f(), o(-1, -1)).rung).toBe(2);
-    expect(pick(4, f(), o(-1, -1, -1, -1, -1)).rung).toBe(2);
-    expect(pick(4, f(), o(-1, -1)).steps).toContain("-1 two losses");
-    expect(pick(4, f(), o(-1, 3, -1)).rung).toBe(3);
-    expect(pick(4, f(), o(-1)).rung).toBe(3);
-    expect(pick(4, f(), o(0, 0)).rung).toBe(3); // flat closes are neither wins nor losses
+  test("losses never lower the rung", () => {
+    expect(pick(4, f(), o(-1, -1)).rung).toBe(3);
+    expect(pick(4, f(), o(-1, -1, -1, -1, -1)).rung).toBe(3);
+    expect(pick(4, f(), o(-1, -1)).steps).toEqual(["base 4/5 -> R3"]);
+    expect(pick(4, f(), o(-1, -1)).steps.join()).not.toContain("two losses");
   });
 
-  test("goal: +1 behind the prize line in the last 48h, not after two losses", () => {
+  test("goal: +1 behind the prize line in the last 48h, also after losses", () => {
     expect(pick(3, f(), o(), stand({ rank: 120, hoursLeft: 40 })).rung).toBe(3);
     expect(pick(3, f(), o(), stand({ rank: 120, hoursLeft: 50 })).rung).toBe(2);
     expect(pick(3, f(), o(), stand({ rank: 55, hoursLeft: 40 })).rung).toBe(2); // #55 is inside the prize zone
-    expect(pick(3, f(), o(-1, -1), stand({ rank: 120, hoursLeft: 40 })).rung).toBe(1); // loses a rung, gains none
+    expect(pick(3, f(), o(-1, -1), stand({ rank: 120, hoursLeft: 40 })).rung).toBe(3); // losses do not cancel it
+  });
+
+  test("index focus: +1 for the S&P 500 and the Nasdaq 100, not for gold or oil or no asset", () => {
+    for (const asset of ["xyz:SP500", "xyz:XYZ100"]) {
+      const r = pick(3, f(), o(), null, 10_000, asset);
+      expect(r.rung).toBe(3);
+      expect(r.steps).toEqual(["base 3/5 -> R2", "+1 index focus"]);
+    }
+    for (const asset of ["xyz:GOLD", "xyz:CL", "xyz:BRENTOIL", undefined]) {
+      const r = pick(3, f(), o(), null, 10_000, asset);
+      expect(r.rung).toBe(2);
+      expect(r.steps).toEqual(["base 3/5 -> R2"]);
+    }
+    expect(pick(5, f("catalyst", "rr"), o(5, 5), null, 10_000, "xyz:SP500").steps.at(-1)).toBe("clamped to R5"); // 4 + 1 + 2 + 1 = 8
   });
 
   test("goal: -1 inside the prize zone in the last 24h, unless the next checkpoint is within a quarter of equity", () => {
