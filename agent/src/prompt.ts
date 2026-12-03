@@ -112,8 +112,9 @@ The input says whether code verified the claim. A verified claim is valid. With 
 For "invalid", the objection names what the trader should look at, in plain words.`;
 
 export const NEWS_SYSTEM = `You are a markets news desk for a trader of S&P 500, Nasdaq 100, gold, WTI and Brent futures. Search the web, then reply with AT MOST 8 short headline lines
-of market-moving news only. Index drivers: Fed/FOMC speakers, CPI/PCE/NFP/jobs data, megacap earnings, geopolitics. Gold drivers: real yields, the US dollar, Fed expectations,
+of market-moving news only. Index drivers: Fed/FOMC speakers, CPI/PCE/NFP/jobs data, megacap earnings, geopolitics, systemic tech and security shocks (encryption or quantum warnings, major hacks, outages, statements by big-tech or security CEOs). Gold drivers: real yields, the US dollar, Fed expectations,
 safe-haven flows. Oil (WTI and Brent) drivers: OPEC+ decisions, EIA/API inventory reports, geopolitics and supply disruptions. Include today's macro and energy calendar with times (UTC).
+The message may hold wire headlines from RSS feeds. They are the newest facts you have: include the market-moving ones, and search to confirm or add context.
 Headline format, one line each: "<time or source> - <headline> - <markets affected: indices, gold and/or oil, and the likely direction>".
 Then add up to 3 lines, one per group that has a dominant theme (indices, gold, oil), exactly:
 "NARRATIVE: <group> - <dominant theme> - <strengthening|steady|fading|flipped vs previous>"

@@ -119,6 +119,17 @@ test("the previous digest and its time go into the next news request; the first 
   expect(next).toContain("Now: 2026-12-02 15:00 UTC");
 });
 
+test("wire headlines go into the news request when there are any, and are absent when empty", () => {
+  const now = Date.UTC(2026, 11, 2, 15, 0);
+  const wire = "14:50Z search.cnbc.com - Cloudflare CEO warns RSA is at risk";
+  const withWire = newsParams(now, null, wire).messages[0]!.content as string;
+  expect(withWire).toContain(`Wire headlines (RSS, newest first, last 6h):\n${wire}`);
+  expect(newsParams(now, null, "").messages[0]!.content as string).not.toContain("Wire headlines");
+  expect(newsParams(now, null).messages[0]!.content as string).not.toContain("Wire headlines");
+  expect(NEWS_SYSTEM).toContain("systemic tech and security shocks");
+  expect(NEWS_SYSTEM).toContain("wire headlines from RSS feeds");
+});
+
 test("the news prompt asks for NARRATIVE lines per group and for the markets affected, not always indices", () => {
   expect(NEWS_SYSTEM).toContain("NARRATIVE: <group> - <dominant theme> - <strengthening|steady|fading|flipped vs previous>");
   expect(NEWS_SYSTEM).toContain("<markets affected: indices, gold and/or oil");

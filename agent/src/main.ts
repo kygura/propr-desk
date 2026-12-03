@@ -21,6 +21,7 @@ import { createFingerprintStore, fingerprint, skipReason } from "./gate.js";
 import { createChaser, createChaseStore, parseBias, type ChaseStore } from "./chase.js";
 import { levelsInReach, thesisLevels } from "./levels.js";
 import { createFlow } from "./flow.js";
+import { createFeedCache, feedLines, feedsFromEnv, fetchFeeds, newsJournalLine, WIRE_PREFIX, wireShock } from "./rss.js";
 import { biasLine, bookLines, createDutyRun, dutiesOf, dutyBlocks, heldSide, levelsLines, raceLine, reviewInput, volFollowUp, volSignals, volsOf, volWake, VOL_RETRY_MS, type VolSignal } from "./vol.js";
 import { closedOnly } from "../../backend/src/candles.js";
 import { COMP_END, createRace } from "./race.js";
@@ -63,18 +64,29 @@ const flaggedStale = new Map<string, number>(); // orderId -> when it was last f
 
 const text = (m: { content: { type: string; text?: string }[] }) => m.content.flatMap((b) => (b.type === "text" ? [b.text ?? ""] : [])).join("\n").trim();
 
-/** Refresh the news digest when it is due (Haiku + web search, <= 8 lines). A failure keeps the old digest. */
+const feeds = createFeedCache(() => fetchFeeds(feedsFromEnv()));
+let lastWireAt: number | null = null; // when a news refresh was last attempted (success or failure), apart from the digest time: one shock headline starts at most one attempt
+const WIRE_POLL_MS = 60_000; // the wire is checked for a shock this often while waiting (the feed cache keeps the network calls to one round per 5 minutes)
+
+/** Refresh the news digest when it is due (Haiku + web search, <= 8 lines): on the schedule, on a big move, or when a shock headline shows in the RSS wire. Every digest is journaled. A failure keeps the old digest. */
 async function refreshNews(anthropic: Anthropic, wake: string, now: number, pay: Pay): Promise<void> {
-  if (!newsDue(ledger.state.news?.at ?? null, now, ctl.cfg.newsEveryMinutes, wake)) return;
   try {
+    const items = await feeds(now);
+    const shock = wireShock(items, { digestAt: ledger.state.news?.at ?? null, lastWireAt }, now);
+    const reason = newsDue(ledger.state.news?.at ?? null, now, ctl.cfg.newsEveryMinutes, wake)
+      ?? (wake.startsWith(WIRE_PREFIX) ? wake.slice("upkeep: ".length) : null) // a wire wake is due by itself
+      ?? (shock ? `wire: ${shock.title.slice(0, 120)}` : null);
+    if (!reason) return;
+    lastWireAt = now; // set before the call: a failed attempt counts too
     const previous = ledger.state.news;
-    const m = await anthropic.messages.create(newsParams(now, previous));
+    const m = await anthropic.messages.create(newsParams(now, previous, feedLines(items, now - 6 * 3_600_000)));
     pay(NEWS_MODEL, m.usage, "news");
     const digest = assembleDigest(text(m));
     const flips = narrativeFlips(previous?.text ?? null, digest);
     if (digest) {
       ledger.setNews(digest, flips.length ? `narrative flip: ${flips.join(", ")}` : null);
       ledger.addEvents(parseEvents(digest));
+      journal(newsJournalLine(reason, digest));
     }
   } catch (e) {
     console.error("news digest failed:", (e as Error).message);
@@ -210,7 +222,7 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
   const planWake = classifyWake(wake).some((w) => (w.kind === "session" || w.kind === "event") && /T-\d/.test(w.text));
   const reach = planWake ? levelsInReach([...levelsOf(state.orders), ...thesisLevelsNow(state.mids)], state.mids, await atrs(), labelOf) : null;
   const snapshotText = buildSnapshot({
-    now: nowMs, wake, state, candles, stale: stale.map((s) => s.text), thesis: loadThesis(playbook), lastDecision: tail(1), news: ledger.state.news ? withoutEvents(ledger.state.news.text) : null, upcoming: [...ledger.upcoming(3).map((e) => `event: ${eventLine(e, nowMs)}`), ...nextSessions(nowMs, 2).map((s) => `session: ${s.at} ${s.name} (${s.markets})`)],
+    now: nowMs, wake, state, candles, stale: stale.map((s) => s.text), thesis: loadThesis(playbook), lastDecision: tail(5).split("\n").filter((l) => !l.includes("]: NEWS (")).at(-1) ?? "", news: ledger.state.news ? withoutEvents(ledger.state.news.text) : null, upcoming: [...ledger.upcoming(3).map((e) => `event: ${eventLine(e, nowMs)}`), ...nextSessions(nowMs, 2).map((s) => `session: ${s.at} ${s.name} (${s.markets})`)],
     sinceEscalationMin: last === null ? null : Math.floor((nowMs - last) / 60_000), aggressiveness: cfg.aggressiveness, watch: soft.waiting, breakevens: be, reach,
   });
 
@@ -342,11 +354,19 @@ async function volWakes(now: number): Promise<VolSignal[]> {
 async function waitForWake(desk: DeskClient, last: Snap): Promise<Wake> {
   const lastPnl: Record<string, number> = {}; // last seen unrealized P&L per "asset side", for a close alert
   let positions = last.positions, levels: Level[] = [], thesis: Level[] = [], stateAt = 0, polledAt = Date.now(), full: Position[] = [], orders: Order[] = [];
+  let wireAt = 0; // when the wire was last checked for a shock
   for (;;) {
     await sleep(IDLE_MS);
     if (ctl.manualWake()) return { wake: "manual", keys: [] }; // drops a request seen while paused
     if (ctl.paused) continue; // heartbeats keep flowing; on resume the old baseline reports what moved meanwhile
     if (upkeepWake) { const w = upkeepWake; upkeepWake = null; return { wake: w, keys: [] }; }
+    if (Date.now() - wireAt >= WIRE_POLL_MS && ledger.mode(ctl.cfg.dailyBudgetUsd) === "ok") {
+      wireAt = Date.now();
+      try { // a shock headline wakes the decider: a non-"scheduled" wake is never skipped as "no material change", and refreshNews takes it as due
+        const shock = wireShock(await feeds(wireAt), { digestAt: ledger.state.news?.at ?? null, lastWireAt }, wireAt);
+        if (shock) { lastWireAt = wireAt; return { wake: `${WIRE_PREFIX}${shock.title.slice(0, 120)}`, keys: [] }; }
+      } catch (e) { console.error("wire check failed:", (e as Error).message); }
+    }
     const due = ledger.peekDue(); // scheduled catalysts and session windows, before (plan) and after (react); pending until their tick completes
     if (due.length) return { wake: due.map((d) => d.reason).join(" | "), keys: due.map((d) => d.key) };
     if (Date.now() - polledAt < ctl.cfg.pollSeconds * 1000) continue;
