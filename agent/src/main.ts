@@ -10,7 +10,8 @@ import { atr1h, createAtrBook, INTERVALS, fetchCandles, isBigMove, newsDue, stal
 import { BEAT_MS, createControl, type Control } from "./control.js";
 import { settingsText, systemPrompt } from "./prompt.js";
 import { addStats, runTier } from "./run.js";
-import { cancelReviewParams, deciderParams, NEWS_MODEL, newsParams, SCREENER_MODEL, screenerParams, reviewParams } from "./requests.js";
+import { cancelReviewParams, NEWS_MODEL, newsParams, SCREENER_MODEL, screenerParams, reviewParams, triageParams } from "./requests.js";
+import { createWireBook, parseTriage, TRIAGE_MAX, triageList, WIRE_REVIEW_MS } from "./wire.js";
 import { assembleDigest, narrativeFlips, withoutEvents } from "./narrative.js";
 import { eventLine, parseEvents } from "./events.js";
 import { detectCloses, detectStopouts, snapshotSeen } from "./entries.js";
@@ -21,7 +22,7 @@ import { createFingerprintStore, fingerprint, skipReason } from "./gate.js";
 import { createChaser, createChaseStore, parseBias, type ChaseStore } from "./chase.js";
 import { levelsInReach, thesisLevels } from "./levels.js";
 import { createFlow } from "./flow.js";
-import { createFeedCache, feedLines, feedsFromEnv, fetchFeeds, newsJournalLine, WIRE_PREFIX, wireShock } from "./rss.js";
+import { createFeedCache, feedLines, feedsFromEnv, fetchFeeds, newsJournalLine, WIRE_PREFIX } from "./rss.js";
 import { biasLine, bookLines, createDutyRun, dutiesOf, dutyBlocks, heldSide, levelsLines, raceLine, reviewInput, volFollowUp, volSignals, volsOf, volWake, VOL_RETRY_MS, type VolSignal } from "./vol.js";
 import { closedOnly } from "../../backend/src/candles.js";
 import { COMP_END, createRace } from "./race.js";
@@ -65,19 +66,18 @@ const flaggedStale = new Map<string, number>(); // orderId -> when it was last f
 const text = (m: { content: { type: string; text?: string }[] }) => m.content.flatMap((b) => (b.type === "text" ? [b.text ?? ""] : [])).join("\n").trim();
 
 const feeds = createFeedCache(() => fetchFeeds(feedsFromEnv()));
-let lastWireAt: number | null = null; // when a news refresh was last attempted (success or failure), apart from the digest time: one shock headline starts at most one attempt
-const WIRE_POLL_MS = 60_000; // the wire is checked for a shock this often while waiting (the feed cache keeps the network calls to one round per 5 minutes)
+const WIRE_POLL_MS = 60_000; // the wire is read this often while waiting (the feed cache keeps the network calls to one round per 5 minutes)
+const wire = createWireBook(); // every headline, kept until the senior has read it
 
-/** Refresh the news digest when it is due (Haiku + web search, <= 8 lines): on the schedule, on a big move, or when a shock headline shows in the RSS wire. Every digest is journaled. A failure keeps the old digest. */
+/**
+ * Refresh the news digest when it is due (Haiku + web search, <= 8 lines): on the schedule or on a big move. Every digest is journaled. A failure keeps the old digest.
+ * The digest is background (and the source of the event calendar): it no longer decides which headlines matter. That is the triage agent's call, and the senior reads every headline.
+ */
 async function refreshNews(anthropic: Anthropic, wake: string, now: number, pay: Pay): Promise<void> {
   try {
-    const items = await feeds(now);
-    const shock = wireShock(items, { digestAt: ledger.state.news?.at ?? null, lastWireAt }, now);
-    const reason = newsDue(ledger.state.news?.at ?? null, now, ctl.cfg.newsEveryMinutes, wake)
-      ?? (wake.startsWith(WIRE_PREFIX) ? wake.slice("upkeep: ".length) : null) // a wire wake is due by itself
-      ?? (shock ? `wire: ${shock.title.slice(0, 120)}` : null);
+    const reason = newsDue(ledger.state.news?.at ?? null, now, ctl.cfg.newsEveryMinutes, wake);
     if (!reason) return;
-    lastWireAt = now; // set before the call: a failed attempt counts too
+    const items = await feeds(now);
     const previous = ledger.state.news;
     const m = await anthropic.messages.create(newsParams(now, previous, feedLines(items, now - 6 * 3_600_000)));
     pay(NEWS_MODEL, m.usage, "news");
@@ -107,6 +107,41 @@ async function screen(anthropic: Anthropic, snapshotText: string, pay: Pay): Pro
 
 type Pay = (model: PricedModel, usage: Usage, kind?: string) => number;
 let lastMode: string = "ok";
+/** Books one call's cost in the ledger and logs it. */
+const charge: Pay = (model, u, kind) => {
+  const c = callCost(model, u);
+  ledger.add(c, kind === "screen" ? "screen" : undefined);
+  console.log(`call ${kind ?? "decide"} ${model} in=${u.input_tokens} cache_read=${u.cache_read_input_tokens ?? 0} cache_write=${u.cache_creation_input_tokens ?? 0} out=${u.output_tokens} $${c.toFixed(4)} (today $${ledger.state.usd.toFixed(3)} of ${ctl.cfg.dailyBudgetUsd})`);
+  return c;
+};
+
+const bookText = (positions: Position[], orders: Order[]) =>
+  [...positions.map((p) => `${labelOf(p.asset)} ${p.positionSide} ${p.quantity} @${p.entryPrice}`), ...orders.filter((o) => !o.reduceOnly).map((o) => `${labelOf(o.asset)} ${o.side} ${o.type} ${o.price ?? o.triggerPrice ?? "-"} resting`)].join("; ") || "flat, no resting orders";
+
+/**
+ * The wire, read while waiting. New headlines go to the triage agent (the manager model, one cheap call per new batch): the ones it flags, unless their story
+ * already woke the senior, wake the senior now. Everything else waits in the wire book for the senior's next run. A headline unread for WIRE_REVIEW_MS forces a review run.
+ * The triage agent only adds wakes: it never removes a headline from the senior's view.
+ */
+async function wireWake(anthropic: Anthropic, now: number, book: { positions: Position[]; orders: Order[] }): Promise<string | null> {
+  const fresh = wire.ingest(await feeds(now), now);
+  if (fresh.length) {
+    const batch = fresh.slice(0, TRIAGE_MAX);
+    try {
+      let thesis = "";
+      try { thesis = loadThesis(readFileSync(PLAYBOOK, "utf8")).replace(/\s+/g, " ").slice(0, 800); } catch { /* the triage works without it */ }
+      const m = await anthropic.messages.create(triageParams(ctl.cfg.managerModel, { list: triageList(batch), book: bookText(book.positions, book.orders), thesis, recentWoke: wire.recentWoke(now), now }));
+      charge(ctl.cfg.managerModel, m.usage, "triage");
+      const hits = parseTriage(text(m), batch.length).map((h) => ({ it: batch[h.n - 1]!, why: h.why })).filter((h) => !wire.repeat(h.it)); // one story wakes the senior once
+      for (const h of hits) wire.flag(h.it, h.why, now);
+      if (hits.length) return `${WIRE_PREFIX}${hits.map((h) => `${h.it.title.slice(0, 120)} (${h.why})`).join("; ").slice(0, 400)}`;
+    } catch (e) {
+      console.error("wire triage failed:", (e as Error).message); // the headlines stay unread: the senior still gets them at its next run or the review
+    }
+  }
+  const due = wire.reviewDue(now);
+  return due ? `${WIRE_PREFIX}review: ${due} headlines unread by the senior for ${Math.round(WIRE_REVIEW_MS / 60_000)}+ min` : null;
+}
 
 let upkeepWake: string | null = null; // set by the upkeep pass when it cannot fix a stop itself: the next poll wakes the decider
 const thesisSeen = new Map<string, string>(); // thesis level -> the session window it last woke us in
@@ -184,13 +219,7 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
   if (mode === "exhausted") { unarm(wake, armed, thesisSeen); return { beat: null, handled: false }; } // exchange-side stops protect positions until midnight UTC
 
   let spent = 0;
-  const pay: Pay = (model, u, kind) => {
-    const c = callCost(model, u);
-    spent += c;
-    ledger.add(c, kind === "screen" ? "screen" : undefined);
-    console.log(`call ${kind ?? "decide"} ${model} in=${u.input_tokens} cache_read=${u.cache_read_input_tokens ?? 0} cache_write=${u.cache_creation_input_tokens ?? 0} out=${u.output_tokens} $${c.toFixed(4)} (today $${ledger.state.usd.toFixed(3)} of ${cfg.dailyBudgetUsd})`);
-    return c;
-  };
+  const pay: Pay = (model, u, kind) => { const c = charge(model, u, kind); spent += c; return c; };
 
   const playbook = readFileSync(PLAYBOOK, "utf8");
   const [state, candles] = await Promise.all([
@@ -247,7 +276,8 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
   }), race.block()]);
   const duties = dutiesOf(wake), required = duties.length ? createDutyRun(duties) : undefined; // volatility wakes and T-90 event wakes of this tick: a decision is required on each
   const header = `Competition ends in ${Math.floor(left / 86_400_000)}d ${Math.floor((left % 86_400_000) / 3_600_000)}h. Escalated because: ${why}\n\n${duties.length ? dutyBlocks(duties).join("\n") + "\n\n" : ""}${settingsText(cfg)}\n\n${snapshotText}\n\n${flowText}\n\n${raceText}\n\n` +
-    `Full thesis (THESIS.md, may be stale):\n${loadThesis(playbook)}\n\nRecent journal:\n${tail(15)}\n`;
+    `Full thesis (THESIS.md, may be stale):\n${loadThesis(playbook)}\n\n${wire.block()}\n\nRecent journal:\n${tail(15)}\n`;
+  const wireAt = Date.now(); // the senior, if it runs, reads the wire up to here
   const baseTools = (seed?: typeof state) => makeTools({ client: desk, dry: ctl.dry, paused: () => ctl.paused, journal, thesisFile: THESIS, seed, breakeven: breakevens, rules: entryRules(), duties: required, chase: chases, tune: ONCE ? undefined : tuneCtx(desk),
     reviewCancel: async (input) => { const m = await anthropic.messages.create(cancelReviewParams(cfg.managerModel, input)); pay(cfg.managerModel, m.usage, "cancel-review"); return text(m); } })
     .map((t) => betaZodTool({ name: t.name, description: t.description, inputSchema: t.inputSchema, run: t.run }));
@@ -281,12 +311,13 @@ export async function tick(anthropic: Anthropic, desk: DeskClient, wake = "sched
       journal(`follow-up of the required decisions failed: ${String((e as Error).message).slice(0, 200)}`);
     }
   }
+  if (run.seniorRan) wire.read(wireAt);
   lastEval.set(evalFp());
   ledger.escalated(); // only now: a run that threw above leaves lastEscalationAt and the count alone
   const { final, iterations, input, cacheWrite, cached, output, searches, thesisUpdates } = run;
   if (final?.stop_reason === "refusal") journal(`tick refused: ${JSON.stringify(final.stop_details)}`);
   else if (final?.stop_reason === "tool_use" || final?.stop_reason === "pause_turn") journal(`tick stopped at the turn cap`);
-  console.log(`${new Date(nowMs).toISOString()} wake="${wake}" tier=${tier} escalated=${why} stop=${final?.stop_reason} turns=${iterations} in=${input + cacheWrite} cache_read=${cached} out=${output} searches=${searches} thesis_updates=${thesisUpdates} cost=$${spent.toFixed(4)}`);
+  console.log(`${new Date(nowMs).toISOString()} wake="${wake}" tier=${tier} escalated=${why} stop=${final?.stop_reason} turns=${iterations} in=${input + cacheWrite} cache_read=${cached} out=${output} searches=${searches} thesis_updates=${thesisUpdates} advice=${run.advice ?? 0} senior=${!!run.seniorRan} cost=$${spent.toFixed(4)}`);
   return {
     handled: true,
     beat: {
@@ -352,10 +383,10 @@ async function volWakes(now: number): Promise<VolSignal[]> {
   return out;
 }
 
-async function waitForWake(desk: DeskClient, last: Snap): Promise<Wake> {
+async function waitForWake(anthropic: Anthropic, desk: DeskClient, last: Snap): Promise<Wake> {
   const lastPnl: Record<string, number> = {}; // last seen unrealized P&L per "asset side", for a close alert
   let positions = last.positions, levels: Level[] = [], thesis: Level[] = [], stateAt = 0, polledAt = Date.now(), full: Position[] = [], orders: Order[] = [];
-  let wireAt = 0; // when the wire was last checked for a shock
+  let wireAt = 0; // when the wire was last read
   for (;;) {
     await sleep(IDLE_MS);
     if (ctl.manualWake()) return { wake: "manual", keys: [] }; // drops a request seen while paused
@@ -363,9 +394,9 @@ async function waitForWake(desk: DeskClient, last: Snap): Promise<Wake> {
     if (upkeepWake) { const w = upkeepWake; upkeepWake = null; return { wake: w, keys: [] }; }
     if (Date.now() - wireAt >= WIRE_POLL_MS && ledger.mode(ctl.cfg.dailyBudgetUsd) === "ok") {
       wireAt = Date.now();
-      try { // a shock headline wakes the decider: a non-"scheduled" wake is never skipped as "no material change", and refreshNews takes it as due
-        const shock = wireShock(await feeds(wireAt), { digestAt: ledger.state.news?.at ?? null, lastWireAt }, wireAt);
-        if (shock) { lastWireAt = wireAt; return { wake: `${WIRE_PREFIX}${shock.title.slice(0, 120)}`, keys: [] }; }
+      try { // a flagged headline or an overdue review wakes the senior: a non-"scheduled" wake is never skipped as "no material change"
+        const w = await wireWake(anthropic, wireAt, { positions: full, orders });
+        if (w) return { wake: w, keys: [] };
       } catch (e) { console.error("wire check failed:", (e as Error).message); }
     }
     const due = ledger.peekDue(); // scheduled catalysts and session windows, before (plan) and after (react); pending until their tick completes
@@ -457,7 +488,7 @@ async function main() {
     }
     if (next && !handled) for (const a of next.vols ?? []) volNext.set(a, Date.now() + VOL_RETRY_MS); // a volatility wake that no model saw (dropped, paused, failed) is read again soon
     if (ONCE) return;
-    next = await waitForWake(desk, await snapshot(desk));
+    next = await waitForWake(anthropic, desk, await snapshot(desk));
   }
 }
 

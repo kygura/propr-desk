@@ -40,7 +40,8 @@ export function levelsNear(s: Book, nearPct: number): { key: string; asset: stri
  */
 export type TriggerKind = "fill-open-close" | "fill-change" | "event" | "session" | "race" | "vol" | "flip" | "manual" | "bigmove" | "first" | "stop" | "level" | "stale" | "move" | "quiet" | "approach" | "upkeep" | "missed" | "chase";
 /** `to: "manager"`: a hard trigger that starts with the manager (which can still hand over) instead of the senior. `asset`: the market it is about (soft triggers of a quiet market are dropped). */
-export interface Trigger { tier: "hard" | "soft"; kind: TriggerKind; key: string; reason: string; asset?: string; to?: "manager" }
+export interface Trigger { tier: "hard" | "soft"; kind: TriggerKind; key: string; reason: string; asset?: string; to?: "manager";
+  /** An approach to a level with our own order or stop on it: announced once, so the hourly cap must not drop it. */ capExempt?: boolean }
 
 export interface TriggerIn {
   wake: string; mode: Mode; state?: Book; stale: { orderId: string; asset?: string; text: string }[];
@@ -80,8 +81,9 @@ export function triggers(i: TriggerIn): Trigger[] {
   for (const o of i.stale) out.push({ tier: "soft", kind: "stale", key: `stale:${o.orderId}`, reason: o.text, asset: o.asset });
   const move = !big && wakes.find((w) => w.kind === "move");
   if (move && !i.restingEntry?.has(idOf(move.label!))) out.push({ tier: "soft", kind: "move", key: `move:${move.label}`, reason: move.text, asset: idOf(move.label!) });
-  // Approach to a key level: active market = hard (a level with an order or stop on it goes to the senior, a thesis level to the manager); quiet = screener only.
-  for (const w of wakes) if (w.kind === "approach" && !i.quiet?.has(idOf(w.label!))) out.push({ tier: "hard", kind: "approach", key: `approach:${w.text}`, reason: w.text, asset: idOf(w.label!), ...(w.level === "thesis" && { to: "manager" as const }) });
+  // Approach to a key level: active market = hard, run by the manager (it can tighten, cancel, reduce or close, consult the senior as advisor, and hand over for a new position or a flip;
+  // with another hard trigger in the same wake the senior runs anyway). A level with our own order or stop on it stays exempt from the hourly cap. Quiet market = screener only.
+  for (const w of wakes) if (w.kind === "approach" && !i.quiet?.has(idOf(w.label!))) out.push({ tier: "hard", kind: "approach", key: `approach:${w.text}`, reason: w.text, asset: idOf(w.label!), to: "manager", ...(w.level !== "thesis" && { capExempt: true }) });
   if (i.lastEscalationAt !== null && i.now - i.lastEscalationAt >= i.maxQuietHours * HOUR) out.push({ tier: "soft", kind: "quiet", key: "quiet", reason: `quiet for ${i.maxQuietHours}h` });
   return out.filter((t) => t.tier === "hard" || !t.asset || !i.quiet?.has(t.asset));
 }
