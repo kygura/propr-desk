@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { createFeedCache, DEFAULT_FEEDS, feedLines, feedsFromEnv, fetchFeeds, newsJournalLine, parseFeed, isShock, shockSince, WIRE_GAP_MS, wireShock, type FeedItem } from "./rss";
+import { createFeedCache, DEFAULT_FEEDS, feedLines, feedsFromEnv, fetchFeeds, newsJournalLine, parseFeed, type FeedItem } from "./rss";
 
 const RSS = `<?xml version="1.0"?><rss><channel><title>Feed</title>
 <item><title><![CDATA[Fed holds rates; Powell&amp;#x2019;s tone is firm]]></title><link>https://x.test/a?i=1&amp;j=2</link><pubDate>Wed, 02 Dec 2026 14:05:00 GMT</pubDate></item>
@@ -66,29 +66,6 @@ test("feedLines keeps the window, newest first, capped, as HH:MMZ source - title
   expect(feedLines(items, T0 + 99 * MIN)).toBe("");
 });
 
-test("shockSince picks only newer items that match, newest of them", () => {
-  const items = [
-    item("Quiet day on Wall Street", T0 + 50 * MIN),
-    item("Cloudflare CEO warns quantum could break RSA", T0 + 20 * MIN),
-    item("Exchange outage halts trading", T0 + 40 * MIN),
-    item("Tariffs announced", T0 - 10 * MIN),
-  ];
-  expect(shockSince(items, T0)?.title).toBe("Exchange outage halts trading");
-  expect(shockSince(items, T0 + 40 * MIN)).toBeNull(); // not strictly newer
-  expect(shockSince([item("Rates steady", T0 + MIN)], 0)).toBeNull();
-  expect(shockSince([], 0)).toBeNull();
-});
-
-test("isShock: quantum counts only near encryption or cracking, oil and geopolitics terms count", () => {
-  expect(isShock("Google Quantum AI Hardware Hosts A Repeating, Stable Time Crystal")).toBe(false);
-  expect(isShock("Cloudflare CEO warns quantum could break RSA")).toBe(true);
-  expect(isShock("Quantum computers threaten elliptic curve cryptography")).toBe(true);
-  expect(isShock("RSA encryption is safe for now")).toBe(false); // no quantum, no shock word
-  expect(isShock("Drone strike hits Saudi refinery")).toBe(true);
-  for (const t of ["OPEC+ agrees surprise cut", "Tanker traffic halts in Hormuz", "Pipeline blast", "EU weighs oil embargo", "Port blockade begins", "Ceasefire collapses", "Airstrike near the Strait"]) expect(isShock(t)).toBe(true);
-  expect(isShock("Apple releases new iPhone")).toBe(false);
-});
-
 test("the default feeds include the oil geopolitics and macro shock searches", () => {
   expect(DEFAULT_FEEDS.some((u) => u.includes("q=OPEC+OR+Hormuz+OR+%22oil+supply%22+OR+Iran+oil+OR+Russia+oil+OR+refinery+attack+when:6h"))).toBe(true);
   expect(DEFAULT_FEEDS.some((u) => u.includes("q=%22emergency+meeting%22+OR+%22rate+decision%22+OR+%22trading+halt%22+OR+default+OR+sanctions+when:6h"))).toBe(true);
@@ -107,18 +84,6 @@ test("the feed cache refetches only after its ttl, and an empty result still cou
 test("NEWS_FEEDS overrides the defaults", () => {
   expect(feedsFromEnv("")).toBe(DEFAULT_FEEDS);
   expect(feedsFromEnv(" https://a.test/x , ,https://b.test/y")).toEqual(["https://a.test/x", "https://b.test/y"]);
-});
-
-test("wireShock needs a headline newer than the last digest and the last attempt, and attempts 10 minutes apart", () => {
-  const shock = item("Cloudflare CEO warns quantum could break RSA", T0 + 30 * MIN);
-  const items = [item("Quiet day", T0 + 40 * MIN), shock];
-  expect(wireShock(items, { digestAt: null, lastWireAt: null }, T0 + 31 * MIN)).toBe(shock);
-  expect(wireShock(items, { digestAt: T0 + 30 * MIN, lastWireAt: null }, T0 + 31 * MIN)).toBeNull(); // the digest already saw it
-  expect(wireShock(items, { digestAt: T0, lastWireAt: T0 + 31 * MIN }, T0 + 31 * MIN + WIRE_GAP_MS - 1)).toBeNull(); // too soon after an attempt
-  expect(wireShock(items, { digestAt: T0, lastWireAt: T0 + 31 * MIN }, T0 + 31 * MIN + WIRE_GAP_MS)).toBeNull(); // attempted after the headline: one headline, one attempt
-  const later = [...items, item("Exchange outage halts trading", T0 + 50 * MIN)];
-  expect(wireShock(later, { digestAt: T0, lastWireAt: T0 + 31 * MIN }, T0 + 51 * MIN)?.title).toBe("Exchange outage halts trading");
-  expect(wireShock([], { digestAt: null, lastWireAt: null }, T0)).toBeNull();
 });
 
 test("the NEWS journal line is one line and never holds the word BIAS", () => {

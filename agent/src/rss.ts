@@ -16,13 +16,6 @@ export const feedsFromEnv = (v = process.env.NEWS_FEEDS) => v ? v.split(",").map
 
 export interface FeedItem { title: string; source: string; at: number; link: string }
 
-const SHOCK = /\b(cyberattack|hacked|outage|halted|trading halt|default|bankrupt|crash|plunges?|emergency|sanctions?|invasion|missile|tariffs?|downgrade|rate (cut|hike)|fed (cuts|hikes)|opec|hormuz|strait|pipeline|refinery|embargo|blockade|ceasefire|airstrike|drone strike)\b/i;
-// Quantum, RSA and encryption count only together: a quantum research headline is not a market shock.
-const QUANTUM_SHOCK = /\bquantum\b.*\b(encryption|rsa|cryptograph\w*|elliptic|crack\w*|break\w*)\b|\b(encryption|rsa|cryptograph\w*)\b.*\bquantum\b/i;
-
-/** True when a title names a shock to the market: such a title forces a news refresh. */
-export const isShock = (title: string) => SHOCK.test(title) || QUANTUM_SHOCK.test(title);
-
 /** Strips CDATA, then decodes entities. &amp; goes first so a double-encoded "&amp;#x2019;" ends as a real apostrophe. */
 function clean(raw: string): string {
   const code = (n: number) => (Number.isInteger(n) && n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : "");
@@ -75,24 +68,7 @@ export function feedLines(items: FeedItem[], sinceMs: number, max = 25): string 
     .map((i) => `${new Date(i.at).toISOString().slice(11, 16)}Z ${i.source} - ${i.title}`).join("\n");
 }
 
-/** The newest item after sinceMs whose title is a shock (see isShock), or null. */
-export function shockSince(items: FeedItem[], sinceMs: number): FeedItem | null {
-  let best: FeedItem | null = null;
-  for (const i of items) if (i.at > sinceMs && isShock(i.title) && (!best || i.at > best.at)) best = i;
-  return best;
-}
-
-export const WIRE_GAP_MS = 10 * 60_000; // a shock headline starts a news refresh attempt at most this often
-export const WIRE_PREFIX = "upkeep: wire: "; // the wake text of a shock: the "upkeep: " prefix makes it a hard trigger that skips no tick
-
-/**
- * The shock headline that should start a news refresh now, or null. It must be newer than both the last digest and the last attempt
- * (a failed attempt counts), and attempts are at least WIRE_GAP_MS apart, so one headline starts at most one attempt.
- */
-export function wireShock(items: FeedItem[], s: { digestAt: number | null; lastWireAt: number | null }, now: number): FeedItem | null {
-  if (s.lastWireAt !== null && now - s.lastWireAt < WIRE_GAP_MS) return null;
-  return shockSince(items, Math.max(s.digestAt ?? 0, s.lastWireAt ?? 0));
-}
+export const WIRE_PREFIX = "upkeep: wire: "; // the wake text of a flagged headline or a wire review: the "upkeep: " prefix makes it a hard trigger that skips no tick
 
 /** The journal line for a digest. The word BIAS is replaced, so parseBias can never read a headline as the agent's own bias. */
 export const newsJournalLine = (reason: string, digest: string) =>

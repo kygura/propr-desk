@@ -129,14 +129,15 @@ test("watch and breakeven facts reach the snapshot", () => {
   expect(s).toContain("breakeven armed: xyz:SP500 long at 7050");
 });
 
-test("approach wakes: a thesis level starts with the manager, an order or stop level with the senior, a quiet market only reaches the screener", () => {
+test("approach wakes: every level (thesis, order, stop) starts with the manager, a quiet market only reaches the screener, another hard trigger still takes the senior", () => {
   const go = (wake: string, quiet?: Set<string>) => {
     const t = triggers({ ...base, wake, quiet });
     return { t, d: decide({ triggers: t, mode: "ok", escalationTimes: [], now: NOW, maxPerHour: 4, gate: createSoftGate().evaluate([], NOW, { softPersist: 3, softCooldownMin: 120 }) }) };
   };
   expect(go("SP500 7421 approaching thesis level 7425 (0.4 ATR)").d).toMatchObject({ tier: "manager" });
-  expect(go("SP500 7421 approaching order level 7425 (0.4 ATR)").d).toMatchObject({ tier: "senior" });
-  expect(go("SP500 7421 approaching stop level 7425 (0.4 ATR)").d).toMatchObject({ tier: "senior" });
+  expect(go("SP500 7421 approaching order level 7425 (0.4 ATR)").d).toMatchObject({ tier: "manager" });
+  expect(go("SP500 7421 approaching stop level 7425 (0.4 ATR)").d).toMatchObject({ tier: "manager" });
+  expect(go("manual | SP500 7421 approaching order level 7425 (0.4 ATR)").d).toMatchObject({ tier: "senior" }); // a manual tick in the same wake wants the senior
   const q = go("SP500 7421 approaching order level 7425 (0.4 ATR)", new Set(["xyz:SP500"]));
   expect(q.t).toEqual([]);
   expect(q.d).toMatchObject({ tier: null, needsScreen: true });

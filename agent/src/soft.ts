@@ -46,7 +46,7 @@ export function escalationsLastHour(times: number[], now: number): number {
   return times.filter((t) => now - t < 60 * MIN).length;
 }
 /** The hourly cap binds everything except a position that opened or closed (the account state changed), a scheduled event or session moment, a manual tick, and an approach to a level with an order or stop. */
-export const exemptFromCap = (triggers: Pick<Trigger, "kind" | "to">[]) => triggers.some((t) => t.kind === "fill-open-close" || t.kind === "event" || t.kind === "session" || t.kind === "manual" || t.kind === "upkeep" || t.kind === "missed" || t.kind === "chase" || (t.kind === "approach" && t.to !== "manager")); // an approach to a level with an order or stop on it is announced once, so it must not be dropped
+export const exemptFromCap = (triggers: Pick<Trigger, "kind" | "capExempt">[]) => triggers.some((t) => t.kind === "fill-open-close" || t.kind === "event" || t.kind === "session" || t.kind === "manual" || t.kind === "upkeep" || t.kind === "missed" || t.kind === "chase" || (t.kind === "approach" && !!t.capExempt)); // an approach to a level with an order or stop on it is announced once, so it must not be dropped
 export function capReached(times: number[], now: number, max: number): boolean {
   return escalationsLastHour(times, now) >= max;
 }

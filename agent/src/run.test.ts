@@ -43,7 +43,7 @@ test("a HARD escalation goes straight to the senior model, with its effort, 4 tu
 
 test("a SOFT escalation runs the manager (Sonnet, medium, 3 turns, with escalate_to_senior and the manager note)", async () => {
   const f = fake([[msg("claude-sonnet-5-5", [{ type: "text", text: "held" }])]]);
-  const r = await tiers(f.anthropic, "manager").run;
+  const r = await tiers(f.anthropic, "manager", { advisor: false }).run;
   expect(f.requests).toHaveLength(1);
   expect(f.requests[0]).toMatchObject({ model: "claude-sonnet-5-5", max_iterations: 3, output_config: { effort: "medium" } });
   expect(f.requests[0].tools.map((x: any) => x.name)).toEqual(["get_state", "get_candles", "reduce_position", "move_stop", "close_position", "cancel_order", "write_journal", "set_breakeven", "escalate_to_senior"]); // no open_bracket, no update_thesis, no set_leverage, no live web
@@ -94,4 +94,56 @@ test("the senior takes over only if the budget still allows it; otherwise the ca
   expect(f.requests).toHaveLength(1); // no senior run
   expect(t.lines).toEqual(["MANAGER wanted to escalate (wants a flip) but the budget no longer allows it"]);
   expect(r.handoff).toBeUndefined();
+});
+
+test("the manager gets the senior model as advisor: one use, capped advice, the advisor beta, and the advisor note", async () => {
+  const f = fake([[msg("claude-sonnet-5-5", [{ type: "text", text: "held" }])]]);
+  await tiers(f.anthropic, "manager", { advisor: true }).run;
+  const q = f.requests[0];
+  expect(q.tools.at(-1)).toEqual({ type: "advisor_20260301", name: "advisor", model: "claude-opus-5-5", max_uses: 1, max_tokens: 1200 });
+  expect(q.tools.at(-2).name).toBe("escalate_to_senior");
+  expect(q.betas).toContain("advisor-tool-2026-03-01");
+  expect(q.betas).toContain("server-side-fallback-2026-07-01");
+  expect(q.messages[0].content).toContain("call advisor before you act");
+  expect(q.messages[0].content).toContain("Call escalate_to_senior only for what you cannot do");
+});
+
+test("no advisor when it is switched off or both tiers run the same model; the senior never gets one", async () => {
+  const off = fake([[msg("claude-sonnet-5-5", [{ type: "text", text: "x" }])]]);
+  await tiers(off.anthropic, "manager", { advisor: false }).run;
+  expect(off.requests[0].tools.some((t: any) => t.name === "advisor")).toBe(false);
+  expect(off.requests[0].betas).not.toContain("advisor-tool-2026-03-01");
+  const same = fake([[msg("claude-sonnet-5-5", [{ type: "text", text: "x" }])]]);
+  await runTier(same.anthropic, { tier: "manager", cfg: { ...DEFAULT_CONFIG, deciderModel: "claude-sonnet-5-5", managerModel: "claude-sonnet-5-5" }, system: "S", header: "H\n", pay: () => 0, journal: () => {}, state: {} as any, tools: () => [], advisor: true });
+  expect(same.requests[0].tools.some((t: any) => t.name === "advisor")).toBe(false);
+  const sen = fake([[msg("claude-opus-5-5", [{ type: "text", text: "x" }])]]);
+  const r = await tiers(sen.anthropic, "senior", { advisor: true }).run;
+  expect(sen.requests[0].tools.some((t: any) => t.name === "advisor")).toBe(false);
+  expect(r.seniorRan).toBe(true);
+});
+
+test("an advisor consult is paid at the advisor's price, the executor's turns at its own, and the consult is counted and journaled", async () => {
+  const consulted = {
+    model: "claude-sonnet-5-5", stop_reason: "end_turn",
+    content: [{ type: "server_tool_use", id: "s1", name: "advisor", input: {} }, { type: "advisor_tool_result", tool_use_id: "s1", content: { type: "advisor_redacted_result", encrypted_content: "x", stop_reason: "end_turn" } }, { type: "text", text: "held" }],
+    usage: { input_tokens: 900, output_tokens: 120, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, iterations: [
+      { type: "message", model: "claude-sonnet-5-5", input_tokens: 400, output_tokens: 20, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
+      { type: "advisor_message", model: "claude-opus-5-5", input_tokens: 3000, output_tokens: 500, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
+      { type: "message", model: "claude-sonnet-5-5", input_tokens: 500, output_tokens: 100, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
+    ] },
+  };
+  const f = fake([[consulted]]);
+  const paid: [string, number, string | undefined][] = [], lines: string[] = [];
+  const r = await runTier(f.anthropic, { tier: "manager", cfg: { ...DEFAULT_CONFIG, deciderModel: "claude-opus-5-5", managerModel: "claude-sonnet-5-5" }, system: "S", header: "H\n", pay: (m, u, k) => (paid.push([m, u.input_tokens, k]), 0), journal: (l) => void lines.push(l), state: {} as any, tools: () => [], advisor: true });
+  expect(paid).toEqual([["claude-sonnet-5-5", 400, undefined], ["claude-opus-5-5", 3000, "advisor"], ["claude-sonnet-5-5", 500, undefined]]);
+  expect(r.advice).toBe(1);
+  expect(r.seniorRan).toBeFalsy();
+  expect(lines).toEqual(["MANAGER consulted the senior as advisor"]);
+});
+
+test("a handoff after the manager marks the senior as having run", async () => {
+  const f = fake([[msg("claude-sonnet-5-5", [call("escalate_to_senior", { reason: "flip" })], "tool_use")], [msg("claude-opus-5-5", [{ type: "text", text: "ok" }])]]);
+  const r = await tiers(f.anthropic, "manager", { advisor: true }).run;
+  expect(r.seniorRan).toBe(true);
+  expect(f.requests[1].tools.some((t: any) => t.name === "advisor")).toBe(false);
 });
